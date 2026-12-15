@@ -23,13 +23,23 @@ component ForwardingPopup
   let target = grantAppLabel(grantTargetApp)
   column position=fixed inset=0 z-index=60 align-items=center justify-content=center padding=24 background=bg color=fg id="id-forwarding"
     column width="min(360px, 100%)" padding="28px 24px" gap=14 align-items=center text-align=center border="1px solid" border-color=line border-radius=14 background=card box-shadow="0 16px 48px #00000024"
-      view width=52 height=52 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center animation="pulse 1.6s ease-in-out infinite"
-        icon "lock-keyhole" size=22 color=ok stroke-width=1.75
-      column gap=4 align-items=center
-        text `Forwarding you to ${target}…` font-size=16 font-weight=600 letter-spacing="-0.01em"
-        text `Handing off your encrypted ${target} key securely.` font-size=13 color=dim line-height=1.5
-      if idAddress != ""
-        text idAddress font-family=mono() font-size=12 color=dim
+      if grantError == ""
+        view width=52 height=52 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center animation="pulse 1.6s ease-in-out infinite"
+          icon "lock-keyhole" size=22 color=ok stroke-width=1.75
+        column gap=4 align-items=center
+          text `Forwarding you to ${target}…` font-size=16 font-weight=600 letter-spacing="-0.01em"
+          text `Handing off your encrypted ${target} key securely.` font-size=13 color=dim line-height=1.5
+        if idAddress != ""
+          text idAddress font-family=mono() font-size=12 color=dim
+      else
+        view width=52 height=52 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center
+          icon "triangle-alert" size=22 color=danger stroke-width=1.75
+        column gap=4 align-items=center
+          text `Couldn't forward to ${target}` font-size=16 font-weight=600 letter-spacing="-0.01em"
+          text grantError font-size=13 color=dim line-height=1.5
+        row gap=8 justify-content=center width=100%
+          Button "Try again" press=giveGrant size="sm"
+          Button "Account" press=cancelGrant variant="outline" size="sm"
 
 component Head(title: string, sub: string)
   column gap=6

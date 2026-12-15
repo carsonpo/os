@@ -514,6 +514,8 @@ fn originOf(app: string): string
 state grantFrag = ""
 state grantTargetApp = ""
 state grantForwarding = false
+state grantBusy = false
+state grantError = ""
 
 fn grantAppLabel(app: string): string
   if app == "mail" return "Mail"
@@ -525,41 +527,80 @@ fn grantAppLabel(app: string): string
   if app == "" return "OS"
   return app.slice(0, 1).toUpperCase() + app.slice(1)
 
-fn isGrantHandoff(): bool = grantForwarding || (signedIn() && grantFrag != "")
+fn isGrantHandoff(): bool = grantForwarding || grantError != "" || (signedIn() && grantFrag != "")
+
+shape GrantAttempt
+  ok: bool
+  kind: string
+  token: bytes
+
+fn grantRequest(app: string, appPk: bytes): GrantAttempt
+  return {ok: true, kind: "", token: grant(app, appPk)?}
+
+action cancelGrant
+  grantFrag = ""
+  grantTargetApp = ""
+  grantForwarding = false
+  grantBusy = false
+  grantError = ""
+  go("/account")
 
 task takeGrant
   let f = route.takeFragment()
   if f.startsWith("grant1.")
     grantFrag = f
+    grantError = ""
     let parsed = osidGrantRead(f) else none
     if parsed != none
       grantTargetApp = parsed?.app ?? ""
     // (The page may be unlocked already, from a kept session: then answer at once.)
-    if idMk != none
+    if idMk != none && !idStale
       giveGrant()
 
 // Once this page is signed in or unlocked, a waiting request is answered at once: the app's key
 // and a token, sealed to the app's one-time key, sent to the app's own address.
 watch idMk
-  if idMk != none && grantFrag != ""
+  if idMk != none && !idStale && grantFrag != "" && !grantBusy
     giveGrant()
 
 action giveGrant
   let mk = idMk
-  if mk == none || grantFrag == "" return
-  let asked = osidGrantRead(grantFrag)?
-  grantTargetApp = asked.app
-  grantForwarding = true
-  let origin = originOf(asked.app)?
-  let token = grant(asked.app, asked.appPk) else err => none
-  if token == none
-    // The keys are open here (a kept session) but the server's session has ended: one passkey
-    // touch signs in again (unlockHere, or the password on an untrusted device), and the request,
-    // still waiting, is answered then.
+  if mk == none || grantFrag == "" || grantBusy return
+  let asked = osidGrantRead(grantFrag) else none
+  if asked == none
+    grantFrag = ""
+    grantTargetApp = ""
     grantForwarding = false
-    keepDrop("id")
-    idStale = true
+    grantError = ""
+    return
+  grantBusy = true
+  grantError = ""
+  grantTargetApp = asked?.app ?? ""
+  grantForwarding = true
+  let origin = originOf(asked?.app ?? "") else ""
+  if origin == ""
+    grantBusy = false
+    grantError = `Unknown app "${asked?.app ?? ""}".`
+    return
+  let res = grantRequest(asked?.app ?? "", asked?.appPk ?? bytes.new(0)) else err => {ok: false, kind: err.kind, token: bytes.new(0)}
+  if !res.ok
+    grantBusy = false
+    if res.kind == "auth" || res.kind == "unauthorized" || res.kind == "forbidden" || res.kind == "denied"
+      // The keys are open here (a kept session) but the server's session has ended: one passkey
+      // touch signs in again (unlockHere, or the password on an untrusted device), and the request,
+      // still waiting, is answered then.
+      grantForwarding = false
+      keepDrop("id")
+      idStale = true
+      return
+    grantError = "Couldn't reach OS to complete sign-in. Try again in a moment."
+    return
+  let ak = osidAppKey(mk ?? bytes.new(32), asked?.app ?? "") else err => none
+  let answer = ak == none ? "" : (osidGrantAnswer(asked ?? {app: "", appPk: bytes.new(0), state: ""}, origin, ak ?? bytes.new(32), res.token, none, none) else "")
+  if answer == ""
+    grantBusy = false
+    grantError = "Couldn't seal the sign-in handoff on this device. Try again."
     return
   grantFrag = ""
-  let answer = osidGrantAnswer(asked, origin, osidAppKey(mk ?? bytes.new(32), asked.app)?, token ?? bytes.new(32), none, none)?
+  grantBusy = false
   go(`${origin}/#${answer}`)
