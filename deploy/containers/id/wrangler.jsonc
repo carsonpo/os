@@ -7,8 +7,7 @@
   "main": "../worker.js",
   "compatibility_date": "2026-11-01",
   "workers_dev": true,
-  // Uncomment on cutover (after removing the cloudflared CNAME for id.os.software):
-  // "routes": [{ "pattern": "id.os.software", "custom_domain": true }],
+  "routes": [{ "pattern": "id.os.software", "custom_domain": true }],
   "observability": { "enabled": true },
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
