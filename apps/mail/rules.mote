@@ -1,0 +1,302 @@
+// Rules on this device (PLAN.md §8.3, §8.5, §8.10): kept in the mailbox journal (`rule.put`,
+// `rule.del`), run here on what arrives, in order, by packages/rules. A sentence becomes a rule
+// through compileRule; the chips are drawn by our own code from the rule, can be built by hand,
+// tried over the whole mailbox at no cost, and applied to mail already here.
+
+// The rules in order.
+fn rulesIn(state: json): json[] = state == none ? [] : Object.values(state.rules ?? {}).filter(r => r != none).sort((a, b) => Number(a.order) - Number(b.order))
+
+fn ruleOfStored(r: json): Rule = ruleOfJson(r.rule ?? {})
+
+// A message's facts as a rule sees them: its envelope (the snippet stands for the body).
+fn factsOf(env: json): RuleFacts = factsOfEnvelope(env, "", {})
+
+// The journal ops the rules make for one message: in order, the first move winning (§8.5).
+// `folders` is what exists, so a new folder is made once.
+fn rulesOn(state: json, msgId: string, env: json, folders: json): json[]
+  let ops: json[] = []
+  let have: json = {...folders}
+  let moved = false
+  for stored in rulesIn(state)
+    if stored.on == false continue
+    let r = ruleOfStored(stored)
+    if ruleProblems(r).length > 0 continue
+    let res = ruleRun(r, factsOf(env))
+    if !res.matched continue
+    let doing: Rule = moved ? {...r, do: r.do.filter(a => a.action != "move" && a.action != "archive")} : r
+    for op in ruleOps(doing, `${stored.id}`, msgId, res.why, have)
+      ops.push(op)
+      if op.op == "folder.add"
+        have[`${op.id}`] = `${op.name}`
+      if op.op == "msg.move"
+        moved = true
+  return ops
+
+// ── The Rules page's state ────────────────────────────────────────────────────────────────
+
+state sentence = ""
+state remark = ""
+state draft: Rule? = none
+state draftId = ""
+state draftProblems: string[] = []
+state compiling = false
+state showPattern = ""
+// By hand: one test at a time.
+state hField = "from"
+state hMatch = "domain"
+state hValue = ""
+state hHeader = ""
+state hAction = "move"
+state hActionValue = ""
+
+fn blankRule(): Rule = {name: "", when: [], do: [], tests: {match: [], skip: []}}
+
+action writeRule
+  let s = sentence.trim()
+  if s == "" && draft == none return
+  compiling = true
+  draftProblems = []
+  let c = compileRule(s, draft, remark) else err => none
+  compiling = false
+  if c == none
+    draftProblems = [failure(writeRule) ?? "The rule couldn't be written. Build it by hand below."]
+    return
+  if c?.rule != none
+    draft = c?.rule
+  draftProblems = c?.problems ?? []
+  remark = ""
+
+action startByHand
+  draft = {...blankRule(), name: sentence.trim()}
+  draftProblems = []
+
+// One test, from the by-hand fields: as a new "and" clause, or as an "or" of the last.
+action addTest(asOr: bool, negate: bool)
+  let d = draft ?? blankRule()
+  let t: RuleTest = {field: hField, match: hMatch, value: hValue.trim(), header: hHeader.trim()}
+  let when = [...d.when]
+  if asOr && when.length > 0
+    let last = when[when.length - 1]
+    when[when.length - 1] = {...last, any: [...last.any, t]}
+  else
+    when.push({not: negate, any: [t]})
+  draft = {...d, when}
+  hValue = ""
+  draftProblems = ruleProblems(draft ?? blankRule())
+
+action addAction
+  let d = draft ?? blankRule()
+  draft = {...d, do: [...d.do, {action: hAction, value: hActionValue.trim()}]}
+  hActionValue = ""
+  draftProblems = ruleProblems(draft ?? blankRule())
+
+action dropClause(i: number)
+  let d = draft ?? blankRule()
+  draft = {...d, when: d.when.filter((c, j) => j != i)}
+
+action dropAction(i: number)
+  let d = draft ?? blankRule()
+  draft = {...d, do: d.do.filter((a, j) => j != i)}
+
+action toggleNot(i: number)
+  let d = draft ?? blankRule()
+  draft = {...d, when: d.when.map((c, j) => j == i ? {...c, not: !c.not} : c)}
+
+watch hField
+  hMatch = matchesOf(hField)[0] ?? ""
+
+// What the draft catches, over the whole mailbox, here (§8.3 step 5): the matches, and those it
+// nearly catches (all but one part).
+fn tryDraft(d: Rule?): json
+  if d == none || folded == none || (d?.when ?? []).length == 0 return {hits: [], near: []}
+  let r = d ?? blankRule()
+  let hits: json[] = []
+  let near: json[] = []
+  for m in Object.values(folded.msgs ?? {})
+    if m == none || m.folder == "trash" || m.folder == "sent" continue
+    let f = factsOf(m.env ?? {})
+    if ruleRun(r, f).matched
+      hits.push(m)
+    else if r.when.length > 1 && r.when.filter(c => ruleRun({...r, when: [c]}, f).matched).length == r.when.length - 1
+      near.push(m)
+  return {hits, near}
+
+action saveRule
+  let d = draft
+  if d == none return
+  let r = d ?? blankRule()
+  if ruleProblems(r).length > 0
+    draftProblems = ruleProblems(r)
+    return
+  let id = draftId != "" ? draftId : b32(crypto.randomBytes(8))
+  let order = draftId != "" ? Number((folded?.rules ?? {})[id]?.order ?? 0) : rulesIn(folded).length
+  writeOps([{op: "rule.put", id, rule: r, order, on: true}])
+  draft = none
+  draftId = ""
+  sentence = ""
+  draftProblems = []
+
+action editRule(id: string)
+  let stored = (folded?.rules ?? {})[id]
+  if stored == none return
+  draft = ruleOfStored(stored)
+  draftId = id
+  draftProblems = []
+
+action deleteRule(id: string)
+  writeOps([{op: "rule.del", id}])
+
+action switchRule(id: string)
+  let stored = (folded?.rules ?? {})[id]
+  if stored == none return
+  writeOps([{op: "rule.put", id, rule: stored.rule, order: stored.order, on: stored.on == false}])
+
+// "Apply to mail already here": one press, nothing sent; the inbox only.
+action applyRule(id: string)
+  let stored = (folded?.rules ?? {})[id]
+  if stored == none return
+  let one: json = {rules: {}}
+  one.rules[id] = stored
+  let ops: json[] = []
+  let have: json = {...(folded?.folders ?? {})}
+  for m in inFolder(folded, "inbox")
+    for op in rulesOn(one, `${m.id}`, m.env ?? {}, have)
+      ops.push(op)
+      if op.op == "folder.add"
+        have[`${op.id}`] = `${op.name}`
+  // Up to 200 ops to an entry.
+  let i = 0
+  while i < ops.length
+    writeOps(ops.slice(i, i + 200))
+    i = i + 200
+  appliedSaid = `${ops.filter(o => o.op == "msg.move" || o.op == "msg.label" || o.op == "msg.flags").length} change${ops.length == 1 ? "" : "s"} made.`
+
+state appliedSaid = ""
+
+// Undo a rule's move (§8.5): back where it was.
+action undoMove(id: string)
+  let m = msgOf(id)
+  if m?.moved == none return
+  writeOps([{op: "msg.move", id, folder: `${m?.moved?.from ?? "inbox"}`}])
+
+// ── The page ──────────────────────────────────────────────────────────────────────────────
+
+fn actionWords(a: RuleAction): string = a.action == "move" ? `move to ${a.value}` : (a.action == "label" ? `label ${a.value}` : a.action)
+
+component Chip(words: string, drop: () => none)
+  row display=inline-flex gap=4 align-items=center height=28 padding="0 4px 0 10px" border="1px solid" border-color=line border-radius=14 font-size=13 class="chip"
+    text words
+    button type=button aria-label="Remove" press=drop display=flex border=none background=transparent color=dim cursor=pointer padding=3 border-radius=10
+      hover color=fg
+      icon "x" size=12
+
+component RulesPage
+  let tried = tryDraft(draft)
+  column flex=1 min-height=0
+    PaneHead title="Rules" back="/"
+    Page width=680
+      column gap=10
+        text "Say what should happen to which mail." font-size=14 color=dim
+        row gap=8
+          view flex=1
+            OsField value=sentence placeholder="Uber Eats and DoorDash orders go to Food"
+          Button (compiling ? "Writing…" : "Write rule") press=writeRule disabled=(compiling || sentence.trim() == "")
+        row gap=8
+          Button "Build it by hand" press=startByHand variant="ghost" size="sm"
+        text "Only the sentence is sent, to the model that writes rules: no mail." font-size=12.5 color=dim
+        if draft == none && draftProblems.length > 0
+          column gap=4 id="problems"
+            for p in draftProblems key=p
+              text p color=danger font-size=13
+      if draft != none
+        let d = draft ?? blankRule()
+        column gap=14 id="draft"
+          row gap=8 align-items=center
+            text (d.name == "" ? "New rule" : d.name) font-size=15 font-weight=600 flex=1 id="draft-name"
+          column gap=8
+            text "When" font-size=12.5 color=dim
+            if d.when.length == 0
+              text "Nothing yet." font-size=13 color=dim
+            for c in d.when key=`${c.not}${c.any.map(t => t.field + t.match + t.value).join("|")}`
+              let i = d.when.indexOf(c)
+              row gap=6 align-items=center flex-wrap=wrap
+                if i > 0
+                  text "and" font-size=12.5 color=dim
+                Chip words=(`${c.not ? "not " : ""}${c.any.map(t => testWords(t)).join(" or ")}`) drop={dropClause(i)}
+                for t in c.any.filter(t => t.match == "regex" || t.match == "name_regex") key=`${t.value}`
+                  button type=button press={showPattern = showPattern == t.value ? "" : t.value} border=none background=transparent color=dim font=inherit font-size=12 cursor=pointer text-decoration=underline
+                    text "pattern"
+            if showPattern != ""
+              text showPattern font-family=mono() font-size=12.5 padding="6px 10px" background=card border-radius=6 id="pattern"
+          column gap=8
+            text "Do" font-size=12.5 color=dim
+            row gap=6 flex-wrap=wrap
+              if d.do.length == 0
+                text "Nothing yet." font-size=13 color=dim
+              for a in d.do key=`${a.action}${a.value}`
+                let i = d.do.indexOf(a)
+                Chip words=(actionWords(a) + (a.action == "move" && (folded?.folders ?? {})[folderIdOf(a.value)] == none ? " (new folder)" : "")) drop={dropAction(i)}
+          details
+            summary "Add by hand" font-size=13 cursor=pointer color=dim
+            column gap=8 margin-top=10
+              row gap=6 flex-wrap=wrap align-items=center
+                select value=hField font=inherit font-size=13 height=32
+                  for f in ruleFields().filter(f => f != "label" || ruleLabels().length > 0) key=f
+                    option f value=f
+                select value=hMatch font=inherit font-size=13 height=32
+                  for m in matchesOf(hField) key=m
+                    option m value=m
+                if hField == "header"
+                  view width=130
+                    OsField value=hHeader placeholder="Header"
+                view flex=1 min-width=140
+                  OsField value=hValue placeholder="Value"
+              row gap=6
+                Button "And" press={addTest(false, false)} variant="outline" size="xs"
+                Button "Or" press={addTest(true, false)} variant="outline" size="xs" disabled=(d.when.length == 0)
+                Button "And not" press={addTest(false, true)} variant="outline" size="xs"
+              row gap=6 flex-wrap=wrap align-items=center
+                select value=hAction font=inherit font-size=13 height=32
+                  for a in ruleActions() key=a
+                    option a value=a
+                if hAction == "move" || hAction == "label"
+                  view flex=1 min-width=140
+                    OsField value=hActionValue placeholder=(hAction == "move" ? "Folder" : "Label")
+                Button "Add action" press=addAction variant="outline" size="xs"
+          if draftProblems.length > 0
+            column gap=4 id="problems"
+              for p in draftProblems key=p
+                text p color=danger font-size=13
+          column gap=6
+            text `Matches ${tried.hits.length} message${tried.hits.length == 1 ? "" : "s"} here${tried.near.length > 0 ? `, nearly ${tried.near.length} more` : ""}` font-size=13 font-weight=500 id="tried"
+            for m in tried.hits.slice(0, 8) key=m.id
+              text `${fromName(m)} · ${m.env?.subject ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis class="tried-hit"
+            for m in tried.near.slice(0, 3) key=m.id
+              text `nearly: ${fromName(m)} · ${m.env?.subject ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+          if draftId == "" || sentence != ""
+            row gap=8
+              view flex=1
+                OsField value=remark placeholder="What's wrong with it? (e.g. it also caught the promo mails)"
+              Button "Fix" press=writeRule variant="outline" disabled=(compiling || remark.trim() == "")
+          row gap=8
+            Button "Save rule" press=saveRule disabled=(ruleProblems(d).length > 0)
+            Button "Cancel" press={draft = none; draftId = ""; draftProblems = []} variant="ghost"
+      column gap=4
+        text "Your rules" font-size=14 font-weight=600
+        text "They run in this order on new mail in the inbox, on your devices. The first that moves a message wins." font-size=13 color=dim
+        if appliedSaid != ""
+          text appliedSaid font-size=13 id="applied"
+        column margin-top=8 border-top="1px solid" border-color=line
+          if rulesIn(folded).length == 0
+            text "None yet." font-size=13.5 color=dim padding="12px 0"
+          for stored in rulesIn(folded) key=stored.id
+            let r = ruleOfStored(stored)
+            let ch = ruleChips(r)
+            row gap=10 align-items=center padding="12px 0" border-bottom="1px solid" border-color=line class="rule"
+              column flex=1 min-width=0 gap=2
+                text r.name font-size=14 font-weight=500 color=(stored.on == false ? "dim" : "fg")
+                text `${ch.when.join(" and ")} → ${r.do.map(a => actionWords(a)).join(", ")}` font-size=12.5 color=dim
+              Button "Apply to mail here" press={applyRule(`${stored.id}`)} variant="outline" size="xs"
+              Button (stored.on == false ? "Turn on" : "Turn off") press={switchRule(`${stored.id}`)} variant="ghost" size="xs"
+              Button "Edit" press={editRule(`${stored.id}`)} variant="ghost" size="xs"
+              IconBtn glyph="trash-2" label="Delete rule" press={deleteRule(`${stored.id}`)}

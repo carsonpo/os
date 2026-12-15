@@ -1,0 +1,5 @@
+{
+  "note": "Where the vault's block store is (apps/store), compiled into the vault page. `development` counts only while this page is on http://localhost.",
+  "production": "https://store.os.software",
+  "development": "http://localhost:4882"
+}

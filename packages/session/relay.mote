@@ -1,0 +1,31 @@
+// The hand-off's relay (docs/PROTOCOL.md §4.4 step 5): the identity app's answer, still sealed to
+// the asking window's one-time key, passed from a window of the app's origin that cannot open it
+// (the system's browser, when an installed app sent the person there) to the window that asked.
+// Kept by its state for two minutes at most, given out once. The back end cannot open it.
+//
+//   use "pkg:session/relay.mote"        (on the back end of mail, the vault, chat)
+
+model GrantRelay
+  state: string key
+  answer: string
+  until: number
+  index until
+
+fn relayStateOk(state: string): bool = state.length == 26 && onlyOf(state, b32Alphabet())
+
+// (An answer is `take1.{state}.{b64u(e_pk ‖ nonce ‖ ct)}`: 32 + 12 + 64 + 16 bytes sealed.)
+server fn relayPut(state: string, answer: string): bool requires anyone limit 20 per minute by ip
+  if !relayStateOk(state) || osidGrantStateOf(answer) != state || answer.length > 240 fail("That is not an answer.", {kind: "invalid"})?
+  GrantRelay.del(state)?
+  GrantRelay.add({state, answer, until: now() + 120000})?
+  return true
+
+server fn relayTake(state: string): string requires anyone limit 120 per minute by ip
+  if !relayStateOk(state) return ""
+  let row = GrantRelay.get(state)?
+  if row == none return ""
+  GrantRelay.del(state)?
+  return (row?.until ?? 0) > now() ? (row?.answer ?? "") : ""
+
+server every 60000
+  GrantRelay.del({until: between(0, now())})?

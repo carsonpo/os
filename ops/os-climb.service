@@ -1,0 +1,23 @@
+# climb.os.software: autonomous hill-climbing studio (apps/climb). Installed as /etc/systemd/system/os-climb.service.
+# Encrypted climbs/ledger journal + E2EE os-daemon relay (PROTOCOL §9).
+# Its secret in /etc/os/climb.env (root only): MOTE_PEER_SECRET (the same as id's), and optional MOTE_SQL.
+[Unit]
+Description=OS climb (climb.os.software)
+After=network.target os-id.service
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/climb/current
+ExecStart=/srv/os/start.sh 4910
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/climb.env
+Environment=MOTE_DATA=/srv/os/climb/data
+Environment=MOTE_PROXY=1
+Environment=ID_BACKEND=http://127.0.0.1:4900
+
+[Install]
+WantedBy=multi-user.target

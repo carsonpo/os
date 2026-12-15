@@ -1,0 +1,222 @@
+// climb.os.software session, encrypted Climbs journal, and global ID OS integrations.
+
+data idOrigins: json from "./id-origins.json"
+
+fn local(): bool = route.url.startsWith("http://localhost:")
+fn appName(): string = "climb"
+fn appIdOrigin(): string = local() ? `${idOrigins.development}` : `${idOrigins.production}`
+fn appRpId(): string = local() ? "localhost" : "os.software"
+fn apiBase(): string = "https://openrouter.ai/api/v1"
+fn aaIndexUrl(): string = `${appIdOrigin()}/v1/aa-index`
+
+state clAk: bytes? = none
+state clAccount = ""
+state clAddress = ""
+state clSaid = ""
+state clCatalog: json[] = []
+
+fn unlocked(): bool = clAk != none
+
+// ---- Encrypted Climb State Journal ----
+// Ops:
+//   climb.put    {id, name, state, objective, lanes, repos, protectedPaths, rungs, tools, mcp, connectors, budget, optchat, at}
+//   exp.put      {climbId, id, title, lane, hypothesis, prediction, state, deltaPct, llmUsd, computeUsd, why, dontRetry, at}
+//   point.add    {climbId, id, label, value, rung, accepted, at}
+//   node.put     {climbId, id, connector, shape, region, usdPerHr, deadlineAt, state}
+//   approval.put {climbId, id, title, detail, costUsd, state}
+//   feed.add     {climbId, id, kind, text, at}
+//   draft.put    {data: {...}}   (E2EE Architect session & blueprint draft)
+//   draft.clear  {}
+
+fn journalEmpty(): json = {climbs: {}, exps: {}, points: {}, nodes: {}, approvals: {}, feed: {}, draft: none, scrub: none}
+
+fn journalFold(state: json, e: OsEntry): json
+  let climbs: json = {...(state?.climbs ?? {})}
+  let exps: json = {...(state?.exps ?? {})}
+  let points: json = {...(state?.points ?? {})}
+  let nodes: json = {...(state?.nodes ?? {})}
+  let approvals: json = {...(state?.approvals ?? {})}
+  let feed: json = {...(state?.feed ?? {})}
+  let draft: json = state?.draft ?? none
+  let scrub: json = state?.scrub ?? none
+  for op in e.ops
+    let id = `${op.id ?? ""}`
+    let cid = `${op.climbId ?? ""}`
+    if op.op == "climb.put"
+      let prev = climbs[id] ?? {}
+      climbs[id] = {...prev, ...op, id, at: op.at ?? prev.at ?? e.at}
+    else if op.op == "exp.put"
+      let map: json = {...(exps[cid] ?? {})}
+      let prev = map[id] ?? {}
+      map[id] = {...prev, ...op, id, at: op.at ?? prev.at ?? e.at}
+      exps[cid] = map
+    else if op.op == "point.add"
+      let list: json[] = [...(points[cid] ?? [])]
+      list.push({id, label: `${op.label ?? ""}`, value: Number(op.value ?? 0), rung: `${op.rung ?? "L2"}`, accepted: op.accepted == true, at: op.at ?? e.at})
+      points[cid] = list
+    else if op.op == "node.put"
+      let map: json = {...(nodes[cid] ?? {})}
+      map[id] = {...op, id}
+      nodes[cid] = map
+    else if op.op == "approval.put"
+      let map: json = {...(approvals[cid] ?? {})}
+      map[id] = {...op, id, at: op.at ?? e.at}
+      approvals[cid] = map
+    else if op.op == "feed.add"
+      let list: json[] = [...(feed[cid] ?? [])]
+      list.push({id, kind: `${op.kind ?? "talk"}`, text: `${op.text ?? ""}`, at: op.at ?? e.at})
+      feed[cid] = list
+    else if op.op == "draft.put"
+      draft = op.data ?? none
+    else if op.op == "draft.clear"
+      draft = none
+    else if op.op == "scrub.put"
+      scrub = op.data ?? none
+  return {...state, climbs, exps, points, nodes, approvals, feed, draft, scrub}
+
+fn journalId(): bytes = osNamedJournalId("climb", unb32(clAccount)?, "climb")?
+fn journalSealKey(): bytes = osJournalKey(clAk ?? bytes.new(32), journalId()?)?
+fn journalOn(): bool = clAk != none
+fn cachePath(): string = `climb/${clAccount}.climb`
+fn cacheKey(): bytes = osCacheKey(clAk ?? bytes.new(32), unb32(journalDeviceId()?)?)?
+
+live climbDaemons: ClimbDaemonSeen[] = myClimbDaemons() else []
+
+watch journalHead
+  if unlocked()
+    syncClimb()
+
+action syncClimb
+  if !unlocked() || journalSyncing return
+  journalSync()
+  if journalNeedAuth
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      journalSync()
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+
+watch screen.visible
+  if screen.visible && unlocked()
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      syncClimb()
+
+watch net.online
+  if net.online && unlocked()
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      syncClimb()
+
+watch appArrived
+  if appArrived != none && !unlocked()
+    openClimb(appArrived?.ak ?? bytes.new(32), appArrived?.account ?? "", appArrived?.address ?? "")
+
+action loadClimbCatalog
+  if clCatalog.length > 0 return
+  let r: json = net.get(`${apiBase()}/models`) else err => none
+  if r != none
+    clCatalog = r.data ?? []
+
+action openClimb(ak: bytes, account: string, address: string)
+  clAk = ak
+  clAccount = account
+  clAddress = address
+  appKeep(ak, account, address)
+  appEnsureSession(none)
+  loadSharedSecrets(ak, account)
+  let c = journalCacheLoad(cachePath(), cacheKey()?) else none
+  journalBegin(journalId()?, c)
+  syncClimb()
+  loadClimbCatalog()
+  if route.path == "/"
+    go("/c")
+
+task readFragment
+  let f = route.takeFragment()
+  if f.startsWith("take1.")
+    appArrive(f)
+
+every 15000
+  if unlocked() && screen.visible
+    keepTouch("climb")
+
+action lock
+  appLocked()
+  clearSharedSecrets()
+  journalEnd()
+  clAk = none
+  clAccount = ""
+  clAddress = ""
+  go("/")
+
+// ---- Forward-Secret E2EE Relay RPC (`os/v1/daemon-rpc`) ----
+// Sends one encrypted RPC request over the active relay to a linked `os-daemon` and awaits the
+// matching encrypted reply. The relay server only ever sees opaque X25519 + AES-256-GCM ciphertext.
+
+state clSelectedDaemonId = ""
+state clSecretsSyncedDaemon = ""
+
+fn activeClimbDaemon(): ClimbDaemonSeen?
+  if climbDaemons.length == 0 return none
+  let found = climbDaemons.find(d => d.id == clSelectedDaemonId)
+  return found ?? climbDaemons[0]
+
+fn climbDaemonRpc(d: ClimbDaemonSeen, t: string, payload: json, timeoutMs: number): json
+  let xPk = bytes.base64url(d.xPk) else bytes.new(0)
+  if xPk.length != 32 return {ok: false, error: "Linked daemon is missing a valid X25519 key. Re-link it."}
+  let eph = crypto.x25519.keyPair() else none
+  if eph == none return {ok: false, error: "Could not create ephemeral X25519 key."}
+  let ss = crypto.x25519.shared(eph.private, xPk) else bytes.new(0)
+  let okm = crypto.hkdf(ss, {salt: "os/v1/daemon-rpc", info: cat([bytes(d.id), eph.public]), length: 64}) else bytes.new(0)
+  if okm.length != 64 return {ok: false, error: "Key derivation failed."}
+  let reqKey = okm.slice(0, 32)
+  let resKey = okm.slice(32, 64)
+  let reqId = b32(crypto.randomBytes(6))
+  let nonce = crypto.randomBytes(12)
+  let body = bytes(JSON.stringify({id: reqId, t, payload}))
+  let ct = crypto.aes.seal(reqKey, nonce, body, {aad: bytes(`c2d|${d.id}`)}) else bytes.new(0)
+  if ct.length == 0 return {ok: false, error: "Request encryption failed."}
+  let frame = crypto.reveal(bytes.join([eph.public, nonce, ct]))
+  let sent = climbFrameSend(d.id, "c2d", frame) else err => ""
+  if sent == "" return {ok: false, error: "Relay refused frame (check your OS session)."}
+  let deadline = now() + timeoutMs
+  let ephHex = eph.public.hex()
+  while now() < deadline
+    let frames = climbFramePoll(d.id, "d2c") else err => []
+    for f in frames
+      if f.length >= 60 && f.slice(0, 32).hex() == ephHex
+        let plain = crypto.aes.open(resKey, f.slice(32, 44), f.slice(44), {aad: bytes(`d2c|${d.id}`)}) else none
+        if plain != none
+          let parsed: json = JSON.parse(plain.text()) else {}
+          return parsed
+    time.sleep(350)
+  return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Make sure \`bun run src/index.ts run --relay https://climb.os.software\` is running.`}
+
+action syncDaemonSecretsIfNeeded(d: ClimbDaemonSeen)
+  if clSecretsSyncedDaemon == d.id return
+  if sharedOpenRouterKey == "" && sharedFirecrawlKey == "" && sharedExaKey == "" return
+  let res = climbDaemonRpc(d, "secrets_sync", {
+    openrouter: sharedOpenRouterKey,
+    firecrawl: sharedFirecrawlKey,
+    exa: sharedExaKey
+  }, 8000)
+  if res.ok == true
+    clSecretsSyncedDaemon = d.id
+
+// Hooks for shared E2EE ScrubGuardModal (`pkg:ui/scrub.mote`)
+fn scrubActiveDaemonName(): string = activeClimbDaemon()?.name ?? ""
+
+fn scrubRpc(t: string, payload: json, timeoutMs: number): json
+  let d = activeClimbDaemon()
+  if d == none return {ok: false, error: "No linked Climb os-daemon."}
+  return climbDaemonRpc(d, t, payload, timeoutMs)
+
+fn scrubAttachedFolders(): json[]
+  if route.path == "/architect" && archFolders.length > 0
+    return archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`}))
+  let all: json[] = Object.values(folded?.climbs ?? {}).filter(c => c != none)
+  let out: json[] = []
+  for c in all
+    for r in (c.repos ?? [])
+      out.push({alias: `${r.alias ?? "repo"}`, path: `${r.path ?? ""}`})
+  return out.length > 0 ? out : archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`}))

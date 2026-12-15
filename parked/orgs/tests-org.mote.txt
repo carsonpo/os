@@ -1,0 +1,94 @@
+// The organization test as it was in apps/id/tests.mote (parked 2 December 2026).
+
+test "an organization: its domain claimed by DNS, a member invited, their handle signed by the owner"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  given dns "_os.acme.example TXT" answers {records: ["v=spf1 -all"]}
+  // The owner: an os.email account.
+  let keys0 = newKeys()?
+  let k0 = fakeKey()
+  let acct0 = crypto.randomBytes(16)
+  let mk0 = crypto.randomBytes(32)
+  let km0 = makeKeys(mk0, acct0)?
+  let b0 = signupBegin("own", powFor("own")?)?
+  signupFinish(signupWith("own", keys0, acct0, mk0, k0, b0, km0, "", 69)?)?
+  // The organization, its key made in the owner's browser and kept in their keyring.
+  let orgSeed = crypto.randomBytes(32)
+  let orgPk = crypto.ed25519.keyPair(orgSeed)?.public
+  let e0 = osRecordMake(orgSeed, "domain", osDomainValue("acme.example", 0, [orgPk], "os.software", none)?)?
+  let ring = bytes("the keyring, now with the organization's key")
+  expect orgCreate("Acme", "acme.example", osRecordWire(e0), ring, osSign(crypto.randomBytes(32), "keyring", ring)?) fails kind "invalid"
+  expect orgCreate("Acme", "os.email", osRecordWire(e0), ring, osSign(km0.identitySeed, "keyring", ring)?) fails kind "domain"
+  let org = orgCreate("Acme", "acme.example", osRecordWire(e0), ring, osSign(km0.identitySeed, "keyring", ring)?)?
+  let mine0 = orgMine()?
+  expect mine0.length == 1 && mine0[0].role == "owner" && !mine0[0].verified && mine0[0].txt == osTxt(osDomainPrint(e0.body)?, "os.software")
+  // No invitations before the domain is verified; and not verified until DNS says so.
+  let token = crypto.randomBytes(32)
+  let invite = osRecordMake(km0.identitySeed, "invite", {v: 1, org, addr: "mira@acme.example", role: "member", exp: now() + 86400000})?
+  expect inviteCreate(osRecordWire(invite), inviteKey(token)?) fails kind "domain"
+  expect orgVerify(org) fails kind "dns"
+  expect recordAt(osDomainPath("acme.example", 0)?)? == none
+  given dns "_os.acme.example TXT" answers {records: ["v=spf1 -all", mine0[0].txt]}
+  expect orgVerify(org)? == true
+  let tip = osDomainChainCheck("acme.example", [osRecordFromWire(recordAt(osDomainPath("acme.example", 0)?)?)?], -1)?
+  expect tip[0].hex() == orgPk.hex()
+  // Invitations: signed by the inviter, for an address at the domain, as member or admin.
+  let wrongDomain = osRecordMake(km0.identitySeed, "invite", {v: 1, org, addr: "mira@elsewhere.example", role: "member", exp: now() + 86400000})?
+  expect inviteCreate(osRecordWire(wrongDomain), inviteKey(crypto.randomBytes(32))?) fails kind "invalid"
+  let forged = osRecordMake(crypto.randomBytes(32), "invite", {v: 1, org, addr: "mira@acme.example", role: "member", exp: now() + 86400000})?
+  expect inviteCreate(osRecordWire(forged), inviteKey(crypto.randomBytes(32))?) fails kind "invalid"
+  expect inviteCreate(osRecordWire(invite), inviteKey(token)?)? == true
+  // The invited person, with nothing but the link.
+  as none
+  let shown = inviteShow(b32(token))?
+  expect shown.orgName == "Acme" && shown.addr == "mira@acme.example" && shown.verified && shown.by == "own@os.email"
+  expect osVerify(identityOfHandle(shown.inviterHandle)?, "invite", osRecordFromWire(shown.invite)?.body, osRecordFromWire(shown.invite)?.sig)? == true
+  let keys1 = newKeys()?
+  let k1 = fakeKey()
+  let acct1 = crypto.randomBytes(16)
+  let mk1 = crypto.randomBytes(32)
+  let b1 = inviteBegin(b32(token), powFor("mira@acme.example")?)?
+  expect signupFinish(signupWith("mira", keys1, acct1, mk1, k1, b1, makeKeys(mk1, acct1)?, b32(token), 69)?)? == b32(acct1)
+  expect inviteShow(b32(token)) fails kind "invite"
+  expect recordAt(osHandlePath("mira@acme.example")?)? == none
+  expect orgPolicies(org, true, false, false) fails kind "refused"
+  // Back to the owner, who signs the member's handle in their browser.
+  as none
+  let s0 = loginBegin(keys0.loginId)?
+  let g0 = fakeGet(k0, s0.challenge, 1, 5, fakeOrigin())?
+  loginFinish(keys0.loginId, g0.got, signOf(keys0, s0.challenge, g0)?)?
+  let waiting = orgPending(org)?
+  expect waiting.length == 1 && waiting[0].addr == "mira@acme.example"
+  let w = waiting[0]
+  let value = {v: 1, addr: w.addr, account: w.account, identity: b64u(w.identityPk), apps: w.appkeys, noDevices: false, at: now()}
+  expect orgSignHandle(org, w.account, osRecordWire(osRecordMake(crypto.randomBytes(32), "handle", value)?)) fails kind "record"
+  expect orgSignHandle(org, w.account, osRecordWire(osRecordMake(orgSeed, "handle", {...value, addr: "boss@acme.example"})?)) fails kind "invalid"
+  expect orgSignHandle(org, w.account, osRecordWire(osRecordMake(orgSeed, "handle", value)?))? == true
+  let h = osHandleCheck(osRecordFromWire(recordAt(osHandlePath("mira@acme.example")?)?)?, tip)?
+  expect h.account == b32(acct1) && h.apps.length == 2
+  let members = orgMembers(org)?
+  expect members.length == 2 && members.every(m => !m.pending)
+  // Policies: two passkeys holds a handle back; security keys only refuses a passkey that syncs.
+  orgPolicies(org, true, true, false)?
+  let t2 = crypto.randomBytes(32)
+  inviteCreate(osRecordWire(osRecordMake(km0.identitySeed, "invite", {v: 1, org, addr: "noa@acme.example", role: "member", exp: now() + 86400000})?), inviteKey(t2)?)?
+  as none
+  let keys2 = newKeys()?
+  let acct2 = crypto.randomBytes(16)
+  let mk2 = crypto.randomBytes(32)
+  let b2 = inviteBegin(b32(t2), powFor("noa@acme.example")?)?
+  expect signupFinish(signupWith("noa", keys2, acct2, mk2, fakeKey(), b2, makeKeys(mk2, acct2)?, b32(t2), 77)?) fails kind "passkey"
+  let b3 = inviteBegin(b32(t2), powFor("noa@acme.example")?)?
+  signupFinish(signupWith("noa", keys2, acct2, mk2, fakeKey(), b3, makeKeys(mk2, acct2)?, b32(t2), 69)?)?
+  as none
+  let s9 = loginBegin(keys0.loginId)?
+  let g9 = fakeGet(k0, s9.challenge, 2, 5, fakeOrigin())?
+  loginFinish(keys0.loginId, g9.got, signOf(keys0, s9.challenge, g9)?)?
+  let waiting2 = orgPending(org)?
+  let w2 = waiting2[0]
+  let v2 = {v: 1, addr: w2.addr, account: w2.account, identity: b64u(w2.identityPk), apps: w2.appkeys, noDevices: false, at: now()}
+  expect orgSignHandle(org, w2.account, osRecordWire(osRecordMake(orgSeed, "handle", v2)?)) fails kind "waiting"
+

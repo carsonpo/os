@@ -1,0 +1,193 @@
+// chat.os.software: conversations by address, inside an organization and
+// across organizations, and calls.
+
+state chats: Chat[] = seedChats()
+state draft = ""
+state chatQuery = ""
+state startingChat = false
+state verifiedNow: string[] = []
+
+action send(conv: string)
+  if draft.trim() == "" return
+  chats.push({id: uid(), conv, by: "me", text: draft.trim(), at: "now", attach: none})
+  draft = ""
+
+component ChatView(open: string)
+  let c = convs().find(x => x.id == open)
+  row flex=1 min-height=0
+    if !screen.phone || c == none
+      column width=(screen.phone ? "100%" : "320px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
+        tablet width=280
+        ConvList
+    if !screen.phone || c != none
+      column flex=1 min-width=0 min-height=0
+        if c != none
+          Conversation c=c
+        else
+          Empty words="No conversation selected"
+  NewChat
+
+component ConvList
+  column flex=1 min-height=0
+    row flex-shrink=0 gap=6 align-items=center height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+      Search value=chatQuery placeholder="Search"
+      Tool glyph="square-pen" label="New conversation" press={startingChat = true}
+    column flex=1 overflow-y=auto padding="8px 0"
+      for c in convs().filter(x => x.name.toLowerCase().includes(chatQuery.toLowerCase())) key=c.id
+        ConvRow c=c
+
+component ConvRow(c: Conv)
+  let on = route.path == `/chat/${c.id}`
+  link href=`/chat/${c.id}` text-decoration=none color=fg display=flex gap=11 align-items=center padding="9px 10px" margin="0 6px" border-radius=8 background=(on ? "card" : "transparent")
+    hover background=card
+    if c.who.length == 1
+      Face id=c.who[0] size=34
+    else
+      view width=34 height=34 border-radius=50% background=card color=dim display=flex align-items=center justify-content=center flex-shrink=0
+        icon "users" size=15 stroke-width=1.75
+    column flex=1 min-width=0 gap=1
+      row gap=6 align-items=baseline
+        text c.name font-size=14 font-weight=(c.unread > 0 ? 600 : 400) white-space=nowrap overflow=hidden text-overflow=ellipsis flex=1
+        text c.at font-size=12 color=dim flex-shrink=0
+      row gap=6 align-items=center
+        text c.last font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis flex=1
+        if !c.verified && !verifiedNow.includes(c.id)
+          icon "shield-question" size=13 color=warn
+        if c.unread > 0
+          view width=6 height=6 border-radius=50% background=fg flex-shrink=0
+
+component Conversation(c: Conv)
+  let msgs = chats.filter(x => x.conv == c.id)
+  let verified = c.verified || verifiedNow.includes(c.id)
+  let p = person(c.who[0])
+  column flex=1 min-height=0
+    row flex-shrink=0 align-items=center gap=10 height=52 box-sizing=border-box padding="0 10px 0 16px" border-bottom="1px solid" border-color=line
+      phone padding="0 8px"
+      if screen.phone
+        link href="/chat" aria-label="Back" color=fg display=flex padding=5 border-radius=7
+          icon "chevron-left" size=20 stroke-width=1.75
+      column flex=1 min-width=0 gap=0
+        text c.name font-size=14.5 font-weight=600 white-space=nowrap overflow=hidden text-overflow=ellipsis line-height=1.3
+        text (c.who.length == 1 ? p.addr : `${c.who.length + 1} people`) font-size=12.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis line-height=1.3
+      Tool glyph="phone" label="Voice call" press={go(`/call/${c.id}`)}
+      Tool glyph="video" label="Video call" press={go(`/call/${c.id}`)}
+    column flex=1 overflow-y=auto
+      column max-width=720 width=100% box-sizing=border-box margin="0 auto" padding="20px 24px" gap=2
+        phone padding="14px 12px"
+        row justify-content=center padding-bottom=14
+          if verified
+            Note (c.scope == "fed" && !screen.phone ? "End-to-end encrypted. Keys verified by kestrel.works." : "End-to-end encrypted") glyph="lock" tone="ok"
+          else
+            Note "End-to-end encrypted, not yet verified" glyph="shield-question" tone="warn"
+        if !verified
+          VerifyCard c=c
+        for m, i in msgs key=m.id
+          let first = i == 0 || msgs[i - 1].by != m.by
+          Said m=m first=first group=(c.who.length > 1)
+    Composer conv=c.id
+
+component VerifyCard(c: Conv)
+  let p = person(c.who[0])
+  column gap=14 padding=18 margin-bottom=16 border="1px solid" border-color=line border-radius=10
+    column gap=4
+      text `Verify ${p.name}` font-size=14 font-weight=600
+      text `${p.addr} is a personal address, so no organization vouches for its key. Compare these numbers with ${p.name.split(" ")[0]} in person or on a call.` font-size=13.5 color=dim line-height=1.5 max-width=520
+    grid grid-template-columns="repeat(4, auto)" justify-content=start gap="6px 20px" font-family=mono() font-size=15 letter-spacing="0.04em"
+      phone gap="6px 14px" font-size=14
+      for g in ["31048", "77215", "09863", "44120", "58301", "26697", "81054", "13379"] key=g
+        text g
+    row gap=8
+      Button "They match" press={verifiedNow.push(c.id)} size="sm"
+      Button "They don't" press={toast("Conversation blocked")} variant="outline" size="sm"
+
+component Said(m: Chat, first: bool, group: bool)
+  let mine = m.by == "me"
+  row justify-content=(mine ? "flex-end" : "flex-start") gap=8 margin-top=(first ? 12 : 0) align-items=flex-end
+    if !mine && group
+      view width=26 flex-shrink=0
+        if first
+          Face id=m.by size=26
+    column align-items=(mine ? "flex-end" : "flex-start") gap=3 max-width="min(520px, 80%)"
+      if first && !mine && group
+        text person(m.by).name font-size=12 color=dim padding-left=2
+      column gap=6 padding="8px 12px" border-radius=16 background=(mine ? "fg" : "card") color=(mine ? "bg" : "fg") font-size=14.5 line-height=1.45
+        if m.attach != none
+          row gap=6 align-items=center font-size=13 opacity=0.75
+            icon "paperclip" size=13
+            text (m.attach ?? "")
+        text m.text
+      text m.at font-size=11.5 color=dim padding="0 4px"
+
+component Composer(conv: string)
+  row flex-shrink=0 gap=8 align-items=center padding="10px 14px 14px"
+    phone padding="8px 10px 10px"
+    row flex=1 align-items=center gap=4 height=40 padding="0 6px 0 4px" border="1px solid" border-color=line border-radius=20
+      Tool glyph="plus" label="Attach" press={toast("Attach")}
+      input value=draft placeholder="Message" submit={send(conv)} border=none background=transparent color=fg font=inherit font-size=14.5 flex=1 min-width=0 outline=none
+      button type=button aria-label="Send" press=send(conv) width=28 height=28 border-radius=50% border=none background=fg color=bg display=flex align-items=center justify-content=center cursor=pointer flex-shrink=0 opacity=(draft.trim() == "" ? 0.25 : 1) transition="opacity 120ms"
+        icon "arrow-up" size=15 stroke-width=2.25
+
+component NewChat
+  state to = "noor@kestrel.works"
+  Dialog open=startingChat title="New conversation" description="Enter anyone's address, in your organization or outside it."
+    column gap=16
+      Field value=to placeholder="name@domain"
+      row gap=11 align-items=center
+        Face id="noor" size=34
+        column flex=1 min-width=0 gap=2
+          text "Noor Haddad" font-size=14 font-weight=500
+          Note "Key verified by kestrel.works" glyph="badge-check" tone="ok"
+      row gap=8 justify-content=flex-end
+        Button "Cancel" press={startingChat = false} variant="ghost"
+        Button "Start" press={startingChat = false; go("/chat/c1")}
+
+// A call: everyone's tile, a shared screen, and the controls.
+component CallView(id: string)
+  state mic = true
+  state cam = true
+  state sharing = false
+  let c = convs().find(x => x.id == id)
+  column height=100dvh background="#0c0c0c" color="#ededed"
+    row align-items=center gap=12 height=52 padding="0 18px" padding-top="env(safe-area-inset-top)"
+      text (c?.name ?? "Call") font-size=14.5 font-weight=600
+      text "12:04" font-size=13 color="#8b8b8b" font-variant-numeric=tabular-nums
+      view flex=1
+      row gap=6 align-items=center font-size=12.5 color="#8b8b8b"
+        icon "lock" size=13 color="#4cc38a"
+        text "Encrypted, peers verified"
+    grid flex=1 min-height=0 gap=8 padding="0 12px" grid-template-columns=(screen.phone ? "1fr" : "2.2fr 1fr") grid-template-rows=(screen.phone ? "2fr 1fr 1fr" : "1fr 1fr")
+      view grid-row=(screen.phone ? "auto" : "span 2") border-radius=10 overflow=hidden position=relative background="#161616"
+        column position=absolute inset=24 background="#fafafa" color="#111111" padding=24 gap=10 border-radius=4
+          phone inset=12 padding=14
+          text "Kestrel launch plan" font-weight=600 font-size=17
+          for w in ["72%", "58%", "66%", "44%"] key=w
+            view height=8 width=w border-radius=2 background="#ebebeb"
+          view flex=1 margin-top=6 border-radius=4 background="#f0f0f0"
+        TileName name="Noor's screen"
+      CallTile id="noor" talking=true
+      CallTile id="me" talking=false
+    row justify-content=center gap=10 padding="16px 0" padding-bottom="max(18px, env(safe-area-inset-bottom))"
+      CallButton glyph=(mic ? "mic" : "mic-off") label="Microphone" on=mic press={mic = !mic}
+      CallButton glyph=(cam ? "video" : "video-off") label="Camera" on=cam press={cam = !cam}
+      if !screen.phone
+        CallButton glyph="monitor-up" label="Share screen" on=(!sharing) press={sharing = !sharing}
+      CallButton glyph="ellipsis" label="More" on=true press={toast("Relay only · devices · stats")}
+      button type=button aria-label="Leave" press={go(`/chat/${id}`)} width=60 height=44 border-radius=22 border=none background="#e5484d" color=#ffffff display=flex align-items=center justify-content=center cursor=pointer
+        hover opacity=0.9
+        icon "phone-off" size=18 stroke-width=1.75
+
+component CallTile(id: string, talking: bool)
+  let p = person(id)
+  view border-radius=10 overflow=hidden position=relative background="#161616" display=flex align-items=center justify-content=center min-height=110 box-shadow=(talking ? "inset 0 0 0 1.5px #ededed" : "none")
+    view width=64 height=64 border-radius=50% background="#242424" color="#a0a0a0" display=flex align-items=center justify-content=center font-size=22 font-weight=500
+      phone width=48 height=48 font-size=17
+      text initials(p.name)
+    TileName name=(id == "me" ? "You" : p.name)
+
+component TileName(name: string)
+  text name position=absolute left=10 bottom=9 font-size=12.5 color="#ededed" padding="2px 7px" border-radius=5 background="#000000a6"
+
+component CallButton(glyph: string, label: string, on: bool, press: () => none)
+  button type=button aria-label=label title=label press=press width=44 height=44 border-radius=50% border=none background=(on ? "#1f1f1f" : "#ededed") color=(on ? "#ededed" : "#111111") display=flex align-items=center justify-content=center cursor=pointer
+    hover background=(on ? "#2a2a2a" : "#ffffff")
+    icon glyph size=18 stroke-width=1.75

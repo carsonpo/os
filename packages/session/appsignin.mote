@@ -1,0 +1,203 @@
+// An app's own sign-in in the page (PLAN.md §24.5.3; PROTOCOL §4.3, §4.4): to the identity app
+// and back with the app's key (AK_app), or one passkey touch from this device's own record of it,
+// or no touch from a kept session (keep.mote). Lifted from the vault; the vault and chat take it.
+//
+// The program says which app it is and where the identity app and the passkeys are:
+//   appName()       "vault", "chat", …
+//   appIdOrigin()   the identity app's origin (from its id-origins.json)
+//   appRpId()       "os.software", or "localhost" in development
+// and opens itself when `appArrived` is set (watch it): the app's key, the account and the
+// address, however they came. It passes the identity app's answer (a fragment that begins
+// "take1.") to `appArrive`, keeps the session with `appKeep` once open, and on lock calls
+// `appLocked`. Keys are only in plain state while unlocked; never in `persist`, `store`, a log or
+// a URL.
+//
+//   use "pkg:session/appsignin.mote"    (in the page; the back end takes member.mote)
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/device.mote"
+use "pkg:session/keep.mote"
+
+wants fn appName(): string
+wants fn appIdOrigin(): string
+wants fn appRpId(): string
+
+// What opens the app: its key, the account and the address.
+shape AppOpened
+  ak: bytes
+  account: string
+  address: string
+
+// This device's record of the app's key (PROTOCOL §4.3: an app's own record): the device key
+// wrapped by each passkey's PRF output for this device's salt, sealing the key and the address.
+shape AppDevice
+  account: string
+  address: string
+  devSalt: string
+  creds: string[]
+  wraps: json
+  sealed: DeviceLock
+
+state appArrived: AppOpened? = none
+state appDevice: AppDevice? = none
+state appDeviceRead = false
+state appSaid = ""
+// This window sent the person to the identity app and is still here: it waits for the answer.
+state appWaiting = false
+// Server session health: "ok" | "reauth" | "offline" | "expired".
+state appSessionStatus = "ok"
+state appSessionChecking = false
+
+shape AppWhoFetch
+  ok: bool
+  kind: string
+  who: string
+
+fn appFetchWho(): AppWhoFetch
+  return {ok: true, kind: "", who: whoAmI()?}
+
+// Verifies the server session cookie; if lapsed and an app signing key is provided, silently
+// re-authenticates via signed challenge (PROTOCOL §3.3). Never blanks cached UI.
+action appEnsureSession(signKey: bytes?)
+  let o = appArrived
+  if o == none || appSessionChecking return
+  let acct = o?.account ?? ""
+  if acct == "" return
+  appSessionChecking = true
+  let w = appFetchWho() else err => {ok: false, kind: err.kind, who: ""}
+  if w.ok && w.who == acct
+    appSessionStatus = "ok"
+    appSessionChecking = false
+    return
+  if !w.ok && (w.kind == "offline" || w.kind == "timeout")
+    appSessionStatus = "offline"
+    appSessionChecking = false
+    return
+  let sk = signKey
+  if sk != none && (sk?.length ?? 0) == 32
+    appSessionStatus = "reauth"
+    let c = appChallenge(acct) else err => none
+    if c != none
+      let signed = signInSigned(acct, c ?? bytes.new(32), crypto.ed25519.sign(sk ?? bytes.new(32), osidAppLoginMessage(appName(), c ?? bytes.new(32))?)?) else err => ""
+      if signed == acct
+        appSessionStatus = "ok"
+        appSessionChecking = false
+        return
+  appSessionChecking = false
+  appSessionStatus = net.online ? "expired" : "offline"
+
+fn appDeviceKey(): string = `${appName()}-device`
+fn appSecretsLabel(): string = `${appName()}-secrets`
+fn appSecrets(ak: bytes, address: string): bytes = bytes(JSON.stringify({ak: b64uSecret(ak), address}))
+fn appNoDevice(): AppDevice = {account: "", address: "", devSalt: "", creds: [], wraps: {}, sealed: {nonce: "", ct: ""}}
+
+// This device's record read; and, if nothing is open, the kept session (no touch).
+task appReadDevice
+  appDevice = db.get(appDeviceKey()) else none
+  if appArrived == none
+    appOpenKept()
+  appDeviceRead = true
+
+action appOpenKept
+  let k = keepOpen(appName())
+  if k == none return
+  let s: json = JSON.parse(k?.secrets?.text() ?? "{}")
+  appArrived = {ak: unb64u(`${s.ak}`)?, account: k?.account ?? "", address: `${s.address}`}
+
+// The session kept on this device (keep.mote), once the app is open.
+action appKeep(ak: bytes, account: string, address: string)
+  keepSave(appName(), account, appSecrets(ak, address), true) else false
+
+action appLocked
+  keepDrop(appName())
+  appArrived = none
+
+// To the identity app, with a one-time key pair; its private half kept for the round trip.
+// In a tab this window leaves, and the answer comes back to it. An installed app's window may
+// stay where it is while the identity app opens in the system's browser (PROTOCOL §4.4 step 5):
+// it then waits, for five minutes at most, for the answer to be relayed to it by its state, or
+// for a session kept by the browser's own window of this origin where the two share storage.
+action appSignInWithOs
+  let pair = crypto.x25519.keyPair()?
+  let state = b32(crypto.randomBytes(16))
+  // (Kept in the clear for the round trip on purpose, and deleted on arrival: said so to H460.)
+  db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state}))?
+  go(`${appIdOrigin()}/#${osidGrantRequest(appName(), pair.public, state)?}`)
+  time.sleep(1500)
+  appWaiting = true
+  for i in Array.from({length: 150}, (_, k) => k)
+    if appArrived != none || !appWaiting
+      appWaiting = false
+      return
+    let answer = relayTake(state) else ""
+    if answer != ""
+      appWaiting = false
+      appArrive(answer)
+      return
+    if keepOpen(appName()) != none
+      appWaiting = false
+      appOpenKept()
+      return
+    time.sleep(2000)
+  appWaiting = false
+
+// Back from the identity app: the answer out of the address first, opened, the token redeemed.
+action appArrive(f: string)
+  let kept: json = db.get("grant") else none
+  let st = osidGrantStateOf(f)
+  if kept == none || `${kept.state}` != st
+    // Not this window's to open: the installed app that asked waits for it (§4.4 step 5).
+    let passed = st == "" ? false : (relayPut(st, f) else false)
+    appSaid = passed ? "Signed in. Go back to the app's window: you can close this one." : "That sign-in was not started here. Try again."
+    return
+  db.del("grant") else false
+  let opened = osidGrantOpen(f, appName(), bytes.base64url(`${kept.sk}`)?, route.origin, `${kept.state}`)?
+  if opened == none
+    appSaid = "That sign-in did not open. Try again."
+    return
+  let r = signInWith(opened?.token ?? bytes.new(0), bytes.base64url(`${kept.pk}`)?) else err => none
+  if r == none
+    appSaid = "That sign-in wasn't taken here. Try again."
+    return
+  appArrived = {ak: opened?.akApp ?? bytes.new(32), account: r?.account ?? "", address: r?.address ?? ""}
+
+// One touch here next time: a new device key, wrapped by the passkey's PRF output for this
+// device's salt, sealing the app's key and the address.
+action appTrust
+  let o = appArrived
+  if o == none return
+  let open: AppOpened = o ?? {ak: bytes.new(32), account: "", address: ""}
+  let ids = myPasskeys()?
+  if ids.length == 0 fail("No passkeys were found for this account.")?
+  let devSalt = crypto.randomBytes(32)
+  let got = passkey.get({rpId: appRpId(), allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: devSalt}}}})?
+  let prf: bytes = got.prf.first ?? bytes.new(0)
+  if prf.length != 32 fail("That passkey can't protect a key here.")?
+  let dk = crypto.randomBytes(32)
+  let saltHex = devSalt.hex()
+  let wraps: json = {}
+  wraps[`${got.id}`] = deviceWrapKey("osid/v1", prf, dk, saltHex)?
+  let rec: AppDevice = {account: open.account, address: open.address, devSalt: devSalt.base64url(), creds: [`${got.id}`], wraps, sealed: deviceLock("osid/v1", dk, appSecretsLabel(), appSecretsLabel(), appSecrets(open.ak, open.address), saltHex)?}
+  // (Ciphertexts, a salt and public ids: said so to Mote's key-bytes check, H460.)
+  db.set(appDeviceKey(), crypto.reveal(rec))?
+  appDevice = crypto.reveal(rec)
+
+action appForget
+  db.del(appDeviceKey()) else false
+  appDevice = none
+
+// One touch: this device's record opened with the passkey's PRF output.
+action appUnlock
+  let d = appDevice
+  if d == none return
+  let rec: AppDevice = d ?? appNoDevice()
+  let devSalt = bytes.base64url(rec.devSalt)?
+  let got = passkey.get({rpId: appRpId(), allowCredentials: rec.creds.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: devSalt}}}}) else err => none
+  if got == none fail("Couldn't unlock with that passkey.")?
+  let prf: bytes = got?.prf?.first ?? bytes.new(0)
+  let lock = rec.wraps[`${got?.id ?? ""}`]
+  let dk = lock == none ? none : deviceUnwrapKey("osid/v1", prf, lock, devSalt.hex())?
+  let plain = dk == none ? none : deviceUnlock("osid/v1", dk ?? bytes.new(32), appSecretsLabel(), appSecretsLabel(), rec.sealed, devSalt.hex())?
+  if plain == none fail("This device's saved key no longer opens. Sign in with OS.")?
+  let s: json = JSON.parse(plain?.text() ?? "{}")
+  appArrived = {ak: unb64u(`${s.ak}`)?, account: rec.account, address: `${s.address}`}

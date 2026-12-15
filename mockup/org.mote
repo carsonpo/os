@@ -1,0 +1,156 @@
+// The organization (id.os.software/org) and the account (id.os.software/account).
+
+state orgTab = "Members"
+state inviting = false
+state pickedDomain = "fernhill.co"
+state twoKeys = true
+state hardOnly = true
+state trustedOk = true
+state recovery = false
+state recoveryAsk = false
+
+action setRecovery(on: bool)
+  if on
+    recoveryAsk = true
+  else
+    recovery = false
+
+// Text tabs with a line under the open one.
+component Tabbed(value: string, options: string[])
+  row gap=20 border-bottom="1px solid" border-color=line
+    for o in options key=o
+      button o type=button press={value = o} padding="0 0 10px" margin-bottom=-1 border=none border-bottom="1.5px solid" border-color=(value == o ? "fg" : "transparent") background=transparent color=(value == o ? "fg" : "dim") font=inherit font-size=13.5 font-weight=(value == o ? 500 : 400) cursor=pointer
+
+component OrgView
+  column flex=1 min-height=0
+    PaneHead title="Fernhill"
+    Page width=720
+      column gap=20
+        column gap=6
+          text "Fernhill" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          Note "fernhill.studio verified" glyph="badge-check" tone="ok"
+        Tabbed value=orgTab options=["Members", "Domains", "Policies"]
+      match orgTab
+        "Members"
+          Members
+        "Domains"
+          Domains
+        else
+          Policies
+  Dialog open=inviting title="Invite a member" description="They'll create an account with a password, an Account Key and passkeys."
+    column gap=16
+      row align-items=center height=38 border="1px solid" border-color=line border-radius=7 padding="0 11px"
+        input value="mira" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none
+        text "@fernhill.studio" color=dim font-size=14
+      Select value="Member" options=["Member", "Admin"]
+      text "You'll get a link to send them. Its secret never reaches the server." font-size=13 color=dim line-height=1.5
+      row gap=8 justify-content=flex-end
+        Button "Cancel" press={inviting = false} variant="ghost"
+        Button "Create link" press={inviting = false; toast("Invitation link copied")}
+
+component Members
+  column gap=36
+    column gap=0
+      row gap=12 align-items=center padding-bottom=12
+        text "4 members" font-size=14 font-weight=600 flex=1
+        Button "Invite" press={inviting = true} size="sm"
+      column border-top="1px solid" border-color=line
+        for m in members() key=m.id
+          let p = person(m.id)
+          row gap=12 align-items=center padding="10px 0" border-bottom="1px solid" border-color=line
+            Face id=m.id size=30
+            Two title=(m.id == "me" ? `${p.name} (you)` : p.name) sub=p.addr
+            if m.keys < 2
+              Note "1 passkey" glyph="triangle-alert" tone="warn"
+            else if !screen.phone
+              text "2 passkeys" font-size=12.5 color=dim
+            text m.role font-size=13 color=dim width=56 text-align=right
+    Section title="Pending invitations"
+      for v in invites() key=v[0]
+        SetRow glyph="mail"
+          Two title=v[0] sub=`${v[1]} · ${v[2]}`
+          Button "Revoke" press={toast("Revoked")} variant="ghost" size="sm"
+
+component Domains
+  column gap=36
+    column border-top="1px solid" border-color=line
+      for d in domains() key=d.name
+        row gap=12 align-items=center padding="12px 0" border-bottom="1px solid" border-color=line cursor=pointer press={pickedDomain = d.name}
+          Two title=d.name sub=(d.mailboxes > 0 ? `${d.mailboxes} mailboxes` : "No mailboxes yet")
+          if d.state == "verified"
+            Note "Verified" glyph="badge-check" tone="ok"
+          else
+            Note "2 of 5 records found" glyph="clock" tone="warn"
+      row padding="12px 0"
+        Button "Add domain" press={toast("Add domain")} variant="outline" size="sm"
+    column gap=4
+      row gap=12 align-items=center
+        text `DNS records for ${pickedDomain}` font-size=14 font-weight=600 flex=1
+        Button "Check again" press={toast("Checked just now")} variant="outline" size="sm"
+      text "Add these at your DNS host. Your browser checks them independently too." font-size=13.5 color=dim line-height=1.5
+      column margin-top=8 border-top="1px solid" border-color=line
+        for r in records() key=r.host
+          row gap=12 align-items=flex-start padding="12px 0" border-bottom="1px solid" border-color=line
+            icon (r.ok ? "circle-check" : "circle-dashed") size=15 color=(r.ok ? "ok" : "dim") stroke-width=1.75 flex-shrink=0 margin-top=2
+            column flex=1 min-width=0 gap=3
+              row gap=8 align-items=baseline
+                text r.kind font-size=12.5 color=dim width=28 flex-shrink=0
+                text r.host font-family=mono() font-size=12.5 white-space=nowrap overflow=hidden text-overflow=ellipsis
+              text r.value font-family=mono() font-size=12 color=dim word-break=break-all line-height=1.5 padding-left=36
+            Tool glyph="copy" label="Copy" press={toast("Copied")}
+
+component Policies
+  column gap=36
+    Section title="Sign-in" note="Applies to every member from their next sign-in."
+      SetRow glyph="key-round"
+        Two title="Require two passkeys" sub="Members can't finish joining with one"
+        Switch on=twoKeys
+      SetRow glyph="usb"
+        Two title="Security keys only" sub="No phone, laptop or synced passkeys"
+        Switch on=hardOnly
+      SetRow glyph="laptop"
+        Two title="Allow trusted devices" sub="A passkey alone reopens a trusted device"
+        Switch on=trustedOk
+    Section title="Recovery" note="Without a recovery key, the organization can't read a member's mail, even after they leave."
+      SetRow glyph="life-buoy"
+        Two title="Organization recovery key" sub=(recovery ? "On. Members have been told." : "Off")
+        Switch value=recovery change=setRecovery
+  Dialog open=recoveryAsk title="Turn on a recovery key?" description="Owners will be able to open any member's mail. Every member is told, now and when they join."
+    row gap=8 justify-content=flex-end
+      Button "Cancel" press={recoveryAsk = false} variant="ghost"
+      Button "Turn on" press={recovery = true; recoveryAsk = false} variant="destructive"
+
+component AccountView
+  column flex=1 min-height=0
+    PaneHead title="Account"
+    Page width=600
+      row gap=14 align-items=center
+        Face id="me" size=44
+        column gap=2 flex=1 min-width=0
+          text "Ada Okafor" font-size=17 font-weight=600 letter-spacing="-0.01em"
+          text "ada@fernhill.studio" font-size=13.5 color=dim
+        if screen.phone
+          Button "Organization" press={go("/org")} variant="outline" size="sm"
+      Section title="Passkeys" note="Every sign-in needs one. You can have two."
+        for k in passkeys() key=k.id
+          SetRow glyph=(k.kind == "Security key" ? "usb" : "fingerprint")
+            Two title=k.name sub=`Added ${k.added}`
+            Button "Remove" press={toast("Removing one needs the other")} variant="ghost" size="sm"
+      Section title="Devices" note="A trusted device signs in with a passkey alone. The password itself is never stored."
+        for d in devices() key=d.id
+          SetRow glyph=d.kind
+            Two title=(d.here ? `${d.name} (this device)` : d.name) sub=`${d.trusted ? "Trusted" : "Not trusted"} · ${d.seen}`
+            Button (d.trusted ? "Untrust" : "Sign out") press={toast("Done")} variant="ghost" size="sm"
+      Section title="Password and Account Key" note="Nobody can reset these for you."
+        SetRow glyph="lock-keyhole"
+          Two title="Password" sub="Changed 12 Oct 2026"
+          Button "Change" press={toast("Change password")} variant="outline" size="sm"
+        SetRow glyph="file-key-2"
+          Two title="Emergency Kit" sub="Created 12 Oct 2026"
+          Button "New kit" press={toast("New Emergency Kit")} variant="outline" size="sm"
+      Section title="Key fingerprint" note="Others can compare this to check they're really writing to you."
+        text "4721 9930 1846 0257 6613 8840 2291 0573 3316 9902" font-family=mono() font-size=13.5 letter-spacing="0.02em" line-height=1.7 padding="12px 0" border-bottom="1px solid" border-color=line
+      Section title="Session"
+        SetRow glyph="log-out"
+          Two title="Sign out everywhere" sub="Every app and device, including this one"
+          Button "Sign out" press={go("/signin")} variant="outline" size="sm"

@@ -1,0 +1,395 @@
+// code.os.software screens (NEXT_UP_PLAN §8.4):
+// 3-zone Desktop Command Workspace + Mobile tabs built on Mote Kit, OsRail, Multi-Folder
+// Workspaces, OptChat v3 Cost/View Inspector, and Shared OpenRouter Explorer.
+
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("settings"), icon("folder"), icon("folder-plus"), icon("terminal"), icon("git-branch"), icon("check"), icon("x"), icon("play"), icon("square"), icon("cpu"), icon("sparkles"), icon("chevron-left"), icon("file-code"), icon("shield-alert"), icon("sliders-horizontal"), icon("send"), icon("link"), icon("shield")]
+state glyphsNamed: string[] = glyphs()
+
+fn openThreadId(): string = route.path.startsWith("/t/") ? route.path.slice(3) : ""
+
+fn wsList(): json[] = Object.values(folded?.workspaces ?? {}).filter(w => w != none).toSorted((a, b) => Number(b.at) - Number(a.at))
+fn threadsAll(): json[] = Object.values(folded?.threads ?? {}).filter(t => t != none).toSorted((a, b) => Number(b.updated ?? b.at) - Number(a.updated ?? a.at))
+fn threadsInWs(wsId: string): json[] = threadsAll().filter(t => `${t.wsId}` == wsId)
+fn threadOf(id: string): json = folded?.threads == none ? none : folded.threads[id]
+fn wsOf(id: string): json = folded?.workspaces == none ? none : folded.workspaces[id]
+fn entriesOf(tid: string): json[] = folded?.entries == none ? [] : (folded.entries[tid] ?? [])
+fn pendingApprovals(): json[] = Object.values(folded?.approvals ?? {}).filter(a => a != none && a.state == "pending")
+
+// ---- UI State ----
+state linkOpen = false
+state pairCode = ""
+state pairMachine = ""
+state linkSaid = ""
+
+state newWsOpen = false
+state wsName = ""
+state wsDaemon = ""
+state wsFolders: json[] = [{alias: "os", path: "/Users/studio/os", host: "local", isGit: true, role: "primary"}]
+state addAlias = ""
+state addPath = ""
+state addRole = "companion"
+
+state newThreadOpen = false
+state ntWsId = ""
+state ntTitle = ""
+state ntWorktree = true
+state ntAuto = false
+
+state workbenchTab = "Diff"
+state wbOpen = true
+state mobileTab = "Threads"
+state promptText = ""
+state atEnd = true
+state orOpen = false
+state orRole = "main"
+state editFileText = "// Select a file from any attached workspace folder to inspect or edit.\n"
+state termOutput = "$ os-daemon connected · multi-folder PTY ready\n"
+
+// ---- Actions ----
+action linkMachine
+  let code = pairCode.trim().toLowerCase().replaceAll("-", "")
+  if code.length != 16
+    linkSaid = "Enter the 16-character pairing code printed by `os-daemon link` (e.g. abcd-efgh-ijkl-mnop)."
+    return
+  let rawSecret = unb32(code) else bytes.new(0)
+  if rawSecret.length != 10
+    linkSaid = "Pairing code must be 16 base32 characters (a-z, 2-7)."
+    return
+  let pairHash = sha([bytes("os/v1/daemon-pair"), rawSecret]) else bytes.new(0)
+  let pairId = pairHash.length >= 16 ? b32(pairHash.slice(0, 16)) : ""
+  let got = pairId != "" ? (pairGet(pairId) else none) : none
+  if got == none
+    linkSaid = "Pairing code not found or expired (codes expire after 10 minutes). Re-run `os-daemon link` on your machine."
+    return
+  let bundle: json = JSON.parse(got ?? "{}") else {}
+  let bid = `${bundle.id ?? ""}`
+  let bname = `${bundle.name ?? ""}`
+  let signPk = `${bundle.signPk ?? ""}`
+  let xPk = `${bundle.xPk ?? ""}`
+  let tag = `${bundle.tag ?? ""}`
+  let signRaw = bytes.base64url(signPk) else bytes.new(0)
+  let xRaw = bytes.base64url(xPk) else bytes.new(0)
+  let checkMac = crypto.hmac(rawSecret, cat([bytes("os/v1/daemon-pair"), signRaw, xRaw, bytes(bname)])) else bytes.new(0)
+  if bid == "" || signRaw.length != 32 || xRaw.length != 32 || checkMac.hex() != tag
+    linkSaid = "Pairing tag verification failed. Check the 16-character code and try again."
+    return
+  let label = pairMachine.trim() == "" ? bname : pairMachine.trim()
+  let rec = bytes(JSON.stringify({v: 1, id: bid, name: label, signPk, xPk, at: now()}))
+  let ok = daemonLink(bid, label, signPk, xPk, rec) else err => false
+  if !ok
+    linkSaid = "Couldn't link machine. Try again."
+    return
+  pairCode = ""
+  pairMachine = ""
+  linkSaid = ""
+  linkOpen = false
+
+action unlinkMachine(id: string)
+  daemonUnlink(id) else false
+
+action addDraftFolder
+  let p = addPath.trim()
+  if p == "" return
+  let al = addAlias.trim() == "" ? (p.split("/").filter(x => x != "").slice(-1)[0] ?? "folder") : addAlias.trim().toLowerCase()
+  wsFolders = [...wsFolders, {alias: al, path: p, host: "local", isGit: true, role: addRole}]
+  addAlias = ""
+  addPath = ""
+
+action removeDraftFolder(alias: string)
+  wsFolders = wsFolders.filter(f => f.alias != alias)
+
+action createWorkspace
+  if wsName.trim() == "" || wsFolders.length == 0 return
+  let id = b32(crypto.randomBytes(8))
+  let did = wsDaemon != "" ? wsDaemon : (daemons.length > 0 ? daemons[0].id : "local")
+  journalWrite([{op: "ws.put", id, name: wsName.trim(), daemonId: did, folders: wsFolders, at: now()}])
+  wsName = ""
+  newWsOpen = false
+
+action createThread
+  let wid = ntWsId != "" ? ntWsId : (wsList().length > 0 ? `${wsList()[0].id}` : "")
+  if wid == "" || ntTitle.trim() == "" return
+  let id = b32(crypto.randomBytes(8))
+  let slug = ntTitle.trim().toLowerCase().replaceAll(" ", "-").slice(0, 24)
+  let cfg = {...oc3DefaultConfig(), mainModel: `${sharedOrConfig?.defaultChatModel ?? "anthropic/claude-sonnet-4.5"}`, subagentModel: `${sharedOrConfig?.defaultChatModel ?? "anthropic/claude-sonnet-4.5"}`}
+  journalWrite([{op: "thread.put", id, wsId: wid, title: ntTitle.trim(), branch: ntWorktree ? `os/${slug}` : "in-place", worktree: ntWorktree, autoMode: ntAuto, status: "idle", optchat: cfg, at: now()}])
+  ntTitle = ""
+  newThreadOpen = false
+  go(`/t/${id}`)
+
+action sendCodePrompt(p: {text: string, files: {id: string, name: string, type: string, url: string?, size: number?}[]})
+  let tid = openThreadId()
+  let text = p.text.trim()
+  if tid == "" || text == "" return
+  promptText = ""
+  journalWrite([
+    {op: "entry.add", threadId: tid, id: b32(crypto.randomBytes(8)), kind: "user", text, at: now()},
+    {op: "thread.put", id: tid, status: "running"}
+  ])
+
+action updateThreadOptChat(nextCfg: Oc3Config)
+  let tid = openThreadId()
+  if tid == "" return
+  journalWrite([{op: "thread.put", id: tid, optchat: nextCfg}])
+
+action openRoleExplorer(role: string)
+  orRole = role
+  orOpen = true
+
+action pickRoleModel(modelId: string)
+  let t = threadOf(openThreadId())
+  if t == none return
+  let cur: Oc3Config = t.optchat ?? oc3DefaultConfig()
+  let next: Oc3Config = orRole == "subagent" ? {...cur, subagentModel: modelId} : (orRole == "compactor" ? {...cur, compactorModel: modelId} : {...cur, mainModel: modelId})
+  updateThreadOptChat(next)
+
+action toggleAutoMode(tid: string, on: bool)
+  journalWrite([{op: "thread.put", id: tid, autoMode: on}])
+
+action decideApproval(id: string, state: string)
+  let a = (folded?.approvals ?? {})[id]
+  if a == none return
+  journalWrite([{op: "approval.put", id, threadId: a.threadId, command: a.command, folder: a.folder, reason: a.reason, state}])
+
+// ---- Door ----
+
+component Door
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box
+    column width=340 max-width=100% gap=22
+      text "Code" font-weight=600 font-size=20 letter-spacing="-0.02em"
+      if !appDeviceRead
+        text ""
+      else if appDevice != none
+        column gap=6
+          text "Locked" font-size=20 font-weight=600
+          text `${appDevice?.address ?? ""}. Touch your passkey to open remote coding workspaces.` font-size=14 color=dim line-height=1.5
+        Button "Unlock with passkey" press=appUnlock width=100% size="lg"
+        row gap=8
+          Button "Sign in with OS instead" press=appSignInWithOs variant="ghost" size="sm"
+          Button "Forget this device" press=appForget variant="ghost" size="sm"
+      else
+        column gap=6
+          text "Remote coding agents" font-size=20 font-weight=600
+          text "Multi-folder workspaces, OptChat v3 memory, and end-to-end encrypted daemons powered by your OSID and global OpenRouter keys." font-size=14 color=dim line-height=1.5
+        Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      text `${kSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13 color=danger
+
+// ---- Main Workspace ----
+
+component CodeApp
+  let tid = openThreadId()
+  let thread = threadOf(tid)
+  let ws = thread == none ? none : wsOf(`${thread.wsId}`)
+  let cfg: Oc3Config = thread?.optchat ?? oc3DefaultConfig()
+  let activeModel = orRole == "subagent" ? cfg.subagentModel : (orRole == "compactor" ? cfg.compactorModel : cfg.mainModel)
+  row height=100dvh min-height=0 background=bg color=fg
+    OsRail active="code"
+    // Left Sidebar: Linked Daemons + Multi-Folder Workspaces + Threads
+    if !screen.phone || mobileTab == "Threads"
+      column width=(screen.phone ? "100%" : "276px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
+        row flex-shrink=0 gap=6 align-items=center height=52 padding="0 10px 0 14px" border-bottom="1px solid" border-color=line
+          text "Code" font-weight=600 font-size=14.5 flex=1
+          IconBtn glyph="link" label="Link os-daemon" press={linkOpen = true}
+          IconBtn glyph="folder-plus" label="New multi-folder workspace" press={newWsOpen = true}
+          IconBtn glyph="lock" label="Lock" press=lock
+        if appSessionStatus == "expired"
+          row gap=8 align-items=center padding="8px 12px" background=card border-bottom="1px solid" border-color=line font-size=12.5
+            text "Session timed out." color=warn flex=1
+            Button "Reconnect" press=appSignInWithOs variant="outline" size="xs"
+        // Connected machines & E2EE Scrub Guard strip
+        row gap=6 align-items=center padding="8px 12px" border-bottom="1px solid" border-color=line flex-wrap=wrap
+          text "Machines:" font-size=11.5 color=dim
+          if daemons.length == 0
+            Button "Setup & Link daemon" press={linkOpen = true} variant="outline" size="xs"
+          else
+            for d in daemons key=d.id
+              Button d.name press={linkOpen = true} variant="secondary" size="xs"
+          ScrubGuardButton
+        // Workspaces & Threads
+        column flex=1 overflow-y=auto padding="8px 0" gap=10
+          if wsList().length == 0
+            column gap=10 padding="20px 14px"
+              text "No workspaces yet." font-size=13.5 font-weight=500
+              text "Create a workspace attaching one or more folders/repos (e.g. os + mote) on your machine or remote host." font-size=12.5 color=dim line-height=1.5
+              Button "New workspace" press={newWsOpen = true} size="sm"
+          for w in wsList() key=w.id
+            column gap=2
+              row gap=6 align-items=center padding="4px 12px"
+                icon "folder" size=13 color=dim
+                text `${w.name}` font-size=12.5 font-weight=600 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                IconBtn glyph="plus" label="New thread in workspace" press={ntWsId = `${w.id}`; newThreadOpen = true}
+              row gap=4 padding="0 12px 4px" flex-wrap=wrap
+                for f in w.folders ?? [] key=f.alias
+                  Badge `${f.alias}${f.role == "readonly" ? " (ro)" : ""}` variant="outline"
+              for t in threadsInWs(`${w.id}`) key=t.id
+                let on = t.id == tid
+                a href=`/t/${t.id}` press={mobileTab = "Chat"} display=flex gap=8 align-items=center padding="8px 14px" text-decoration=none color=fg background=(on ? "card" : "transparent") font-size=13.5
+                  hover background=card
+                  view width=7 height=7 border-radius=999 background=(t.status == "running" ? "ok" : "line") flex-shrink=0
+                  column flex=1 min-width=0 gap=1
+                    text `${t.title}` white-space=nowrap overflow=hidden text-overflow=ellipsis
+                    text `${t.branch}` font-family=mono() font-size=11 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+        row gap=8 align-items=center padding="10px 14px" border-top="1px solid" border-color=line
+          text kAddress font-size=12 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+          if sharedOpenRouterKey != ""
+            Badge "ID Key" variant="outline"
+    // Center Coding Stream
+    if !screen.phone || mobileTab == "Chat"
+      column flex=1 min-width=0 min-height=0
+        if thread == none
+          column flex=1 align-items=center justify-content=center gap=12 padding=32 text-align=center
+            text "Select or start a coding thread" font-size=16 font-weight=600
+            text "Attach multiple repos per workspace, configure OptChat v3 cache-optimal context budgets, and steer remote agents from desktop or phone." font-size=13.5 color=dim max-width=440 line-height=1.5
+            row gap=8
+              Button "New workspace" press={newWsOpen = true} variant="outline" size="sm"
+              if wsList().length > 0
+                Button "New coding thread" press={ntWsId = `${wsList()[0].id}`; newThreadOpen = true} size="sm"
+        else
+          // Thread header
+          row flex-shrink=0 gap=8 align-items=center height=52 padding="0 12px" border-bottom="1px solid" border-color=line flex-wrap=wrap
+            text `${thread.title}` font-weight=600 font-size=14.5
+            Badge `${thread.branch}` variant="outline"
+            for f in ws?.folders ?? [] key=f.alias
+              Badge `${f.alias}` variant="secondary"
+            view flex=1
+            Button (cfg.mainModel.includes("/") ? cfg.mainModel.split("/")[1] : cfg.mainModel) press={openRoleExplorer("main")} variant="outline" size="xs"
+              icon "sparkles" size=12
+            Checkbox "Auto" value=(thread.autoMode == true) change={toggleAutoMode(tid, it)}
+            if !screen.phone
+              Button (wbOpen ? "Hide panel" : "Workbench") press={wbOpen = !wbOpen} variant="ghost" size="xs"
+          // Pending Approvals Banner
+          for ap in pendingApprovals().filter(x => x.threadId == tid) key=ap.id
+            row gap=10 align-items=center padding="10px 14px" background=card border-bottom="1px solid" border-color=line flex-wrap=wrap
+              icon "shield-alert" size=16 color=warn
+              column flex=1 min-width=180 gap=2
+                text `Approval needed in ${ap.folder}` font-size=13 font-weight=600
+                text `${ap.command}` font-family=mono() font-size=12 color=dim
+              Button "Allow" press={decideApproval(`${ap.id}`, "approved")} size="xs"
+              Button "Deny" press={decideApproval(`${ap.id}`, "denied")} variant="outline" size="xs"
+          // Agent Stream
+          view flex=1 min-height=0
+            Chat stuck=atEnd
+              column width="min(780px, 100%)" margin="0 auto" gap=16
+                if entriesOf(tid).length == 0
+                  column gap=8 padding="32px 0" align-items=center text-align=center
+                    text `Ready in ${ws?.name ?? "workspace"}` font-size=15 font-weight=600
+                    text `Attached folders: ${(ws?.folders ?? []).map(f => `${f.alias} (${f.path})`).join(" · ")}` font-size=12.5 color=dim
+                for e in entriesOf(tid) key=e.id
+                  if e.kind == "user"
+                    Message from="user"
+                      MessageContent
+                        Bubble align="end" variant="muted"
+                          BubbleContent
+                            text `${e.text}` white-space=pre-wrap
+                  else if e.kind == "tool"
+                    Tool defaultOpen=false state="output-available"
+                      ToolHeader toolName=`${e.tool}` title=`${e.text}` state="output-available"
+                      ToolContent
+                        ToolOutput output=`${e.meta?.output ?? ""}`
+                  else
+                    Message from="assistant"
+                      MessageContent
+                        MessageResponse text=`${e.text}`
+          // Steering Composer
+          column flex-shrink=0 padding="8px 16px 14px"
+            view width="min(780px, 100%)" margin="0 auto"
+              PromptInput value=promptText status=(thread.status == "running" ? "streaming" : "ready") placeholder=(thread.status == "running" ? "Steer agent at next tool boundary…" : "Describe the coding task (reference any attached folder, e.g. @os or @mote)…") submit=sendCodePrompt
+                PromptInputFooter
+                  PromptInputTools
+                    Button "OptChat & Cost" press={wbOpen = true; workbenchTab = "OptChat"} variant="ghost" size="xs"
+                      icon "sliders-horizontal" size=12
+                  PromptInputSubmit status=(thread.status == "running" ? "streaming" : "ready") press={journalWrite([{op: "thread.put", id: tid, status: "idle"}])}
+    // Right Workbench Pane (Desktop toggleable / Mobile tabs)
+    if thread != none && ((!screen.phone && wbOpen) || (screen.phone && mobileTab != "Threads" && mobileTab != "Chat"))
+      column width=(screen.phone ? "100%" : "420px") flex-shrink=0 min-height=0 border-left=(screen.phone ? "none" : "1px solid") border-color=line
+        row flex-shrink=0 gap=4 align-items=center height=52 padding="0 10px" border-bottom="1px solid" border-color=line
+          Tabs value=workbenchTab options=["Diff", "Files", "Terminal", "OptChat"]
+        column flex=1 min-height=0 overflow-y=auto padding=14 gap=14
+          if workbenchTab == "Diff"
+            column gap=10
+              text "Multi-Repo Diff & Land" font-size=14 font-weight=600
+              for f in ws?.folders ?? [] key=f.alias
+                column gap=6 padding=10 border="1px solid" border-color=line border-radius=8
+                  row justify-content=space-between align-items=center
+                    text `${f.alias}` font-family=mono() font-size=13 font-weight=600
+                    Badge (f.role == "readonly" ? "Read-only" : `${thread.branch}`) variant="outline"
+                  text `${f.path}` font-size=12 color=dim
+                  if f.role != "readonly"
+                    row gap=6
+                      Button "Land to base" press={kSaid = `Queued coordinated land for ${f.alias}`} variant="outline" size="xs"
+                      Button "Push branch" press={kSaid = `Queued push for ${f.alias}`} variant="ghost" size="xs"
+          else if workbenchTab == "Files"
+            column gap=10 flex=1 min-height=0
+              text "Workspace Folders" font-size=13.5 font-weight=600
+              for f in ws?.folders ?? [] key=f.alias
+                row gap=6 align-items=center font-size=12.5
+                  icon "folder" size=13 color=dim
+                  text `${f.alias}/` font-family=mono() font-weight=500
+                  text `${f.path}` color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+              editor value=editFileText lang="ts" lines=true height=320
+          else if workbenchTab == "Terminal"
+            column gap=8 flex=1 min-height=0
+              text "Remote Daemon PTY" font-size=13.5 font-weight=600
+              terminal output=termOutput height=360
+          else
+            OptChatCostPanel cfg=cfg catalog=kCatalog change=updateThreadOptChat pickRole=openRoleExplorer
+            column gap=6 padding=12 border="1px solid" border-color=line border-radius=8
+              text "OptChat v3 Prefix Cache Architecture" font-size=13 font-weight=600
+              text "Epoch-Frozen Prefix locks the first ~75% of <chat> across rollovers; <recent-orders> sits after <chat>; sliding fold triggers on working tokens instead of a 20-minute wall timer." font-size=12 color=dim line-height=1.5
+    // Dialogs
+    ScrubGuardModal
+    Dialog open=linkOpen title="Link & Set Up os-daemon" description="Pair your Mac, Linux workstation, or remote dev box to code.os.software over an end-to-end encrypted outbound relay." width=640 max-width="95vw"
+      column gap=14 max-height="78vh" overflow-y=auto
+        DaemonSetupSteps relayUrl=(local() ? "http://localhost:4875" : "https://code.os.software") machineExample="my-mac"
+        column gap=8
+          text "Enter pairing code" font-size=13 font-weight=600
+          OsField value=pairCode placeholder="abcd-efgh-ijkl-mnop" code=true
+          OsField value=pairMachine placeholder="Display name override (optional — defaults to hostname)"
+          if linkSaid != ""
+            text linkSaid color=danger font-size=12.5 line-height=1.45
+          row gap=8 justify-content=flex-end
+            Button "Close" press={linkOpen = false} variant="ghost" size="sm"
+            Button "Verify & Link machine" press=linkMachine size="sm"
+        if daemons.length > 0
+          column gap=6 padding-top=8 border-top="1px solid" border-color=line
+            text `Linked machines (${daemons.length})` font-size=12.5 font-weight=600 color=dim
+            for d in daemons key=d.id
+              row gap=8 align-items=center padding="6px 10px" background=card border-radius=7
+                icon "cpu" size=14 color=ok
+                column flex=1 min-width=0 gap=1
+                  text d.name font-size=13 font-weight=500
+                  text d.id font-family=mono() font-size=11 color=dim
+                Button "Unlink" press={unlinkMachine(d.id)} variant="ghost" size="xs"
+    Dialog open=newWsOpen title="New Multi-Folder Workspace" description="Attach one or more local/remote folders to share across coding threads." width=540
+      column gap=12
+        OsField value=wsName placeholder="Workspace name (e.g. OS + Mote)"
+        column gap=6
+          text "Attached folders" font-size=12.5 font-weight=600
+          for f in wsFolders key=f.alias
+            row gap=8 align-items=center padding="6px 10px" background=card border-radius=7
+              text `${f.alias}` font-family=mono() font-size=12.5 font-weight=600
+              text `${f.path}` font-size=12 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+              Badge `${f.role}` variant="outline"
+              Button "×" press={removeDraftFolder(`${f.alias}`)} variant="ghost" size="xs"
+        row gap=6 flex-wrap=wrap align-items=center
+          view width=110
+            OsField value=addAlias placeholder="alias" code=true
+          view flex=1 min-width=160
+            OsField value=addPath placeholder="/path/to/repo" code=true
+          select value=addRole height=38 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
+            option "Primary" value="primary"
+            option "Companion" value="companion"
+            option "Read-only" value="readonly"
+          Button "+ Add" press=addDraftFolder variant="outline" size="sm"
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={newWsOpen = false} variant="ghost" size="sm"
+          Button "Create workspace" press=createWorkspace size="sm" disabled=(wsName.trim() == "" || wsFolders.length == 0)
+    Dialog open=newThreadOpen title="New Coding Thread"
+      column gap=12
+        OsField value=ntTitle placeholder="Thread goal (e.g. Fix Mail 401 recovery)"
+        Checkbox "Isolated git worktrees (per attached repo)" checked=ntWorktree
+        Checkbox "Auto-approve routine in-workspace commands" checked=ntAuto
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={newThreadOpen = false} variant="ghost" size="sm"
+          Button "Start thread" press=createThread size="sm" disabled=(ntTitle.trim() == "")
+    OpenRouterExplorer open=orOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=activeModel config=sharedOrConfig title=`Choose ${orRole} model & providers` select=pickRoleModel saveConfig={kSaid = "Save global provider rules in ID OS · AI & Keys"}

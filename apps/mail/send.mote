@@ -1,0 +1,175 @@
+// Sending (PLAN.md §7.2, §7.2.1; PROTOCOL §7.4). Every send carries a `send` record signed by the
+// sending mailbox's signing key, checked here under the key in that mailbox's record, by a member
+// of it, so a cookie alone sends nothing. Limits are counted for the account. Mail to OS users comes sealed from the page and is only placed; mail to anyone else
+// goes to apps/carrier, within limits that start tight and loosen only with time and clean history.
+//
+// Settings: OPERATOR_PK (handles are checked under it), CARRIER_BACKEND (apps/carrier),
+// OUTSIDE_DAILY_CEILING (all of os.email's outside mail in a day; 300 unset).
+
+extern server fn sendOut(o: Outgoing): string at env("CARRIER_BACKEND")
+
+// The account's standing for outside mail: its tier, given by an operator (3) or worked out
+// from time; strikes; whether it is suspended.
+model Sender
+  account: string key
+  tier: number = -1
+  strikes: number = 0
+  suspended: bool = false
+  why: string = ""
+
+// One outside recipient of one message, for the rolling day's counts.
+model SentOut
+  key: string key
+  account: string
+  rcpt: string
+  at: time = now
+  index account
+  index at
+
+// Addresses an account has written to or had mail from, by hash (H(account ‖ address)): a "new
+// outside recipient" is one not here. The carrier says who mail came from by the same hash.
+model Known
+  hash: string key
+
+fn knownHash(account: string, address: string): string = b64u(sha([bytes("os/v1/known "), bytes(account), bytes(" "), bytes(address.trim().toLowerCase())])?)
+
+shape Limits
+  tier: number
+  perDay: number
+  perMessage: number
+  newPerDay: number
+  repliesOnly: bool
+
+// §7.2.1's table.
+fn limitsOf(tier: number): Limits
+  if tier <= 0 return {tier: 0, perDay: 5, perMessage: 1, newPerDay: 0, repliesOnly: true}
+  if tier == 1 return {tier: 1, perDay: 10, perMessage: 3, newPerDay: 5, repliesOnly: false}
+  if tier == 2 return {tier: 2, perDay: 50, perMessage: 10, newPerDay: 20, repliesOnly: false}
+  return {tier: 3, perDay: 200, perMessage: 25, newPerDay: 50, repliesOnly: false}
+
+fn tierOf(m: Member): number
+  let s = Sender.get(m.account)?
+  if s != none && (s?.tier ?? -1) >= 0 return s?.tier ?? 0
+  let days = (now() - m.made) / 86400000
+  if days < 7 return 0
+  if days >= 37 && (s?.strikes ?? 0) == 0 return 2
+  return 1
+
+shape OutsideLeft
+  tier: number
+  left: number
+  perMessage: number
+  suspended: bool
+  said: string
+
+fn sentToday(account: string): SentOut[] = SentOut.find({account, at: after(now() - 86400000)})?
+
+server fn outsideLeft(): OutsideLeft requires signedIn
+  let m = me()?
+  let l = limitsOf(tierOf(m)?)
+  let s = Sender.get(m.account)?
+  let used = sentToday(m.account)?.length
+  let said = s?.suspended == true ? "Outside mail is paused for this account while we look at it. Mail to OS users still works." : (l.repliesOnly ? "A new account can reply to mail it received, up to 5 a day. More after its first week." : "")
+  return {tier: l.tier, left: Math.max(0, l.perDay - used), perMessage: l.perMessage, suspended: s?.suspended == true, said}
+
+// The sending mailbox's record, checked: for a personal mailbox, the one in the member's own
+// handle. (An organization's mailboxes, PLAN.md §24.5.9, will be checked through its domain.)
+fn sendingMailbox(mailbox: string): OsMailbox
+  let mm = memberOf(mailbox)?
+  let m = me()?
+  let h = handleChecked(m.address)?
+  if h.mailbox.id != mailbox fail("That mailbox's keys couldn't be found.", {kind: "invalid"})?
+  return h.mailbox
+
+// The send record, checked: signed by the sending mailbox's key, naming this account and that
+// mailbox, made within five minutes, naming every recipient. Gives the record's body.
+fn sendChecked(w: json, mailbox: string, rcpt: string[]): json
+  let m = me()?
+  let box = sendingMailbox(mailbox)?
+  let r = osRecordFromWire(w)?
+  if r.type != "send" || !osRecordOk(box.sign, r)? fail("That send isn't signed by the mailbox's key.", {kind: "invalid"})?
+  let v = osRecordRead(r)
+  if v.v != 1 || v.account != m.account || v.mailbox != mailbox || Math.abs(Number(v.at) - now()) > 300000 fail("That send isn't this account's, or is stale.", {kind: "invalid"})?
+  let named: string[] = (v.rcpt ?? []).map(a => `${a}`.toLowerCase())
+  for a in rcpt
+    if !named.includes(a.toLowerCase()) fail("That send doesn't name every recipient.", {kind: "invalid"})?
+  return v
+
+// A recipient's handle, for the page to check itself under the operator's key (it is compiled in).
+server fn handleOf(address: string): json requires signedIn limit 300 per hour
+  return net.get(`${env("ID_BACKEND")}/v1/h/${osHandlePath(address)?.slice(2)}`) else err => none
+
+shape Delivery
+  address: string
+  // The recipient's mailbox (from their handle, checked in the page) and its owner.
+  mailbox: string
+  account: string
+  envId: string
+  env: bytes
+  msgId: string
+  msg: bytes
+  size: number
+
+// Mail to OS users, sealed in the sender's page: placed for each recipient as an arrival.
+server fn sendSealed(send: json, mailbox: string, deliveries: Delivery[]): number requires signedIn limit 300 per hour
+  let m = me()?
+  let box = sendingMailbox(mailbox)?
+  sendChecked(send, mailbox, deliveries.map(d => d.address))?
+  if deliveries.length > 100 fail("At most 100 recipients.", {kind: "limited"})?
+  for d in deliveries
+    if d.mailbox.length != 26 fail("That is not well formed.", {kind: "invalid"})?
+    mailboxRow(d.mailbox, d.address.toLowerCase())?
+    if MailboxMember.find({mailbox: d.mailbox})?.length == 0 && d.account != ""
+      MailboxMember.add({key: `${d.mailbox}/${d.account}`, mailbox: d.mailbox, account: d.account}) else false
+  atomic
+    for d in deliveries
+      Obj.add({id: d.envId, mailbox: d.mailbox, kind: "env", data: d.env})?
+      Obj.add({id: d.msgId, mailbox: d.mailbox, kind: "msg", data: d.msg})?
+      Waiting.add({msgId: d.msgId, mailbox: d.mailbox, envId: d.envId, size: d.size, at: now()})?
+      Known.add({hash: knownHash(m.account, d.address)?}) else false
+      Known.add({hash: knownHash(d.account, box.addr)?}) else false
+  for d in deliveries
+    changed("arrivals", d.mailbox)
+    tellArrival(d.mailbox, []) else false
+  return deliveries.length
+
+// The sender's own copy, sealed to the sending mailbox's keys in the page.
+server fn keepOwn(mailbox: string, envId: string, env: bytes, msgId: string, msg: bytes): bool requires signedIn limit 600 per hour
+  memberOf(mailbox)?
+  atomic
+    Obj.add({id: envId, mailbox, kind: "env", data: env})?
+    Obj.add({id: msgId, mailbox, kind: "msg", data: msg})?
+  return true
+
+fn executable(name: string): bool = [".exe", ".scr", ".bat", ".cmd", ".com", ".js", ".jse", ".vbs", ".vbe", ".jar", ".msi", ".ps1", ".lnk", ".hta", ".wsf", ".cpl", ".dll"].some(x => name.toLowerCase().endsWith(x))
+
+fn ceiling(): number = env("OUTSIDE_DAILY_CEILING") == "" ? 300 : Number(env("OUTSIDE_DAILY_CEILING"))
+
+// Mail to anyone else: the limits of §7.2.1, then the carrier. Refusals say which limit.
+server fn sendOutside(send: json, mailbox: string, o: Outgoing): string requires signedIn limit 120 per hour
+  let m = me()?
+  let box = sendingMailbox(mailbox)?
+  let to = o.to.map(a => a.trim().toLowerCase())
+  sendChecked(send, mailbox, to)?
+  let s = Sender.get(m.account)?
+  if s?.suspended == true fail("Outside mail is paused for this account while we look at it. Mail to OS users still works.", {kind: "suspended"})?
+  if o.files.some(f => executable(f.name)) fail("Programs can't be sent by mail. Share them another way.", {kind: "refused"})?
+  let l = limitsOf(tierOf(m)?)
+  if to.length > l.perMessage fail(`Your account can send outside mail to ${l.perMessage} recipient${l.perMessage == 1 ? "" : "s"} at a time for now.`, {kind: "limited"})?
+  let today = sentToday(m.account)?
+  if today.length + to.length > l.perDay fail(`That's past today's outside mail for your account (${l.perDay}). It resets over the next day.`, {kind: "limited"})?
+  let fresh: string[] = []
+  for a in to
+    if Known.get(knownHash(m.account, a)?)? == none
+      fresh.push(a)
+  if l.repliesOnly && fresh.length > 0 fail("A new account can only reply to mail it received, for its first week.", {kind: "limited"})?
+  let newToday = today.filter(x => x.rcpt.startsWith("new:")).length
+  if newToday + fresh.length > l.newPerDay fail(`That's past today's new outside recipients for your account (${l.newPerDay}).`, {kind: "limited"})?
+  if SentOut.count({at: after(now() - 86400000)})? + to.length > ceiling() fail("os.email has sent all its outside mail for today. Yours will go tomorrow; mail to OS users still works.", {kind: "limited"})?
+  let id = sendOut({...o, from: box.addr, to})?
+  atomic
+    for a in to
+      let h = knownHash(m.account, a)?
+      SentOut.add({key: b32(crypto.randomBytes(12)), account: m.account, rcpt: fresh.includes(a) ? `new:${h}` : h})?
+      Known.add({hash: h}) else false
+  return id

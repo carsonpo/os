@@ -1,0 +1,54 @@
+// id.os.software: the OS account (PLAN.md §4, §24.5; docs/PROTOCOL.md §2 to §4, §6). Sign-up,
+// sign-in, staying unlocked, the account page, the public records, and handing each app its key.
+// Tests: `mote test apps/id/app.mote`; the browser suites in test/id.
+// Run: ID_RP_ID=localhost ID_ORIGINS=http://localhost:4877 FAKE_SECRET=… mote dev apps/id/app.mote --port 4877
+app "OS" "Your OS account" accent=#334155 routes=paths policy=strict update=ask connect="https://cloudflare-dns.com https://dns.google https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai"
+
+use "pkg:ui/ui.mote"
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/records.mote"
+use "pkg:session/keep.mote"
+use "pkg:openrouter/pricing.mote"
+use "pkg:openrouter/explorer.mote"
+use "./webauthn.mote"
+use "./accounts.mote"
+use "./records.mote"
+use "./account.mote"
+use "./integrations.mote"
+use "./session.mote"
+use "./kit.mote"
+use "./screens.mote"
+use "./accountpage.mote"
+use "./integrationspage.mote"
+use "./tests.mote"
+
+// A new version, when one waits (packages/ui).
+UpdateBar
+
+// When handing an encrypted app key off to Mail, Chat, Code, Climb, Vault, or Messenger,
+// show the centered forwarding popup instead of flashing the Account screen.
+if isGrantHandoff()
+  ForwardingPopup
+else
+  route "/signup"
+    SignUp
+  route "/signin"
+    Door
+  route "/integrations"
+    if signedIn()
+      IntegrationsView
+    else
+      Door
+  route "/account"
+    if signedIn()
+      AccountView
+    else
+      Door
+  route "*"
+    if signedIn()
+      AccountView
+    else
+      Door

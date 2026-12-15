@@ -1,0 +1,29 @@
+{
+  // code.os.software: remote multi-folder coding agents, OptChat v3 & E2EE os-daemon relay.
+  // Required wrangler secrets: MOTE_SQL (os_code), MOTE_PEER_SECRET.
+  "name": "os-code",
+  "account_id": "96e91ad8b31ac3d1d60d9997aba09d73",
+  "main": "../worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  // Uncomment on cutover:
+  // "routes": [{ "pattern": "code.os.software", "custom_domain": true }],
+  "observability": { "enabled": true },
+  "vars": {
+    "MOTE_URL": "https://code.os.software",
+    "MOTE_PROXY": "1",
+    "MOTE_DISK": "ephemeral",
+    "OS_SLEEP_MINUTES": "15",
+    "ID_BACKEND": "https://id.os.software"
+  },
+  "containers": [
+    {
+      "class_name": "MoteApp",
+      "image": "./dist/Dockerfile",
+      "instance_type": "basic",
+      "max_instances": 1
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "APP", "class_name": "MoteApp" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["MoteApp"] }]
+}

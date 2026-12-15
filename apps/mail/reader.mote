@@ -1,0 +1,120 @@
+// Reading a message (PLAN.md §7.5): its object fetched and opened on this device with the key the
+// journal holds, read with Mote's mail parser, and shown with `htmlframe` (cleaned in a worker,
+// drawn where nothing in it can run). Remote pictures are held back until asked for, then fetched
+// through the mail back end's proxy. A conversation is shown whole; only its messages that have
+// been opened are kept, in memory.
+
+shape OpenAttachment
+  name: string
+  type: string
+  size: number
+  index: number
+
+// The conversation open, and each of its messages read so far: id → {html, parts}.
+state openThreadId = ""
+state bodies: json = {}
+// Messages shown whole; the rest are a line each.
+state expanded: json = {}
+state showImages = false
+// Pictures held back and trackers, by message.
+state held: json = {}
+
+fn heldBack(): number = Object.values(held).map(h => Number(h?.images ?? 0)).reduce((a, b) => a + b, 0)
+fn trackers(): number = Object.values(held).map(h => Number(h?.trackers ?? 0)).reduce((a, b) => a + b, 0)
+
+fn msgOf(id: string): json = folded == none ? none : folded.msgs[id]
+
+// The line under the subject (PLAN.md §22.6, word for word).
+fn howItCame(m: json): string
+  if m?.env?.sealed == true return "End-to-end encrypted"
+  if m?.env?.auth?.dmarc == "pass" || m?.env?.auth?.dkim == "pass" return "Standard mail. Sender verified."
+  return "Sender could not be verified"
+
+fn escapeHtml(t: string): string = t.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+
+// Which of the open conversation's messages it has already taken in (shown, marked read).
+state openSeen: json = {}
+
+// A conversation opened: its newest message and any unread ones shown whole, the rest a line
+// each; each marked read once. Called again as the mailbox changes, it takes in only messages
+// it has not seen, so a message marked unread while open stays unread.
+action openThread(tid: string)
+  let ms = threadMsgs(tid)
+  if ms.length == 0 return
+  let fresh = tid != openThreadId
+  if fresh
+    openThreadId = tid
+    showImages = false
+    held = {}
+    openSeen = {}
+    expanded = {}
+  let news = ms.filter(m => openSeen[`${m.id}`] != true)
+  if news.length == 0 return
+  // Taken in before anything is waited for, so a second call does not take them in again.
+  let seen: json = {...openSeen}
+  let e: json = {...expanded}
+  for m in news
+    seen[`${m.id}`] = true
+    if m.flags?.read != true
+      e[`${m.id}`] = true
+  e[`${ms[ms.length - 1].id}`] = true
+  openSeen = seen
+  expanded = e
+  let unread = news.filter(m => m.flags?.read != true)
+  if unread.length > 0
+    writeOps(unread.map(m => ({op: "msg.flags", id: `${m.id}`, read: true})))
+  for m in ms
+    if expanded[`${m.id}`] == true
+      loadBody(`${m.id}`)
+
+// The conversation in the address is the one open (and syncJournal opens it again when the
+// mailbox changes, for a message that came while it was open). A component's `watch` of its own
+// prop is not heard, so this is the page's.
+watch route.path
+  if openNow() != ""
+    openThread(openNow())
+
+// A message's raw bytes, opened on this device.
+fn rawOf(id: string): bytes?
+  let m = msgOf(id)
+  if m == none return none
+  let stored = objGet(id)?
+  return osOpenLarge(unb64u(`${m.msgKey}`)?, "msg", unb32(id)?, stored)?
+
+action loadBody(id: string)
+  if bodies[id] != none return
+  let raw = rawOf(id) else none
+  if raw == none
+    bodies = withKey(bodies, id, {html: `<p style="font: 14px system-ui; color: #888">This message couldn't be opened on this device.</p>`, parts: []})
+    return
+  let parsed = mailParse(fs.open(raw ?? bytes.new(0))?)?
+  let html = parsed.html ?? ""
+  let shown = html != "" ? html : `<pre style="white-space: pre-wrap; font: 15px/1.6 -apple-system, system-ui, sans-serif; margin: 0">${escapeHtml(parsed.text ?? "")}</pre>`
+  let parts: json[] = []
+  for p, i in parsed.parts
+    if p.disposition == "attachment" && !p.container
+      parts.push({name: p.name == "" ? "attachment" : p.name, type: p.type, size: p.end - p.start, index: i})
+  bodies = withKey(bodies, id, {html: shown, parts})
+
+action toggleExpanded(id: string)
+  expanded = withKey(expanded, id, expanded[id] != true)
+  if expanded[id] == true
+    loadBody(id)
+
+action gotCleanedFor(id: string, c: json)
+  held = withKey(held, id, {images: Array.isArray(c?.images) ? c.images.length : Number(c?.images ?? 0), trackers: Array.isArray(c?.trackers) ? c.trackers.length : Number(c?.trackers ?? 0)})
+
+action saveAttachment(id: string, a: OpenAttachment)
+  let raw = rawOf(id)?
+  if raw == none return
+  let r = fs.open(raw ?? bytes.new(0))?
+  let parsed = mailParse(r)?
+  let part = parsed.parts[a.index]
+  let path = `tmp/${id}-${a.index}`
+  mailSave(fs.open(raw ?? bytes.new(0))?, part, path)?
+  fs.save(fs.bytes(path)?, a.name)?
+  fs.del(path) else false
+
+action toggleStar(id: string)
+  let m = msgOf(id)
+  writeOps([{op: "msg.flags", id, starred: m?.flags?.starred != true}])

@@ -1,0 +1,8 @@
+mote schema 1
+# Written by mote; keep it with the source. It is what the last build made of the models,
+# and every step a database takes to get there. Do not edit it: change the models.
+model Block key path
+  field path s must
+  field data y must
+  field hour n must
+  index Block_x_hour plain hour

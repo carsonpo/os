@@ -1,0 +1,98 @@
+// A device record: a key the device remembers, kept under secrets that only a passkey's PRF
+// output releases (docs/PROTOCOL.md §4.3). The protocol prefix is a parameter: "osid/v1" for every
+// record OS writes (the identity app's, and each app's own).
+//
+//   lock(secret, info, label, data) = { nonce, ct = AES-256-GCM(HKDF(secret, proto, info, 32), nonce, data,
+//                                                               aad = proto ‖ "/" ‖ label ‖ hex(salt)) }
+//
+// Layers: each passkey's PRF output wraps the device key DK ("device-wrap" / "device-key"); the
+// vault or account key escrows DK ("device-escrow"); DK seals the secrets ("device-secrets").
+// Ported from Mote's test of it (test/from-mote/passkey/device.mote); first written as RSPM's
+// §10.2, which this no longer follows.
+
+shape DeviceLock
+  nonce: string
+  ct: string
+
+shape DevicePasskey
+  id: string
+  kind: string
+  created: number
+  lock: DeviceLock
+
+shape DeviceRecord
+  // 32 random bytes, shared by all of the record's authenticators (base64).
+  prfSalt: string
+  passkeys: DevicePasskey[]
+  dk: DeviceLock
+  sealed: DeviceLock
+  quick: bool
+
+shape DeviceSecrets
+  accountKey: bytes
+  loc: bytes?
+  enc: bytes?
+
+// HKDF(secret, proto, info, 32).
+fn deviceKey(proto: string, secret: bytes, info: string): bytes = crypto.hkdf(secret, {salt: proto, info, length: 32})?
+
+// proto ‖ "/" ‖ label ‖ hex(salt): what binds a record to one account.
+fn deviceAad(proto: string, label: string, saltHex: string): string = `${proto}/${label}${saltHex}`
+
+// AES-256-GCM under the key and a fresh 12-byte nonce, both kept as base64.
+fn deviceWrap(key: bytes, data: bytes, aad: string): DeviceLock
+  let nonce = crypto.randomBytes(12)
+  // (A nonce and a ciphertext: meant to be kept, said so to Mote's key-bytes check, H460.)
+  return crypto.reveal({nonce: nonce.base64(), ct: (crypto.aes.seal(key, nonce, data, {aad})?).base64()})
+
+fn deviceUnwrap(key: bytes, lock: DeviceLock, aad: string): bytes?
+  let nonce = bytes.base64(lock.nonce) else none
+  let sealed = bytes.base64(lock.ct) else none
+  if nonce == none || sealed == none || nonce.length != 12 return none
+  return crypto.aes.open(key, nonce, sealed, {aad}) else none
+
+fn deviceLock(proto: string, secret: bytes, info: string, label: string, data: bytes, saltHex: string): DeviceLock = deviceWrap(deviceKey(proto, secret, info)?, data, deviceAad(proto, label, saltHex))?
+
+fn deviceUnlock(proto: string, secret: bytes, info: string, label: string, lock: DeviceLock, saltHex: string): bytes? = deviceUnwrap(deviceKey(proto, secret, info)?, lock, deviceAad(proto, label, saltHex))
+
+// The device key under one authenticator's PRF output; under the vault key (the escrow).
+fn deviceWrapKey(proto: string, prf: bytes, dk: bytes, saltHex: string): DeviceLock = deviceLock(proto, prf, "device-wrap", "device-key", dk, saltHex)?
+
+fn deviceUnwrapKey(proto: string, prf: bytes, lock: DeviceLock, saltHex: string): bytes?
+  let dk = deviceUnlock(proto, prf, "device-wrap", "device-key", lock, saltHex)?
+  return dk == none || dk.length != 32 ? none : dk
+
+fn deviceEscrow(proto: string, enc: bytes, dk: bytes, saltHex: string): DeviceLock = deviceLock(proto, enc, "device-escrow", "device-escrow", dk, saltHex)?
+
+fn deviceRecover(proto: string, enc: bytes, lock: DeviceLock, saltHex: string): bytes?
+  let dk = deviceUnlock(proto, enc, "device-escrow", "device-escrow", lock, saltHex)?
+  return dk == none || dk.length != 32 ? none : dk
+
+// K, or K ‖ loc_key ‖ enc_key for password-free unlock.
+fn deviceSeal(proto: string, dk: bytes, accountKey: bytes, loc: bytes?, enc: bytes?, saltHex: string): DeviceLock = deviceLock(proto, dk, "device-secrets", "device-secrets", loc == none || enc == none ? accountKey : bytes.join([accountKey, loc, enc]), saltHex)?
+
+fn deviceOpen(proto: string, dk: bytes, lock: DeviceLock, saltHex: string): DeviceSecrets?
+  let d = deviceUnlock(proto, dk, "device-secrets", "device-secrets", lock, saltHex)?
+  if d == none return none
+  if d.length == 16 return {accountKey: d, loc: none, enc: none}
+  if d.length == 80 return {accountKey: d.slice(0, 16), loc: d.slice(16, 48), enc: d.slice(48)}
+  return none
+
+// A record's first passkey: a new device key, wrapped by it, escrowed, and sealing K.
+fn deviceNew(proto: string, id: string, kind: string, prf: bytes, prfSalt: bytes, accountKey: bytes, loc: bytes?, enc: bytes, saltHex: string): DeviceRecord
+  let dk = crypto.randomBytes(32)
+  return {prfSalt: prfSalt.base64(), passkeys: [{id, kind, created: Math.floor(now() / 1000), lock: deviceWrapKey(proto, prf, dk, saltHex)?}], dk: deviceEscrow(proto, enc, dk, saltHex)?, sealed: deviceSeal(proto, dk, accountKey, loc, loc == none ? none : enc, saltHex)?, quick: loc != none}
+
+// Another passkey, in an unlocked session: the escrow gives the device key, so only the new
+// authenticator is touched.
+fn deviceAdd(proto: string, record: DeviceRecord, id: string, kind: string, prf: bytes, enc: bytes, saltHex: string): DeviceRecord?
+  let dk = deviceRecover(proto, enc, record.dk, saltHex)?
+  if dk == none return none
+  return {...record, passkeys: [...record.passkeys, {id, kind, created: Math.floor(now() / 1000), lock: deviceWrapKey(proto, prf, dk, saltHex)?}]}
+
+// To unlock: the record of whichever passkey answered, its PRF output, the device key, the secrets.
+fn deviceUnlocked(proto: string, record: DeviceRecord, id: string, prf: bytes, saltHex: string): DeviceSecrets?
+  let found = record.passkeys.find(p => p.id == id)
+  if found == none return none
+  let dk = deviceUnwrapKey(proto, prf, found.lock, saltHex)?
+  return dk == none ? none : deviceOpen(proto, dk, record.sealed, saltHex)?

@@ -1,0 +1,44 @@
+// Checks of packages/crypto/messenger.mote (PROTOCOL §7.6): osid-v1.json's `conversation`
+// vectors, and a key sealed, opened and checked, refused when any part of it is changed.
+
+fn messengerVectors(v: json): string
+  let c = v.conversation
+  let conv = osHx(c.conv)?
+  expectSame(osConvJournalId(conv, Number(c.epoch))?.hex(), c.journal_id, "a conversation's journal id")?
+  expectSame(osConvJournalKey(osHx(c.ck)?, conv, Number(c.epoch))?.hex(), c.journal_key, "its journal key")?
+  let keyMsg = osConvKeyMessage(conv, Number(c.epoch), osHx(c.ck)?, `${c.members}`, `${c.to}`, Number(c.at))?
+  expectSame(keyMsg.hex(), c.key_message, "what a sealed key's signature covers")?
+  let seed = osHx(c.sign_seed)?
+  expectSame(crypto.ed25519.sign(seed, keyMsg)?.hex(), c.key_sig, "its signature")?
+  let m = c.message
+  let op = osMessageOp(seed, conv, Number(c.epoch), `${m.id}`, `${m.from}`, `${m.text}`, Number(c.at))?
+  expectSame(osMessageBytes(conv, Number(c.epoch), `${m.id}`, `${m.from}`, `${m.text}`, Number(c.at))?.hex(), m.bytes, "what a message's signature covers")?
+  expectSame(unb64u(`${op.sig}`)?.hex(), m.sig, "a message's signature")?
+  let pk = osHx(c.sign_pk)?
+  if !osMessageCheck(op, conv, Number(c.epoch), pk)? fail("a message's signature did not check")?
+  if osMessageCheck({...op, text: "Lunch on Friday?"}, conv, Number(c.epoch), pk)? fail("a changed message checked")?
+  if osMessageCheck({...op, from: "bbbbbbbbbbbbbbbbbbbbbbbbbb"}, conv, Number(c.epoch), pk)? fail("a message from someone else checked")?
+  if osMessageCheck(op, conv, 1, pk)? fail("a message of another epoch checked")?
+  return "conversations: the journal id and key, a sealed key's and a message's signed bytes and signatures, and a changed message refused"
+
+fn messengerRoundTrip(): string
+  let ada: ConvMember = {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", addr: "ada@os.email"}
+  let bo: ConvMember = {account: "bbbbbbbbbbbbbbbbbbbbbbbbbb", addr: "bo@os.email"}
+  let adaSign = crypto.randomBytes(32)
+  let adaPk = crypto.ed25519.keyPair(adaSign)?.public
+  let boX = crypto.x25519.keyPair()?
+  let boKem = crypto.mlkem768.keyPair()?
+  let conv = crypto.randomBytes(16)
+  let ck = crypto.randomBytes(32)
+  let sealed = osConvKeySeal(adaSign, ada, bo, boX.public, boKem.encaps, conv, 0, ck, [ada, bo], 1790000000000)?
+  let opened = osConvKeyOpen(boX.private, boKem.seed, conv, sealed)?
+  let got = osConvKeyCheck(opened, conv, bo.account, adaPk)?
+  if got == none || got?.ck?.hex() != ck.hex() || got?.from?.account != ada.account fail("a sealed key did not open and check")?
+  if osConvKeyCheck(opened, conv, ada.account, adaPk)? != none fail("a key made for one member checked for another")?
+  if osConvKeyCheck(opened, conv, bo.account, crypto.ed25519.keyPair()?.public)? != none fail("a key signed by someone else checked")?
+  if osConvKeyCheck({...opened, members: [bo]}, conv, bo.account, adaPk)? != none fail("a key whose members were changed checked")?
+  if osConvKeyCheck({...opened, ck: b64u(crypto.randomBytes(32))}, conv, bo.account, adaPk)? != none fail("a changed key checked")?
+  if osConvKeyOpen(boX.private, boKem.seed, crypto.randomBytes(16), sealed)? != none fail("a sealed key opened under another conversation's id")?
+  let other = crypto.x25519.keyPair()?
+  if osConvKeyOpen(other.private, crypto.mlkem768.keyPair()?.seed, conv, sealed)? != none fail("a sealed key opened for someone else")?
+  return "conversations: a key sealed to a member opens only for them, and is refused if its members, key, signer or recipient are changed"

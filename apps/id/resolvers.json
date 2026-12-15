@@ -1,0 +1,5 @@
+{
+  "note": "The DNS-over-HTTPS resolvers the page asks for a domain's _os record (PROTOCOL §6.4), two so that no one of them is the only evidence. `development` counts only while the page is on http://localhost: there, the back end's stand-in (DEV_FAKE_DNS under mote dev) answers.",
+  "production": ["https://cloudflare-dns.com/dns-query", "https://dns.google/resolve"],
+  "development": ["/v1/dev-doh", "/v1/dev-doh?second=1"]
+}

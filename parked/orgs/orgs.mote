@@ -1,0 +1,282 @@
+// Organizations (PLAN.md §6, docs/PROTOCOL.md §6.4): made by an owner whose browser holds the
+// organization's signing key; a domain claimed by an `_os` TXT record that the server and the
+// page both check; members invited by a signed invitation whose secret is only in the link; and
+// each member's handle signed in an owner's browser, never here.
+
+model Org
+  id: string key
+  name: string
+  domain: string
+  owner: string
+  // Entry 0 of the domain's chain, as the owner's browser signed it; written to the public
+  // records only once the domain's `_os` record names it.
+  entry0Body: bytes
+  entry0Sig: bytes
+  orgPk: bytes
+  verified: bool = false
+  twoPasskeys: bool = false
+  keysOnly: bool = false
+  noDevices: bool = false
+  made: time = now
+  index domain
+
+model OrgMember
+  key: string key
+  org: string
+  account: string
+  role: string
+  index org
+  index account
+
+model Invite
+  // b64u(H(token)): the token itself is only in the link's fragment.
+  hash: string key
+  org: string
+  addr: string
+  role: string
+  exp: time
+  body: bytes
+  sig: bytes
+  by: string
+  used: bool = false
+  account: string = ""
+  index org
+
+// A member who has made their account and waits for an owner's browser to sign their handle.
+model PendingHandle
+  account: string key
+  org: string
+  addr: string
+  identityPk: bytes
+  appkeys: json
+  index org
+
+shape OrgSeen
+  id: string
+  name: string
+  domain: string
+  role: string
+  verified: bool
+  txt: string
+  twoPasskeys: bool
+  keysOnly: bool
+  noDevices: bool
+
+shape MemberSeen
+  addr: string
+  role: string
+  passkeys: number
+  pending: bool
+
+shape PendingSeen
+  account: string
+  addr: string
+  identityPk: bytes
+  appkeys: json
+  passkeys: number
+
+shape InviteSeen
+  orgName: string
+  domain: string
+  verified: bool
+  addr: string
+  role: string
+  exp: number
+  by: string
+  twoPasskeys: bool
+  keysOnly: bool
+  noDevices: bool
+  invite: json
+  inviterHandle: json
+
+fn inviteKey(token: bytes): string = b64u(sha([token])?)
+
+// The identity key of an account: from its handle, or from its handle waiting to be signed.
+fn identityOf(a: Account): bytes
+  let r = asRecord(Record.get(osHandlePath(a.address)?)?)
+  if r != none
+    return unb64u(`${osRecordRead(r ?? {type: "", body: bytes("{}"), sig: bytes.new(0)}).identity}`)?
+  let p = PendingHandle.get(a.id)?
+  if p == none fail("This account has no identity key yet.", {kind: "invalid"})?
+  return p?.identityPk ?? bytes.new(0)
+
+fn roleIn(org: string, account: string): string = OrgMember.get(`${org}/${account}`)?.role ?? ""
+
+fn orgOf(id: string): Org
+  let found = Org.find({id})?
+  if found.length != 1 fail("No such organization.", {kind: "invalid"})?
+  return found[0]
+
+// A person's part of a name: as for os.email names, without os.email's reserved list (a domain's
+// owner decides what its names are).
+fn localOk(name: string): string
+  let n = name.trim().toLowerCase()
+  if n.length < 1 || n.length > 64 || !onlyOf(n, "abcdefghijklmnopqrstuvwxyz0123456789._-") || n.includes("..") || n.startsWith(".") || n.endsWith(".") fail("That name can't be used.", {kind: "name"})?
+  return n
+
+// ---- DNS: the `_os` record's texts. Under `mote dev` with DEV_FAKE_DNS=on, a table of the
+// back end's own stands in for the world's DNS, for the browser tests; it is never read otherwise.
+model DevDns
+  key: string key
+  name: string
+  text: string
+  index name
+
+fn devDns(): bool = env("MOTE_DEV") == "1" && env("DEV_FAKE_DNS") == "on"
+
+fn txtOf(name: string): string[]
+  if devDns()
+    return DevDns.find({name})?.map(r => r.text)
+  let records = net.lookup(name, "TXT") else []
+  return records.map(r => `${r}`)
+
+// The stand-in's records are set by the test: POST {name, text}.
+server route POST "/v1/dev-dns"(req)
+  if !devDns() return {status: 404}
+  let b: json = req.json() else none
+  if b == none return {status: 400}
+  DevDns.add({key: `${b.name} ${b.text}`, name: `${b.name}`, text: `${b.text}`}) else false
+  return {status: 204}
+
+// A stand-in for a DNS-over-HTTPS resolver, in the JSON form Cloudflare's and Google's give.
+server route GET "/v1/dev-doh"(req) cors="*"
+  if !devDns() return {status: 404}
+  let name = req.query("name") ?? ""
+  return {json: {Status: 0, Answer: txtOf(name)?.map(t => ({name, type: 16, data: `"${t}"`}))}}
+
+// ---- Making one, and its domain
+
+server fn keyringSave(ct: bytes, sig: bytes): bool requires signedIn limit 30 per minute
+  let a = mine()?
+  if !osVerify(identityOf(a)?, "keyring", ct, sig)? fail("That keyring isn't signed by your identity key.", {kind: "invalid"})?
+  Account.set(a.id, {keyring: ct})?
+  return true
+
+server fn orgCreate(name: string, domain: string, entry0: json, ringCt: bytes, ringSig: bytes): string requires signedIn limit 10 per hour
+  let a = mine()?
+  let d = osDomainOk(domain)?
+  if d == mailDomain() fail("That domain is the operator's.", {kind: "domain"})?
+  if name.trim().length < 1 || name.trim().length > 80 fail("Give the organization a name.", {kind: "invalid"})?
+  let e0 = osRecordFromWire(entry0)?
+  let keys = osDomainChainCheck(d, [e0], -1)?
+  if Org.find({domain: d, verified: true})?.length > 0 fail("That domain belongs to an organization already.", {kind: "taken"})?
+  keyringSave(ringCt, ringSig)?
+  let id = b32(crypto.randomBytes(16))
+  atomic
+    Org.add({id, name: name.trim(), domain: d, owner: a.id, entry0Body: e0.body, entry0Sig: e0.sig, orgPk: keys[0]})?
+    OrgMember.add({key: `${id}/${a.id}`, org: id, account: a.id, role: "owner"})?
+  return id
+
+fn seen(o: Org, role: string): OrgSeen = {id: o.id, name: o.name, domain: o.domain, role, verified: o.verified, txt: osTxt(osDomainPrint(o.entry0Body)?, "os.software"), twoPasskeys: o.twoPasskeys, keysOnly: o.keysOnly, noDevices: o.noDevices}
+
+server fn orgMine(): OrgSeen[] requires signedIn
+  let a = mine()?
+  let out: OrgSeen[] = []
+  for m in OrgMember.find({account: a.id})?
+    for o in Org.find({id: m.org})?
+      out.push(seen(o, m.role)?)
+  return out
+
+// The domain's `_os` record, looked up now. Found and naming entry 0: entry 0 is published and
+// the organization is verified. One domain, one verified organization.
+server fn orgVerify(orgId: string): bool requires signedIn limit 30 per minute
+  let a = mine()?
+  let o = orgOf(orgId)?
+  if !["owner", "admin"].includes(roleIn(o.id, a.id)?) fail("Only an owner or admin can do that.", {kind: "refused"})?
+  if o.verified return true
+  let fp = osDomainPrint(o.entry0Body)?
+  if !osTxtHas(txtOf(`_os.${o.domain}`)?, fp) fail(`No _os record naming this organization was found at _os.${o.domain} yet.`, {kind: "dns"})?
+  atomic
+    if Org.find({domain: o.domain, verified: true})?.length > 0 fail("That domain belongs to an organization already.", {kind: "taken"})?
+    putRecord(osDomainPath(o.domain, 0)?, {type: "domain", body: o.entry0Body, sig: o.entry0Sig})?
+    Org.set(o.id, {verified: true})?
+  return true
+
+server fn orgPolicies(orgId: string, twoPasskeys: bool, keysOnly: bool, noDevices: bool): bool requires signedIn limit 30 per minute
+  let a = mine()?
+  if roleIn(orgId, a.id)? != "owner" fail("Only an owner can change policies.", {kind: "refused"})?
+  Org.set(orgId, {twoPasskeys, keysOnly, noDevices})?
+  return true
+
+server fn orgMembers(orgId: string): MemberSeen[] requires signedIn
+  let a = mine()?
+  if roleIn(orgId, a.id)? == "" fail("You aren't in that organization.", {kind: "refused"})?
+  let out: MemberSeen[] = []
+  for m in OrgMember.find({org: orgId}, {order: "key"})?
+    let acc = Account.get(m.account)?
+    if acc != none
+      out.push({addr: acc?.address ?? "", role: m.role, passkeys: Passkey.count({account: m.account})?, pending: PendingHandle.get(m.account)? != none})
+  return out
+
+// ---- Inviting
+
+// The invitation, signed in the inviter's browser by their identity key, and the hash of the
+// link's secret. Owners and admins invite; only owners invite admins.
+server fn inviteCreate(invite: json, hash: string): bool requires signedIn limit 60 per hour
+  let a = mine()?
+  let r = osRecordFromWire(invite)?
+  if r.type != "invite" || !osVerify(identityOf(a)?, "invite", r.body, r.sig)? fail("That invitation isn't signed by you.", {kind: "invalid"})?
+  let v = osRecordRead(r)
+  let o = orgOf(`${v.org}`)?
+  let role = roleIn(o.id, a.id)?
+  if !["owner", "admin"].includes(role) fail("Only an owner or admin can invite.", {kind: "refused"})?
+  if !["member", "admin"].includes(`${v.role}`) || (v.role == "admin" && role != "owner") fail("You can't invite someone as that.", {kind: "refused"})?
+  if !o.verified fail("Verify the domain before inviting anyone.", {kind: "domain"})?
+  let addr = `${v.addr}`
+  let at = addr.lastIndexOf("@")
+  if at < 1 || addr.slice(at + 1) != o.domain || localOk(addr.slice(0, at))? != addr.slice(0, at) fail(`An invitation is for an address at ${o.domain}.`, {kind: "invalid"})?
+  if Number(v.exp) < now() || Number(v.exp) > now() + 30 * 86400000 fail("An invitation lasts up to 30 days.", {kind: "invalid"})?
+  if Account.find({address: addr})?.length > 0 fail("That address has an account already.", {kind: "taken"})?
+  if hash.length != 43 fail("That is not well formed.", {kind: "invalid"})?
+  Invite.add({hash, org: o.id, addr, role: `${v.role}`, exp: Number(v.exp), body: r.body, sig: r.sig, by: a.id})?
+  return true
+
+// An invitation by its token, if it is still good.
+fn inviteFor(token: string): Invite
+  let t = unb32(token) else bytes.new(0)
+  let found = t.length == 32 ? Invite.find({hash: inviteKey(t)?, used: false})? : []
+  if found.length != 1 || found[0].exp < now() fail("That invitation isn't good any more. Ask for a new one.", {kind: "invite"})?
+  return found[0]
+
+server fn inviteShow(token: string): InviteSeen requires anyone limit 30 per minute by ip
+  let inv = inviteFor(token)?
+  let o = orgOf(inv.org)?
+  let by = Account.get(inv.by)?
+  return {orgName: o.name, domain: o.domain, verified: o.verified, addr: inv.addr, role: inv.role, exp: inv.exp, by: by?.address ?? "", twoPasskeys: o.twoPasskeys, keysOnly: o.keysOnly, noDevices: o.noDevices, invite: osRecordWire({type: "invite", body: inv.body, sig: inv.sig}), inviterHandle: wireAt(osHandlePath(by?.address ?? "")?)?}
+
+// Sign-up's first half for an invited address (the second is signupFinish, with `invite`).
+server fn inviteBegin(token: string, pow: string): LoginStart requires anyone limit 10 per minute by ip
+  let inv = inviteFor(token)?
+  if !powOk(inv.addr, pow)? fail("The sign-up check didn't hold. Try again.", {kind: "pow"})?
+  let powKey = crypto.hash(`pow ${pow}`)?
+  atomic
+    if Challenge.get(powKey)? != none fail("The sign-up check didn't hold. Try again.", {kind: "pow"})?
+    Challenge.add({hash: powKey, login: inv.addr, kind: "pow", until: now() + 1200000, used: true})?
+  let salt = crypto.randomBytes(32)
+  return {challenge: newChallenge(inv.addr, "signup", salt)?, creds: [{id: bytes.new(0), salt}]}
+
+// ---- Signing members' handles, in an owner's browser
+
+server fn orgPending(orgId: string): PendingSeen[] requires signedIn
+  let a = mine()?
+  if roleIn(orgId, a.id)? != "owner" fail("Only an owner can sign members in.", {kind: "refused"})?
+  return PendingHandle.find({org: orgId})?.map(p => ({account: p.account, addr: p.addr, identityPk: p.identityPk, appkeys: p.appkeys, passkeys: 0}))
+
+// The member's handle as the owner's browser signed it: checked under the organization's key, and
+// against exactly what the member sent; with "two passkeys" on, held until the member has both.
+server fn orgSignHandle(orgId: string, account: string, handle: json): bool requires signedIn limit 120 per hour
+  let a = mine()?
+  let o = orgOf(orgId)?
+  if roleIn(o.id, a.id)? != "owner" fail("Only an owner can sign members in.", {kind: "refused"})?
+  let p = PendingHandle.get(account)?
+  if p == none || p?.org != o.id fail("Nobody is waiting under that account.", {kind: "invalid"})?
+  let r = osRecordFromWire(handle)?
+  let h = osHandleCheck(r, [o.orgPk])?
+  let v = osRecordRead(r)
+  if h.account != account || h.addr != p?.addr || !crypto.equal(h.identity, p?.identityPk ?? bytes.new(0)) || (v.noDevices == true) != o.noDevices fail("That handle isn't the member's.", {kind: "invalid"})?
+  if JSON.stringify(v.apps) != JSON.stringify(p?.appkeys) fail("That handle's app keys aren't the member's.", {kind: "invalid"})?
+  if o.twoPasskeys && Passkey.count({account})? < 2 fail("Waiting for this member's second passkey.", {kind: "waiting"})?
+  atomic
+    putRecord(osHandlePath(h.addr)?, r)?
+    PendingHandle.del(account)?
+  return true

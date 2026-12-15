@@ -1,0 +1,134 @@
+// This device and mail (PLAN.md §4.5, §7, PROTOCOL §7.5): a device record of the mail app's own,
+// so that a passkey touch opens mail here (offline too, from the sealed cache) without the
+// identity app; the app's own signed sign-in when its session has lapsed; and push, with a
+// preview only this device can open.
+
+// Who passkeys are for: os.software, or localhost in development (as the identity app).
+fn mailRpId(): string = route.url.startsWith("http://localhost:") ? "localhost" : "os.software"
+
+shape MailDevice
+  account: string
+  address: string
+  devSalt: string
+  creds: string[]
+  wraps: json
+  sealed: DeviceLock
+
+state mailDevice: MailDevice? = none
+state mailDeviceRead = false
+
+task readMailDevice
+  mailDevice = db.get("mail-device") else none
+  // A session kept on this device opens with no touch (PROTOCOL §4.2).
+  if mAk == none
+    openKeptMail()
+  mailDeviceRead = true
+
+// Opened with a passkey next time: the device key wrapped by each passkey's PRF output for this
+// device's salt (one touch now, of whichever passkey answers), sealing the mail keys.
+action trustMail
+  let ak = mAk
+  if ak == none return
+  let ids = myPasskeys()?
+  if ids.length == 0 fail("No passkeys were found for this account.")?
+  let devSalt = crypto.randomBytes(32)
+  let got = passkey.get({rpId: mailRpId(), allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: devSalt}}}})?
+  let prf: bytes = got.prf.first ?? bytes.new(0)
+  if prf.length != 32 fail("That passkey can't protect a key here.")?
+  let dk = crypto.randomBytes(32)
+  let saltHex = devSalt.hex()
+  let wraps: json = {}
+  wraps[`${got.id}`] = deviceWrapKey("osid/v1", prf, dk, saltHex)?
+  let secrets = mailSecrets()
+  let rec: MailDevice = {account: mAccount, address: mAddress, devSalt: devSalt.base64url(), creds: [`${got.id}`], wraps, sealed: deviceLock("osid/v1", dk, "mail-secrets", "mail-secrets", secrets, saltHex)?}
+  // (Ciphertexts, a salt and public ids: said so to Mote's key-bytes check, H460.)
+  db.set("mail-device", crypto.reveal(rec))?
+  mailDevice = crypto.reveal(rec)
+
+action forgetMailDevice
+  db.del("mail-device") else false
+  mailDevice = none
+
+// One touch: the keys from the record; the mailbox from the sealed cache at once; and, where the
+// server can be reached, a session again (the app's signed sign-in if the old one lapsed).
+action unlockMail
+  let d = mailDevice
+  if d == none return
+  let rec: MailDevice = d ?? {account: "", address: "", devSalt: "", creds: [], wraps: {}, sealed: {nonce: "", ct: ""}}
+  let devSalt = bytes.base64url(rec.devSalt)?
+  let got = passkey.get({rpId: mailRpId(), allowCredentials: rec.creds.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: devSalt}}}}) else err => none
+  if got == none fail("Couldn't unlock with that passkey.")?
+  let prf: bytes = got?.prf?.first ?? bytes.new(0)
+  let lock = rec.wraps[`${got?.id ?? ""}`]
+  let dk = lock == none ? none : deviceUnwrapKey("osid/v1", prf, lock, devSalt.hex())?
+  let plain = dk == none ? none : deviceUnlock("osid/v1", dk ?? bytes.new(32), "mail-secrets", "mail-secrets", rec.sealed, devSalt.hex())?
+  if plain == none fail("This device's saved mail keys no longer open. Sign in with OS.")?
+  let s: json = JSON.parse(plain?.text() ?? "{}")
+  openRing(s.ring, rec.account, unb64u(`${s.ak}`)?)
+  keepMail()
+  mSaid = ""
+  loadMailboxCache()
+  ensureSession()
+  syncJournal()
+  takeArrivals()
+
+// Session status with the back end: "ok" | "reauth" | "offline" | "expired".
+state mailSessionStatus = "ok"
+state mailSessionChecking = false
+
+shape WhoFetch
+  ok: bool
+  kind: string
+  who: string
+
+fn fetchWhoAmI(): WhoFetch
+  return {ok: true, kind: "", who: whoAmI()?}
+
+// A session with the back end: the old one if it still holds, else a challenge signed with this
+// account's mail signing key. Offline, nothing: the mailbox is the cache's until the line is back.
+action ensureSession
+  if !mailSignedIn() || mailSessionChecking return
+  mailSessionChecking = true
+  let w = fetchWhoAmI() else err => {ok: false, kind: err.kind, who: ""}
+  if w.ok && w.who == mAccount
+    mailSessionStatus = "ok"
+    mailSessionChecking = false
+    return
+  if !w.ok && (w.kind == "offline" || w.kind == "timeout")
+    mailSessionStatus = "offline"
+    mailSessionChecking = false
+    return
+  mailSessionStatus = "reauth"
+  let c = appChallenge(mAccount) else err => none
+  if c == none
+    mailSessionStatus = net.online ? "expired" : "offline"
+    mailSessionChecking = false
+    return
+  let signed = signInSigned(mAccount, c ?? bytes.new(32), crypto.ed25519.sign(aSign ?? bytes.new(32), osidAppLoginMessage("mail", c ?? bytes.new(32))?)?) else err => ""
+  mailSessionChecking = false
+  if signed == mAccount
+    mailSessionStatus = "ok"
+    mSaid = ""
+    journalNeedAuth = false
+  else
+    mailSessionStatus = net.online ? "expired" : "offline"
+
+// ---- Push
+
+state notifyOn = false
+
+action turnOnNotifications
+  if !(notify.enable()?) fail("Notifications are off for this site in the browser.")?
+  let here = notify.devices()?.find(d => d.here)
+  if here == none fail("This device couldn't be signed up for notifications.")?
+  let pair = crypto.x25519.keyPair()?
+  // (The preview key is kept in the clear on purpose: a service worker cannot reach anything
+  // better, and it opens previews only. PROTOCOL §7.5.)
+  db.set("notify-key", crypto.reveal(pair.private).base64url())?
+  registerNotify(here?.id ?? "", pair.public)?
+  notifyOn = true
+
+on push.received(p: {data: {sealed: string}})
+  let k = db.get("notify-key") else none
+  let pv = (k == none || p.data.sealed == "") ? none : (osNotifyOpen(unb64u(`${k}`) else bytes.new(32), p.data.sealed) else none)
+  notify.show(pv == none ? "New mail" : `${pv.from}`, pv == none ? "" : `${pv.subject}`, {url: "/", tag: "mail"})?

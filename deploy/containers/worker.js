@@ -1,0 +1,100 @@
+// Shared Cloudflare Workers Containers wrapper for every OS back end
+// (id, mail, carrier, chat, code, climb, vault, store, messenger).
+//
+// Each app's `wrangler.jsonc` points `"image": "./dist/Dockerfile"` directly at Mote's generated
+// Dockerfile (unchanged). Every request routes to the Durable Object named "main", which starts
+// the container if stopped, waits for `/readyz`, forwards HTTP + WebSocket upgrades with verified
+// `cf-connecting-ip`, and keeps the container warm via a 1-minute cron trigger (or lets low-traffic
+// apps sleep after `KEEP_MS` when `OS_SLEEP_MINUTES` is set).
+import { DurableObject } from "cloudflare:workers";
+
+const PORT = 4870;
+const DEFAULT_KEEP_MS = 30 * 60 * 1000;
+
+// Env vars & wrangler secrets passed into the container. Never passes Cloudflare bindings/tokens.
+const PASS = /^(MOTE_|ID_|CARRIER_|MAIL_|OPERATOR_|FAKE_|SIGNUP_|POW_|APP_|RULES_|AA_|IN_)/;
+
+export class MoteApp extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    const keepMs = this.keepMs();
+    if (ctx.container?.running) {
+      void ctx.blockConcurrencyWhile(() => ctx.container.setInactivityTimeout(keepMs));
+    }
+  }
+
+  keepMs() {
+    const mins = Number(this.env.OS_SLEEP_MINUTES ?? 0);
+    return Number.isFinite(mins) && mins > 0 ? mins * 60 * 1000 : DEFAULT_KEEP_MS;
+  }
+
+  async ready() {
+    const c = this.ctx.container;
+    if (!c.running) {
+      const env = { PORT: String(PORT) };
+      for (const [k, v] of Object.entries(this.env)) {
+        if (PASS.test(k) && typeof v === "string") env[k] = v;
+      }
+      c.start({ env, enableInternet: true });
+      this.ctx.waitUntil(
+        c.monitor().then(
+          () => console.log("os container exited"),
+          (e) => console.error("os container failed", String(e)),
+        ),
+      );
+      await c.setInactivityTimeout(this.keepMs());
+    }
+    for (let i = 0; i < 600; i++) {
+      try {
+        const r = await c.getTcpPort(PORT).fetch("http://container/readyz");
+        if (r.ok) return;
+      } catch {
+        // still booting
+      }
+      await new Promise((ok) => setTimeout(ok, 100));
+    }
+    throw new Error("OS back end did not become ready within 60s");
+  }
+
+  async fetch(request) {
+    try {
+      await this.ready();
+    } catch {
+      return new Response("Starting service; try again in a moment.", {
+        status: 503,
+        headers: { "retry-after": "5" },
+      });
+    }
+    const url = new URL(request.url);
+    const headers = new Headers(request.headers);
+    // MOTE_PROXY=1 reads the last X-Forwarded-For entry: set strictly from Cloudflare's edge header.
+    headers.set("x-forwarded-for", request.headers.get("cf-connecting-ip") ?? "");
+    headers.set("x-forwarded-proto", url.protocol.slice(0, -1));
+    headers.set("x-forwarded-host", url.host);
+    const inner = new Request(new URL(url.pathname + url.search, "http://container"), {
+      method: request.method,
+      headers,
+      body: request.body,
+      redirect: "manual",
+    });
+    return this.ctx.container.getTcpPort(PORT).fetch(inner);
+  }
+}
+
+export default {
+  fetch(request, env) {
+    const url = new URL(request.url);
+    // On os-mail, forward inbound Cloudflare Email Worker deliveries (`POST /in`) privately to os-carrier.
+    if (url.pathname === "/in" && env.CARRIER) {
+      return env.CARRIER.fetch(request);
+    }
+    return env.APP.getByName("main").fetch(request);
+  },
+
+  // 1-minute keep-alive cron for always-warm apps (id, mail, carrier, chat).
+  async scheduled(_event, env) {
+    const origin = env.MOTE_URL || "https://os.software";
+    const r = await env.APP.getByName("main").fetch(`${origin}/healthz`);
+    if (!r.ok) console.error("keep-alive /healthz failed:", r.status);
+  },
+};

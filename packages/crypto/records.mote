@@ -1,0 +1,195 @@
+// os/v1's signed records (docs/PROTOCOL.md §6): handles, app keys, mailboxes, domain chains and the log. Pure fns: a
+// page checks what a server gives it with the same code the server uses to make it. Every check
+// verifies the stored bytes first and parses them after; nothing is re-serialized to be checked.
+
+shape OsRecord
+  type: string
+  body: bytes
+  sig: bytes
+
+// A record made: the value as JSON, its bytes, and the signature of those bytes.
+fn osRecordMake(signingSeed: bytes, type: string, value: json): OsRecord
+  let body = bytes(JSON.stringify(value))
+  return {type, body, sig: osSign(signingSeed, type, body)?}
+
+fn osRecordOk(publicKey: bytes, r: OsRecord): bool = r.sig.length == 64 && osVerify(publicKey, r.type, r.body, r.sig)?
+
+// Whether any of the keys signed it.
+fn osSignedByAny(keys: bytes[], r: OsRecord): bool
+  for k in keys
+    if osRecordOk(k, r) else false
+      return true
+  return false
+
+fn osRecordRead(r: OsRecord): json = JSON.parse(r.body.text())
+
+// As a record travels: its type, and base64url of its body and signature.
+fn osRecordWire(r: OsRecord): json = {type: r.type, body: b64u(r.body), sig: b64u(r.sig)}
+
+fn osRecordFromWire(w: json): OsRecord
+  if w == none fail("no record", {kind: "record"})?
+  return {type: `${w.type}`, body: unb64u(`${w.body}`)?, sig: unb64u(`${w.sig}`)?}
+
+// ── Handles ───────────────────────────────────────────────────────────────────────────────
+
+shape OsAppKeys
+  app: string
+  x: bytes
+  ek: bytes
+  sign: bytes
+
+// A mailbox as its record says (PROTOCOL §6.1, §7.2): where mail for `addr` is sealed to.
+shape OsMailbox
+  id: string
+  addr: string
+  kind: string
+  x: bytes
+  ek: bytes
+  sign: bytes
+
+shape OsHandle
+  addr: string
+  account: string
+  identity: bytes
+  apps: OsAppKeys[]
+  mailbox: OsMailbox
+  noDevices: bool
+  at: number
+
+// An app's keys, as the account's identity key signs them.
+fn osAppKeysMake(identitySeed: bytes, account: string, app: string, x: bytes, ek: bytes, sign: bytes): OsRecord = osRecordMake(identitySeed, "appkeys", {v: 1, account, app, x: b64u(x), ek: b64u(ek), sign: b64u(sign), at: now()})?
+
+// An `appkeys` record checked under an identity key, for one account: its keys, or a failure.
+fn osAppKeysCheck(identity: bytes, account: string, r: OsRecord): OsAppKeys
+  if r.type != "appkeys" || !osRecordOk(identity, r)? fail("an app's keys are not signed by the account's identity key", {kind: "record"})?
+  let a = osRecordRead(r)
+  if a.v != 1 || a.account != account || !osidKeyedApps().includes(`${a.app}`) fail("an app's keys are for another account or app", {kind: "record"})?
+  let x = unb64u(`${a.x}`)?
+  let ek = unb64u(`${a.ek}`)?
+  let sign = unb64u(`${a.sign}`)?
+  if x.length != 32 || ek.length != 1184 || sign.length != 32 fail("an app's keys are the wrong size", {kind: "record"})?
+  return {app: `${a.app}`, x, ek, sign}
+
+// A mailbox's record, signed by its owner's identity key (personal) or an organization's key.
+fn osMailboxMake(signingSeed: bytes, id: string, addr: string, kind: string, x: bytes, ek: bytes, sign: bytes): OsRecord = osRecordMake(signingSeed, "mailbox", {v: 1, id, addr, kind, x: b64u(x), ek: b64u(ek), sign: b64u(sign), at: now()})?
+
+// A `mailbox` record checked under one of the keys that may sign it, for one address.
+fn osMailboxCheck(r: OsRecord, signers: bytes[], addr: string): OsMailbox
+  if r.type != "mailbox" || !osSignedByAny(signers, r) fail("the mailbox is not signed by its owner", {kind: "record"})?
+  let m = osRecordRead(r)
+  if m.v != 1 || `${m.addr}` != addr || !["personal", "shared"].includes(`${m.kind}`) fail("the mailbox is for another address", {kind: "record"})?
+  let id = `${m.id}`
+  if id.length != 26 || !onlyOf(id, b32Alphabet()) fail("the mailbox's id is not an id", {kind: "record"})?
+  let x = unb64u(`${m.x}`)?
+  let ek = unb64u(`${m.ek}`)?
+  let sign = unb64u(`${m.sign}`)?
+  if x.length != 32 || ek.length != 1184 || sign.length != 32 fail("the mailbox's keys are the wrong size", {kind: "record"})?
+  return {id, addr, kind: `${m.kind}`, x, ek, sign}
+
+// A record carried whole inside another: {body, sig} as base64url.
+fn osRecordWhole(r: OsRecord): json = {body: b64u(r.body), sig: b64u(r.sig)}
+fn osFromWhole(type: string, w: json): OsRecord = {type, body: unb64u(`${w?.body ?? ""}`)?, sig: unb64u(`${w?.sig ?? ""}`)?}
+
+// The value of a person's handle record (the operator signs it): their app keys and their
+// personal mailbox, each whole.
+fn osHandleValue(addr: string, account: string, identity: bytes, appkeys: OsRecord[], mailbox: OsRecord, noDevices: bool): json
+  let apps: json = {}
+  for r in appkeys
+    apps[`${osRecordRead(r).app}`] = osRecordWhole(r)
+  return {v: 2, addr, account, identity: b64u(identity), apps, mailbox: osRecordWhole(mailbox), noDevices, at: now()}
+
+// A handle checked under the operator's key(s); each app's keys and the personal mailbox under
+// its identity key. Fails, kind "record", if any of it does not hold.
+fn osHandleCheck(r: OsRecord, operatorKeys: bytes[]): OsHandle
+  if r.type != "handle" fail("not a handle", {kind: "record"})?
+  if !osSignedByAny(operatorKeys, r) fail("the handle is not signed by the operator", {kind: "record"})?
+  let h = osRecordRead(r)
+  if h.v != 2 fail("not a handle of this version", {kind: "record"})?
+  let identity = unb64u(`${h.identity}`)?
+  if identity.length != 32 fail("the identity key is the wrong size", {kind: "record"})?
+  let apps: OsAppKeys[] = []
+  for e in Object.entries(h.apps ?? {})
+    let ak = osAppKeysCheck(identity, `${h.account}`, osFromWhole("appkeys", e[1])?)?
+    if ak.app != e[0] fail("an app's keys are filed under another app", {kind: "record"})?
+    apps.push(ak)
+  let mailbox = osMailboxCheck(osFromWhole("mailbox", h.mailbox)?, [identity], `${h.addr}`)?
+  if mailbox.kind != "personal" fail("a handle's mailbox is not a personal one", {kind: "record"})?
+  return {addr: `${h.addr}`, account: `${h.account}`, identity, apps, mailbox, noDevices: h.noDevices == true, at: Number(h.at)}
+
+// An app's keys in a checked handle, or a failure.
+fn osHandleApp(h: OsHandle, app: string): OsAppKeys
+  let found = h.apps.find(a => a.app == app)
+  if found == none fail(`the handle has no keys for ${app}`, {kind: "record"})?
+  return found ?? {app, x: bytes.new(32), ek: bytes.new(1184), sign: bytes.new(32)}
+
+// The identity key a handle names, from its record as it travels (unchecked: check the handle
+// itself with osHandleCheck where who signed it matters).
+fn identityOfHandle(w: json): bytes = unb64u(`${osRecordRead(osRecordFromWire(w)?).identity}`)?
+
+// ── Domains ───────────────────────────────────────────────────────────────────────────────
+
+fn osDomainValue(domain: string, n: number, keys: bytes[], srv: string, prev: OsRecord?): json = {v: 1, domain, n, keys: keys.map(k => b64u(k)), srv, prev: prev == none ? "" : b64u(sha([prev?.body ?? bytes.new(0)])?), at: now()}
+
+// A domain's chain, entry 0 first: entry 0 signed by a key it lists, each later one by a key the
+// one before lists and naming that one's hash. `seen` is the highest entry this device has seen
+// for the domain (-1 for none): a chain that ends before it is a rollback. Gives the keys of the
+// last entry.
+fn osDomainChainCheck(domain: string, entries: OsRecord[], seen: number): bytes[]
+  if entries.length == 0 fail("the domain has no records", {kind: "record"})?
+  if entries.length - 1 < seen fail(`the domain's chain is shorter than this device has seen (${entries.length - 1} < ${seen})`, {kind: "rollback"})?
+  let keys: bytes[] = []
+  for r, i in entries
+    if r.type != "domain" fail("not a domain record", {kind: "record"})?
+    let d = osRecordRead(r)
+    if d.v != 1 || d.domain != domain || Number(d.n) != i fail(`entry ${i} is not entry ${i} of ${domain}`, {kind: "record"})?
+    let listed: bytes[] = []
+    for k in d.keys ?? []
+      listed.push(unb64u(`${k}`)?)
+    if listed.length == 0 || listed.some(k => k.length != 32) fail(`entry ${i} lists no usable key`, {kind: "record"})?
+    let signers = i == 0 ? listed : keys
+    if !osSignedByAny(signers, r) fail(`entry ${i} is not signed by a key it may be`, {kind: "record"})?
+    let prevWant = i == 0 ? "" : b64u(sha([entries[i - 1].body])?)
+    if `${d.prev}` != prevWant fail(`entry ${i} does not name the entry before it`, {kind: "record"})?
+    keys = listed
+  return keys
+
+// ── The log ───────────────────────────────────────────────────────────────────────────────
+
+fn osLogValue(n: number, path: string, body: bytes, prev: OsRecord?): json = {v: 1, n, path, hash: b64u(sha([body])?), prev: prev == none ? "" : b64u(sha([prev?.body ?? bytes.new(0)])?), at: now()}
+
+// Lines first to last, each signed by the deployment and naming the one before. Gives them read.
+fn osLogCheck(lines: OsRecord[], deploymentKeys: bytes[], from: number): json[]
+  let out: json[] = []
+  for r, i in lines
+    if r.type != "log" || !osSignedByAny(deploymentKeys, r) fail(`log line ${from + i} is not the deployment's`, {kind: "record"})?
+    let l = osRecordRead(r)
+    if Number(l.n) != from + i fail(`log line ${from + i} is out of place`, {kind: "record"})?
+    if i > 0 && `${l.prev}` != b64u(sha([lines[i - 1].body])?) fail(`log line ${from + i} does not name the line before it`, {kind: "record"})?
+    out.push(l)
+  return out
+
+// ── The `_os` DNS record (PROTOCOL §6.4) ───────────────────────────────────────────────────
+
+fn osTxt(fp: string, srv: string): string = `v=os1; fp=${fp}; srv=${srv}`
+
+// A TXT record's text read as `_os`'s: {fp, srv}, or none if it isn't one.
+fn osTxtRead(text: string): json
+  let parts: json = {}
+  for p in text.split(";")
+    let eq = p.indexOf("=")
+    if eq > 0
+      parts[p.slice(0, eq).trim()] = p.slice(eq + 1).trim()
+  if parts.v != "os1" || parts.fp == none return none
+  return {fp: `${parts.fp}`, srv: `${parts.srv ?? ""}`}
+
+// Whether any of a name's TXT texts is an `_os` record with this fingerprint.
+fn osTxtHas(texts: string[], fp: string): bool = texts.some(t => osTxtRead(t)?.fp == fp)
+
+// A domain as it is kept: lower case, ASCII (punycode), at least one dot, labels of a-z 0-9 -.
+fn osDomainOk(domain: string): string
+  let d = domain.trim().toLowerCase()
+  let labels = d.split(".")
+  if labels.length < 2 || d.length > 253 fail("That isn't a domain name.", {kind: "domain"})?
+  for l in labels
+    if l.length == 0 || l.length > 63 || !onlyOf(l, "abcdefghijklmnopqrstuvwxyz0123456789-") || l.startsWith("-") || l.endsWith("-") fail("That isn't a domain name.", {kind: "domain"})?
+  return d

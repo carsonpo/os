@@ -1,0 +1,58 @@
+// Passkeys checked with Mote's own checks (`pkg:passkey/check.mote`: WebAuthn 7.1 and 7.2 over
+// values this back end keeps itself), with this app's settings: where passkeys are made for, and
+// the pages that may ask. User verification is required (the checks' default); attestation is
+// not asked for.
+//
+// Every refusal is one failure of Mote's (kind "invalid"); its cause is logged here as
+// "passkey refused" and never reaches a caller. The callers turn a refusal into their own
+// single failure (signinNo, "That passkey couldn't be used").
+use "pkg:passkey/check.mote"
+
+// Where passkeys are made for, and the pages that may ask: ID_RP_ID ("os.software") and
+// ID_ORIGINS ("https://id.os.software"), comma-separated. Both must be set.
+fn waRpId(): string
+  let rp = env("ID_RP_ID")
+  if rp == "" fail("ID_RP_ID is not set", {kind: "config"})?
+  return rp
+
+fn waOrigins(): string[]
+  let list = env("ID_ORIGINS").split(",").map(o => o.trim()).filter(o => o != "")
+  if list.length == 0 fail("ID_ORIGINS is not set", {kind: "config"})?
+  return list
+
+// The challenge the client data names, unchecked: to find which challenge row to spend.
+fn waChallengeOf(text: string): string
+  let raw = bytes.base64url(text) else bytes("")
+  let said: json = JSON.parse(raw.text()) else none
+  return `${said?.challenge ?? ""}`
+
+// A refusal's cause, to the log; none in place of the answer.
+fn waRefused(err: json): json
+  log.warn("passkey refused", {why: `${err?.log ?? err?.message ?? ""}`})
+  return none
+
+// A passkey being made, checked, and what its maker signed with the sign-in key: the
+// authenticator data and the client data's hash (PROTOCOL §3.1).
+shape WaCreated
+  credential: string
+  key: json
+  alg: string
+  counter: number
+  aaguid: string
+  backup: bool
+  authenticator: bytes
+  clientDataHash: bytes
+
+fn waCheckCreate(made: PasskeyMade, challenge: bytes): WaCreated?
+  let checked = passkeyCheckCreate(made, {challenge, rpId: waRpId()?, origins: waOrigins()?}) else err => waRefused(err)
+  if checked == none return none
+  // (The checks read the attestation already; this is only to have its bytes.)
+  let att: json = cbor.decode(bytes.base64url(made.attestation) else bytes(""))? else none
+  let raw = bytes.base64url(made.clientData) else bytes("")
+  let c: PasskeyCreated = checked
+  return {credential: c.credential, key: c.key, alg: c.alg, counter: c.counter, aaguid: c.aaguid, backup: c.backup, authenticator: att.authData, clientDataHash: sha([raw])?}
+
+// A passkey's answer to a challenge, under the key kept for it (`id`: the passkey looked up).
+fn waCheckGet(got: PasskeyGot, challenge: bytes, id: string, key: json, alg: string, counter: number): PasskeyChecked?
+  let checked = passkeyCheckGet(got, {challenge, rpId: waRpId()?, origins: waOrigins()?, key, alg, counter, id}) else err => waRefused(err)
+  return checked

@@ -1,0 +1,432 @@
+// The keyboard (mail): every everyday thing without the mouse, after the shortcuts people already
+// know from fast mail clients. ? shows them all; ⌘K finds any command by name.
+//
+//   j / k        next / previous message (in the list, or the next one opened in the reader)
+//   enter, o     open        esc  back to the list (and clear a selection)
+//   e            archive (in Archive: back to the inbox)      shift+e  move to the inbox
+//   #, ⌘⌫        trash       !  spam       s  star       u  read / unread
+//   v            move to a folder (type to find one, or a new name to make it)
+//   x            select      shift+j / shift+k  select and move     ⌘A  select all
+//   z            undo the last change
+//   r  reply     a  reply all     f  forward     c  compose     ⌘↵  send
+//   /            search      g then i, e, t, s, !, #, r  go to Inbox, Archive, Sent, Starred,
+//                                                         Spam, Trash, Rules
+//   ⌘K           commands    ?  this list
+
+// ── What the keys act on ─────────────────────────────────────────────────────────────────
+
+// The message the list's cursor is on (the open one, when one is open).
+state cursor = ""
+// Messages picked with x, by id.
+state picked: json = {}
+// After `g`, for a moment, the next key names a place.
+state goPending = false
+state helpOpen = false
+state paletteOpen = false
+state paletteQuery = ""
+state moveOpen = false
+state moveQuery = ""
+// The last change, as the ops that take it back, and what it was, in words.
+state undoOps: json[] = []
+state undoWhat = ""
+
+// The conversation open in the reader ("" in the list).
+fn openNow(): string = route.path.startsWith("/m/") ? threadOf(route.path.slice(3)) : ""
+
+// The list as shown, one row per conversation: search results, the starred view, or a folder.
+fn listNow(): json[]
+  if query.trim() != "" return threadsOfMsgs(hits.map(h => msgOf(`${h.id}`)).filter(m => m != none))
+  if folder == "starred"
+    if folded == none return []
+    return threadsOfMsgs(Object.values(folded.msgs ?? {}).filter(m => m != none && m.flags?.starred == true && m.folder != "trash").sort((a, b) => newestFirst(a, b)))
+  return threadsIn(folder)
+
+// A conversation's messages a change applies to: in a folder's list, those in that folder;
+// elsewhere, all but what was sent.
+fn changing(tid: string): json[]
+  let ms = threadMsgs(tid)
+  if query.trim() == "" && folder != "starred"
+    let here = ms.filter(m => m.folder == folder)
+    if here.length > 0 return here
+  return ms.filter(m => m.folder != "sent")
+
+fn pickedIds(): string[] = Object.keys(picked).filter(id => picked[id] == true && threadMsgs(id).length > 0)
+
+// What a command acts on: the picked messages; else the open one; else the cursor's.
+fn targets(): string[]
+  let p = pickedIds()
+  if p.length > 0 return p
+  let o = openNow()
+  if o != "" return [o]
+  let c = cursorId()
+  return c == "" ? [] : [c]
+
+// The cursor, kept on a message that is in the list (the first, when it is not).
+fn cursorId(): string
+  let l = listNow()
+  if l.length == 0 return ""
+  if l.some(m => m.id == cursor) return cursor
+  return `${l[0].id}`
+
+fn indexIn(l: json[], id: string): number = l.findIndex(m => m.id == id)
+
+// ── Moving ───────────────────────────────────────────────────────────────────────────────
+
+action step(by: number)
+  let l = listNow()
+  if l.length == 0 return
+  let o = openNow()
+  let at = indexIn(l, o != "" ? o : cursorId())
+  let next = Math.max(0, Math.min(l.length - 1, (at < 0 ? 0 : at + by)))
+  cursor = `${l[next].id}`
+  if o != ""
+    go(`/m/${cursor}`)
+  scroll(`row-${cursor}`, {inside: "msg-list", block: "nearest", behavior: "instant"})
+
+action stepPick(by: number)
+  let c = openNow() != "" ? openNow() : cursorId()
+  if c == "" return
+  let p: json = {...picked}
+  p[c] = true
+  picked = p
+  step(by)
+  let n = cursorId()
+  let q: json = {...picked}
+  q[n] = true
+  picked = q
+
+action openCursor
+  let c = cursorId()
+  if c != "" go(`/m/${c}`)
+
+action backOut
+  if goPending
+    goPending = false
+    return
+  if openNow() != ""
+    cursor = openNow()
+    go("/")
+    return
+  if pickedIds().length > 0
+    picked = {}
+    return
+  if query != "" query = ""
+
+action togglePick
+  let c = openNow() != "" ? openNow() : cursorId()
+  if c == "" return
+  let p: json = {...picked}
+  p[c] = picked[c] != true
+  picked = p
+
+action pickAll
+  let p: json = {}
+  for m in listNow()
+    p[`${m.id}`] = true
+  picked = p
+
+// ── Changing ─────────────────────────────────────────────────────────────────────────────
+
+// After a message leaves the list: the reader goes on to the next one (or back to the list).
+action afterLeaving(ids: string[], before: json[])
+  let o = openNow()
+  picked = {}
+  if o == "" || !ids.includes(o)
+    let at = indexIn(before, cursorId())
+    let rest = before.filter(m => !ids.includes(`${m.id}`))
+    if rest.length > 0
+      cursor = `${rest[Math.min(Math.max(at, 0), rest.length - 1)].id}`
+    return
+  let at = indexIn(before, o)
+  let rest = before.filter(m => !ids.includes(`${m.id}`))
+  if rest.length == 0
+    go("/")
+    return
+  let next = rest[Math.min(at, rest.length - 1)]
+  cursor = `${next.id}`
+  go(`/m/${next.id}`)
+
+action moveAll(to: string, words: string)
+  let tids = targets()
+  if tids.length == 0 return
+  let before = listNow()
+  let ops: json[] = []
+  let back: json[] = []
+  for tid in tids
+    for m in changing(tid)
+      if m.folder != to
+        ops.push({op: "msg.move", id: `${m.id}`, folder: to})
+        back.push({op: "msg.move", id: `${m.id}`, folder: `${m.folder}`})
+  if ops.length == 0 return
+  writeOps(ops)
+  undoOps = back
+  undoWhat = `${words} ${tids.length == 1 ? "1 conversation" : `${tids.length} conversations`}`
+  afterLeaving(tids, before)
+
+action archiveKey
+  if folder == "archive" && openNow() == "" && query == ""
+    moveAll("inbox", "Moved to the inbox:")
+  else
+    moveAll("archive", "Archived")
+
+action flagAll(flag: string, on: bool?)
+  let tids = targets()
+  if tids.length == 0 return
+  // Without a value, the first conversation's flag turned over decides for all.
+  let firstMs = threadMsgs(tids[0])
+  let now = flag == "starred" ? firstMs.some(m => m.flags?.starred == true) : firstMs.every(m => m.flags?.read == true)
+  let to = on ?? !now
+  let ops: json[] = []
+  let back: json[] = []
+  for tid in tids
+    let ms = threadMsgs(tid)
+    // Starring stars the newest message; unstarring, and read or unread, apply to all.
+    let these = flag == "starred" && to ? [ms[ms.length - 1]] : (flag == "read" && !to ? [ms[ms.length - 1]] : ms)
+    for m in these
+      if ((m.flags ?? {})[flag] == true) != to
+        ops.push(withKey({op: "msg.flags", id: `${m.id}`}, flag, to))
+        back.push(withKey({op: "msg.flags", id: `${m.id}`}, flag, !to))
+  if ops.length == 0 return
+  writeOps(ops)
+  undoOps = back
+  let what = flag == "starred" ? (to ? "Starred" : "Unstarred") : (to ? "Marked read:" : "Marked unread:")
+  undoWhat = `${what} ${tids.length == 1 ? "1 conversation" : `${tids.length} conversations`}`
+
+action undoLast
+  if undoOps.length == 0 return
+  writeOps(undoOps)
+  undoWhat = "Undone"
+  undoOps = []
+
+// ── Writing ──────────────────────────────────────────────────────────────────────────────
+
+// The newest message of the conversation acted on.
+fn newestOf(tid: string): string
+  let ms = threadMsgs(tid)
+  return ms.length == 0 ? "" : `${ms[ms.length - 1].id}`
+
+action replyKey
+  let t = targets()
+  if t.length > 0 reply(newestOf(t[0]))
+
+action replyAllKey
+  let t = targets()
+  if t.length > 0 replyAll(newestOf(t[0]))
+
+action forwardKey
+  let t = targets()
+  if t.length > 0 forward(newestOf(t[0]))
+
+// ── Going places ─────────────────────────────────────────────────────────────────────────
+
+action goTo(place: string)
+  goPending = false
+  picked = {}
+  query = ""
+  if place == "rules"
+    go("/rules")
+    return
+  folder = place
+  cursor = ""
+  go("/")
+
+action startGo
+  goPending = true
+
+action goKey(letter: string, otherwise: () => none)
+  if !goPending
+    otherwise()
+    return
+  let place = letter == "i" ? "inbox" : (letter == "e" ? "archive" : (letter == "t" ? "sent" : (letter == "s" ? "starred" : (letter == "!" ? "spam" : (letter == "#" ? "trash" : (letter == "r" ? "rules" : ""))))))
+  if place != "" goTo(place)
+  goPending = false
+
+action findKey
+  focus("search-field")
+
+// ── Move to a folder ─────────────────────────────────────────────────────────────────────
+
+fn moveChoices(): json[]
+  let q = moveQuery.trim().toLowerCase()
+  let all = folderIds().filter(f => f != "sent").map(f => ({id: f, name: folderName(f)}))
+  let found = all.filter(f => q == "" || `${f.name}`.toLowerCase().includes(q))
+  if q != "" && !all.some(f => `${f.name}`.toLowerCase() == q)
+    found.push({id: "", name: moveQuery.trim()})
+  return found
+
+action openMove
+  if targets().length == 0 return
+  moveQuery = ""
+  moveOpen = true
+  focus("move-field")
+
+action moveToChoice(c: json)
+  moveOpen = false
+  let id = `${c.id}` != "" ? `${c.id}` : folderIdOf(`${c.name}`)
+  if `${c.id}` == "" && (folded?.folders ?? {})[id] == none
+    writeOps([{op: "folder.add", id, name: `${c.name}`}])
+  moveAll(id, `Moved to ${c.name}:`)
+
+action moveFirst
+  let c = moveChoices()
+  if c.length > 0 moveToChoice(c[0])
+
+// ── Commands ─────────────────────────────────────────────────────────────────────────────
+
+fn commands(): json[] = [
+  {id: "compose", name: "Compose", keys: "C"},
+  {id: "reply", name: "Reply", keys: "R"},
+  {id: "replyAll", name: "Reply all", keys: "A"},
+  {id: "forward", name: "Forward", keys: "F"},
+  {id: "archive", name: "Archive", keys: "E"},
+  {id: "inbox", name: "Move to inbox", keys: "⇧E"},
+  {id: "trash", name: "Trash", keys: "#"},
+  {id: "spam", name: "Mark as spam", keys: "!"},
+  {id: "star", name: "Star or unstar", keys: "S"},
+  {id: "read", name: "Mark read or unread", keys: "U"},
+  {id: "move", name: "Move to folder…", keys: "V"},
+  {id: "selectAll", name: "Select all", keys: "⌘A"},
+  {id: "undo", name: "Undo", keys: "Z"},
+  {id: "search", name: "Search", keys: "/"},
+  {id: "goInbox", name: "Go to Inbox", keys: "G I"},
+  {id: "goArchive", name: "Go to Archive", keys: "G E"},
+  {id: "goSent", name: "Go to Sent", keys: "G T"},
+  {id: "goStarred", name: "Go to Starred", keys: "G S"},
+  {id: "goSpam", name: "Go to Spam", keys: "G !"},
+  {id: "goTrash", name: "Go to Trash", keys: "G #"},
+  {id: "goRules", name: "Go to Rules", keys: "G R"},
+  {id: "help", name: "Keyboard shortcuts", keys: "?"}
+]
+
+fn paletteChoices(): json[]
+  let q = paletteQuery.trim().toLowerCase()
+  return commands().filter(c => q == "" || `${c.name}`.toLowerCase().includes(q))
+
+action openPalette
+  paletteQuery = ""
+  paletteOpen = true
+  focus("palette-field")
+
+action runCommand(id: string)
+  paletteOpen = false
+  helpOpen = false
+  if id == "compose" openCompose()
+  else if id == "reply" replyKey()
+  else if id == "replyAll" replyAllKey()
+  else if id == "forward" forwardKey()
+  else if id == "archive" archiveKey()
+  else if id == "inbox" moveAll("inbox", "Moved to the inbox:")
+  else if id == "trash" moveAll("trash", "Trashed")
+  else if id == "spam" moveAll("spam", "Marked as spam:")
+  else if id == "star" flagAll("starred", none)
+  else if id == "read" flagAll("read", none)
+  else if id == "move" openMove()
+  else if id == "selectAll" pickAll()
+  else if id == "undo" undoLast()
+  else if id == "search" findKey()
+  else if id == "goInbox" goTo("inbox")
+  else if id == "goArchive" goTo("archive")
+  else if id == "goSent" goTo("sent")
+  else if id == "goStarred" goTo("starred")
+  else if id == "goSpam" goTo("spam")
+  else if id == "goTrash" goTo("trash")
+  else if id == "goRules" goTo("rules")
+  else if id == "help" helpOpen = true
+
+action paletteFirst
+  let c = paletteChoices()
+  if c.length > 0 runCommand(`${c[0].id}`)
+
+// ── The keys (only while mail is open, and never while writing) ──────────────────────────
+
+component MailKeys
+  if mailSignedIn() && !composing && !paletteOpen && !moveOpen
+    shortcut "j" goKey("j", () => step(1))
+    shortcut "k" goKey("k", () => step(-1))
+    shortcut "arrowdown" step(1)
+    shortcut "arrowup" step(-1)
+    shortcut "shift+j" stepPick(1)
+    shortcut "shift+k" stepPick(-1)
+    shortcut "enter o" openCursor
+    shortcut "escape" backOut
+    shortcut "x" togglePick
+    shortcut "mod+a" pickAll
+    shortcut "g" startGo
+    shortcut "i" goKey("i", () => {})
+    shortcut "t" goKey("t", () => {})
+    shortcut "e" goKey("e", () => archiveKey())
+    shortcut "shift+e" moveAll("inbox", "Moved to the inbox:")
+    shortcut "shift+#" goKey("#", () => moveAll("trash", "Trashed"))
+    shortcut "mod+backspace" moveAll("trash", "Trashed")
+    shortcut "shift+!" goKey("!", () => moveAll("spam", "Marked as spam:"))
+    shortcut "s" goKey("s", () => flagAll("starred", none))
+    shortcut "u" flagAll("read", none)
+    shortcut "shift+i" flagAll("read", true)
+    shortcut "shift+u" flagAll("read", false)
+    shortcut "v" openMove
+    shortcut "z" undoLast
+    shortcut "r" goKey("r", () => replyKey())
+    shortcut "a" replyAllKey
+    shortcut "f" forwardKey
+    shortcut "c" openCompose
+    shortcut "/" findKey
+    shortcut "shift+?" {helpOpen = !helpOpen}
+  if mailSignedIn()
+    shortcut "mod+k" openPalette
+  if composing
+    shortcut "mod+enter" send fields
+    shortcut "escape" closeCompose fields
+  if undoWhat != ""
+    row position=fixed bottom=20 left=50% transform="translateX(-50%)" gap=12 align-items=center padding="8px 10px 8px 16px" background=fg color=bg border-radius=8 font-size=13 box-shadow="0 8px 24px #00000030" id="undo-toast"
+      text undoWhat
+      if undoOps.length > 0
+        button type=button press=undoLast border=none background=transparent color=bg font=inherit font-size=13 font-weight=600 cursor=pointer padding="2px 6px"
+          text "Undo (Z)"
+      after 6000
+        undoWhat = ""
+  if goPending
+    // A moment after `g`, it lapses.
+    after 1500
+      goPending = false
+    text "g…" position=fixed bottom=20 right=20 padding="6px 10px" background=card border-radius=7 font-size=13 font-family=mono() color=dim
+  Dialog open=helpOpen title="Keyboard shortcuts" width=560
+    view display=grid grid-template-columns="1fr 1fr" gap="6px 28px" font-size=13 id="shortcut-help"
+      for c in commands() key=c.id
+        row gap=10 align-items=center justify-content=space-between
+          text c.name
+          text c.keys font-family=mono() font-size=12 color=dim
+      row gap=10 justify-content=space-between
+        text "Next / previous"
+        text "J / K" font-family=mono() font-size=12 color=dim
+      row gap=10 justify-content=space-between
+        text "Open / back"
+        text "↵ / Esc" font-family=mono() font-size=12 color=dim
+      row gap=10 justify-content=space-between
+        text "Select / extend"
+        text "X / ⇧J ⇧K" font-family=mono() font-size=12 color=dim
+      row gap=10 justify-content=space-between
+        text "Commands"
+        text "⌘K" font-family=mono() font-size=12 color=dim
+      row gap=10 justify-content=space-between
+        text "Send (writing)"
+        text "⌘↵" font-family=mono() font-size=12 color=dim
+  Dialog open=paletteOpen width=480
+    column gap=8 margin=-12
+      input value=paletteQuery placeholder="Type a command" id="palette-field" aria-label="Command" height=40 padding="0 12px" border="1px solid" border-color=line border-radius=8 background=transparent color=fg font=inherit font-size=14 outline=none
+      shortcut "enter" paletteFirst fields
+      column max-height=360 overflow-y=auto
+        for c in paletteChoices() key=c.id
+          button type=button press=runCommand(`${c.id}`) display=flex justify-content=space-between align-items=center height=34 padding="0 10px" border=none border-radius=7 background=transparent color=fg font=inherit font-size=13.5 cursor=pointer text-align=left class="command"
+            hover background=card
+            text c.name
+            text c.keys font-family=mono() font-size=12 color=dim
+  Dialog open=moveOpen width=420
+    column gap=8 margin=-12
+      input value=moveQuery placeholder="Move to…" id="move-field" aria-label="Folder" height=40 padding="0 12px" border="1px solid" border-color=line border-radius=8 background=transparent color=fg font=inherit font-size=14 outline=none
+      shortcut "enter" moveFirst fields
+      column max-height=320 overflow-y=auto
+        for c in moveChoices() key=`${c.id}/${c.name}`
+          button type=button press=moveToChoice(c) display=flex gap=10 align-items=center height=34 padding="0 10px" border=none border-radius=7 background=transparent color=fg font=inherit font-size=13.5 cursor=pointer text-align=left class="move-choice"
+            hover background=card
+            icon (`${c.id}` == "" ? "folder-plus" : folderIcon(`${c.id}`)) size=15 color=dim
+            text (`${c.id}` == "" ? `New folder “${c.name}”` : `${c.name}`)

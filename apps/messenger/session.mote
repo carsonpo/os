@@ -1,0 +1,121 @@
+// The messenger's session (PLAN.md §24.5.8b; PROTOCOL §4, §7.6): it opens with the account through
+// packages/session/appsignin.mote, then opens the account's messenger keyring (its receiving and
+// signing keys, sealed under AK_messenger) and follows the account's own list of conversations
+// (packages/journal/follow.mote). Keys live in plain state while unlocked and go on lock.
+
+data idOrigins: json from "./id-origins.json"
+data operatorKeys: json from "./keys.json"
+
+fn local(): bool = route.url.startsWith("http://localhost:")
+
+fn appName(): string = "messenger"
+fn appIdOrigin(): string = local() ? `${idOrigins.development}` : `${idOrigins.production}`
+fn appRpId(): string = local() ? "localhost" : "os.software"
+fn operatorKey(): bytes = unb64u(local() ? `${operatorKeys.development}` : `${operatorKeys.production}`) else bytes.new(32)
+
+state mAk: bytes? = none
+state mAccount = ""
+state mAddress = ""
+// The account's messenger keys: X25519 private key, ML-KEM seed, Ed25519 seed.
+state mX: bytes? = none
+state mKem: bytes? = none
+state mSign: bytes? = none
+state mSaid = ""
+
+fn unlocked(): bool = mAk != none && mSign != none
+
+// ---- The own list (packages/journal/follow.mote)
+
+fn journalId(): bytes = osNamedJournalId("messenger", unb32(mAccount)?, "messenger")?
+fn journalSealKey(): bytes = osJournalKey(mAk ?? bytes.new(32), journalId()?)?
+fn journalOn(): bool = unlocked()
+fn cachePath(): string = `messenger/${mAccount}.list`
+fn cacheKey(): bytes = osCacheKey(mAk ?? bytes.new(32), unb32(journalDeviceId()?)?)?
+
+watch journalHead
+  if unlocked()
+    syncList()
+
+action syncList
+  if !unlocked() || journalSyncing return
+  journalSync()
+  if journalNeedAuth
+    appEnsureSession(mSign)
+    if appSessionStatus == "ok"
+      journalSync()
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+  // (A conversation open in the address before the list was read: read it now.)
+  if openJid == "" && openConv() != ""
+    setOpenJid()
+
+watch journalTrouble
+  if journalTrouble != ""
+    mSaid = journalTrouble
+
+watch screen.visible
+  if screen.visible && unlocked()
+    appEnsureSession(mSign)
+    if appSessionStatus == "ok"
+      syncList()
+      takeInvites()
+
+watch net.online
+  if net.online && unlocked()
+    appEnsureSession(mSign)
+    if appSessionStatus == "ok"
+      syncList()
+      takeInvites()
+
+// ---- Opening
+
+watch appArrived
+  if appArrived != none && !unlocked()
+    openMessenger(appArrived?.ak ?? bytes.new(32), appArrived?.account ?? "", appArrived?.address ?? "")
+
+action openMessenger(ak: bytes, account: string, address: string)
+  let sealed = myKeyring() else err => none
+  if sealed == none
+    mSaid = "Your messenger keys couldn't be fetched. Try again."
+    return
+  let plain = osOpenSmall(ak, "kr", unb32(account)?, sealed ?? bytes.new(0))?
+  if plain == none
+    mSaid = "Your messenger keys couldn't be opened."
+    return
+  let ring: json = JSON.parse(plain?.text() ?? "{}")
+  mX = unb64u(`${ring.x}`)?
+  mKem = unb64u(`${ring.kem}`)?
+  mSign = unb64u(`${ring.sign}`)?
+  mAk = ak
+  mAccount = account
+  mAddress = address
+  appKeep(ak, account, address)
+  let c = journalCacheLoad(cachePath(), cacheKey()?) else none
+  journalBegin(journalId()?, c)
+  syncList()
+  takeInvites()
+  if route.path == "/"
+    go("/m")
+  setOpenJid()
+
+task readFragment
+  let f = route.takeFragment()
+  if f.startsWith("take1.")
+    appArrive(f)
+
+every 15000
+  if unlocked()
+    keepTouch("messenger")
+
+action lock
+  appLocked()
+  journalEnd()
+  mAk = none
+  mX = none
+  mKem = none
+  mSign = none
+  mAccount = ""
+  mAddress = ""
+  convs = {}
+  openJid = ""
+  people = {}
+  go("/")

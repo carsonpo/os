@@ -1,0 +1,44 @@
+// Tests of apps/carrier: `mote test apps/carrier/app.mote`. The identity back end (handles) and the
+// mail back end (keepArrival) are stood in for by `given net`.
+
+fn opSeed(): bytes = bytes.hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f") else bytes.new(32)
+fn adaX(): bytes = bytes.hex("4444444444444444444444444444444444444444444444444444444444444444") else bytes.new(32)
+fn adaKem(): bytes = bytes.hex("55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555") else bytes.new(64)
+fn adaAccount(): string = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn adaHandle(): json = testHandle(opSeed(), "ada@os.email", adaAccount(), {boxX: adaX(), boxKem: adaKem(), boxSign: crypto.randomBytes(32), mailSign: crypto.randomBytes(32)})?.wire
+
+fn mailSample(): bytes = bytes(["From: Noor <noor@kestrel.example>", "To: ada+news@os.email", "Subject: Thursday", "Message-ID: <t-1@kestrel.example>", "Content-Type: text/plain", "", "See you then.", ""].join("\r\n"))
+
+test "mail for a known os.email address is sealed to its keys and handed to the mail back end"
+  given env "ID_BACKEND" is "https://id.test"
+  given env "MAIL_BACKEND" is "https://mail.test"
+  given env "OPERATOR_PK" is "wUvaTAk8scwJWlXdvO1w1HS0s30ex0KDauAJTfkK_NM"
+  given net "https://id.test/v1/h/*" answers {status: 404}
+  given net "https://id.test/v1/h/jczlrrwiviuyonis72tmu4zszy" answers {status: 200, json: adaHandle()?}
+  given net "https://mail.test/rpc/keepArrival" answers {status: 200, json: {v: true}}
+  given net "https://mail.test/rpc/notifyKeysOf" answers {status: 200, json: {v: []}}
+  given dns "_dmarc.kestrel.example TXT" answers {records: []}
+  given dns "kestrel.example TXT" answers {records: []}
+  // (The operator key in OPERATOR_PK is opSeed's public half; the handle path is ada@os.email's.)
+  expect osHandlePath("ada@os.email")? == "h/jczlrrwiviuyonis72tmu4zszy"
+  expect b64u(crypto.ed25519.keyPair(opSeed())?.public) == env("OPERATOR_PK")
+  expect inbound(mailSample(), "noor@kestrel.example", "bob@os.email", "pass")?.code == 550
+  expect inbound(mailSample(), "noor@kestrel.example", "ada@elsewhere.example", "pass")?.code == 550
+  expect inbound(mailSample(), "noor@kestrel.example", "ada+news@os.email", "pass")?.code == 250
+  let handed = sent(net).filter(r => r.url == "https://mail.test/rpc/keepArrival")
+  expect handed.length == 1
+  // What went on is sealed: none of the message is in it.
+  expect !`${handed[0].text}`.includes("Thursday") && !`${handed[0].text}`.includes("See you then")
+
+test "mail out goes to Cloudflare's Email Service, from the address it is from, with the account's token"
+  given env "MAIL_PROVIDER" is "cloudflare"
+  given env "MAIL_ACCOUNT" is "acct-123"
+  given secret "MAIL_KEY" is "token-abc"
+  given net "https://api.cloudflare.com/client/v4/accounts/acct-123/email/sending/send" answers {status: 200, json: {success: true, errors: [], result: {message_id: "cf-msg-1"}}}
+  let id = sendOut({from: "ada@os.email", to: ["noor@kestrel.example"], subject: "Re: Thursday", text: "Thursday works.", html: "", inReplyTo: "t-1@kestrel.example", key: "send-1", files: []})?
+  expect id == "cf-msg-1"
+  let s = sent(net)
+  expect s.length == 1 && s[0].method == "POST"
+  expect `${s[0].headers.authorization}` == "Bearer token-abc"
+  expect s[0].body.from == "ada@os.email" && s[0].body.to[0] == "noor@kestrel.example" && s[0].body.subject == "Re: Thursday"

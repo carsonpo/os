@@ -1,0 +1,36 @@
+// Unit tests for climb.os.software: E2EE daemon isolation, pair expiry, and climb journal fold.
+
+test "climb relay: daemons and opaque frames are strictly isolated per account"
+  expect climbPairPut("climbpair1234567890a", "{\"name\":\"gpu-hub\"}")? == true
+  expect climbPairPut("climbpair1234567890a", "{\"name\":\"gpu-hub\"}") fails kind "taken"
+  as "ada@test.example"
+  trusted
+    Member.add({account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", user: auth.me()?.id ?? "", address: "ada@os.email"})?
+  expect climbPairGet("climbpair1234567890a")? == "{\"name\":\"gpu-hub\"}"
+  let rec = bytes("signed-climb-daemon-record")
+  expect climbDaemonLink("climb-hub-01", "gpu-hub", "pk1", "x1", rec)? == true
+  let frame = crypto.randomBytes(64)
+  let fid = climbFrameSend("climb-hub-01", "c2d", frame)?
+  expect fid.length > 0
+  as "bob@test.example"
+  trusted
+    Member.add({account: "bbbbbbbbbbbbbbbbbbbbbbbbbb", user: auth.me()?.id ?? "", address: "bob@os.email"})?
+  expect climbDaemonLink("climb-hub-01", "evil", "pk2", "x2", rec) fails kind "refused"
+  expect climbFrameSend("climb-hub-01", "c2d", frame) fails kind "refused"
+  expect climbFramePoll("climb-hub-01", "c2d") fails kind "refused"
+  as "ada@test.example"
+  let got = climbFramePoll("climb-hub-01", "c2d")?
+  expect got.length == 1 && got[0].hex() == frame.hex()
+  clock +601 seconds
+  expect climbPairGet("climbpair1234567890a")? == none
+
+test "climb journal fold: Architect draft.put persists and draft.clear clears"
+  let s0 = journalEmpty()
+  let e1: OsEntry = {n: 0, prev: "", at: 1000, device: "dev1", ops: [{op: "draft.put", data: {name: "Megaclimb", metricKey: "tok_s", msgs: [{id: "m1", role: "user", text: "hi"}]}}]}
+  let s1 = journalFold(s0, e1)
+  expect s1.draft != none
+  expect s1.draft.name == "Megaclimb"
+  expect s1.draft.metricKey == "tok_s"
+  let e2: OsEntry = {n: 1, prev: "", at: 2000, device: "dev1", ops: [{op: "draft.clear"}]}
+  let s2 = journalFold(s1, e2)
+  expect s2.draft == none

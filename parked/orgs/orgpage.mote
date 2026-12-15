@@ -1,0 +1,283 @@
+// The organization's pages (PLAN.md §6, mockup/org.mote): making one, its domain's `_os` record
+// checked by the server and by this page through two DNS-over-HTTPS resolvers, inviting, signing
+// members' handles with the organization's key, and policies. And the invited person's side.
+//
+// The organization's signing key never leaves the owner's browser except inside their keyring,
+// sealed under AK_id: `ringOpen` and `ringSave` read and rewrite it.
+
+data dohResolvers: json from "./resolvers.json"
+
+// ---- The account's keyring, open in the page
+
+shape Ring
+  identity: bytes
+  // The seed of each organization's key this account owns, by domain.
+  orgs: json
+
+fn ringOpen(): Ring
+  let mk = idMk
+  let ct = idKeyring
+  if mk == none || ct == none fail("Sign in again first.")?
+  let plain = osOpenSmall(osidAppKey(mk ?? bytes.new(32), "id")?, "kr", unb32(idAccount)?, ct ?? bytes.new(0))?
+  if plain == none fail("Your keyring couldn't be opened.")?
+  let r: json = JSON.parse(plain?.text() ?? "{}")
+  return {identity: unb64u(`${r.identity}`)?, orgs: r.orgs ?? {}}
+
+fn ringSeal(r: Ring): bytes = osSealSmall(osidAppKey(idMk ?? bytes.new(32), "id")?, "kr", unb32(idAccount)?, bytes(JSON.stringify({v: 1, identity: b64uSecret(r.identity), orgs: r.orgs})), none)?
+
+// ---- The organizations this account is in
+
+state myOrgs: OrgSeen[] = []
+state orgName = ""
+state orgDomain = ""
+
+action loadOrgs
+  myOrgs = orgMine()?
+
+watch idMk
+  if idMk != none
+    loadOrgs()
+
+// The organization's key, made here; entry 0 of its domain's chain signed by it; the keyring
+// rewritten with the key in it and signed by the identity key; all sent at once.
+action makeOrg
+  let d = osDomainOk(orgDomain)?
+  let ring = ringOpen()?
+  let seed = crypto.randomBytes(32)
+  let entry0 = osRecordMake(seed, "domain", osDomainValue(d, 0, [crypto.ed25519.keyPair(seed)?.public], "os.software", none)?)?
+  let orgs: json = {...ring.orgs}
+  orgs[d] = b64uSecret(seed)
+  let ct = ringSeal({identity: ring.identity, orgs})?
+  let id = orgCreate(orgName, d, osRecordWire(entry0), ct, osSign(ring.identity, "keyring", ct)?)?
+  idKeyring = ct
+  orgName = ""
+  orgDomain = ""
+  loadOrgs()
+  go(`/org/${id}`)
+
+// ---- One organization
+
+state orgTab = "Members"
+state members: MemberSeen[] = []
+state pendingCount = 0
+state inviteName = ""
+state inviteRole = "member"
+state inviteLink = ""
+state dnsSaid: string[] = []
+
+fn orgHere(id: string): OrgSeen? = myOrgs.find(o => o.id == id)
+
+action loadOrg(id: string)
+  members = orgMembers(id)?
+  let o = orgHere(id)
+  pendingCount = o?.role == "owner" ? orgPending(id)?.length : 0
+
+// The `_os` record as two resolvers see it, asked from this page: the server's word is not the
+// only evidence (§6.4). The development list counts only while this page is on localhost.
+fn resolvers(): string[]
+  let local = route.url.startsWith("http://localhost:")
+  return (local ? dohResolvers.development : dohResolvers.production).map(r => `${r}`)
+
+fn dohTxt(resolver: string, name: string): string[]
+  let url = resolver.startsWith("/") ? `${route.origin}${resolver}` : resolver
+  let a: json = net.get(`${url}${url.includes("?") ? "&" : "?"}name=${name}&type=TXT`, {headers: {accept: "application/dns-json"}})?
+  let out: string[] = []
+  for ans in a.Answer ?? []
+    if ans.type == 16
+      // (A TXT answer is its strings, each in double quotes: they are joined and unquoted.)
+      out.push(`${ans.data}`.split(String.fromCharCode(34)).filter((p, k) => k % 2 == 1).join(""))
+  return out
+
+action checkDomain(id: string)
+  let o = orgHere(id)
+  if o == none return
+  let fp = osTxtRead(o?.txt ?? "")?.fp ?? ""
+  let said: string[] = []
+  for r in resolvers()
+    let texts = dohTxt(r, `_os.${o?.domain ?? ""}`) else err => none
+    let host = r.startsWith("/") ? "this deployment's stand-in" : r.split("/")[2]
+    said.push(texts == none ? `${host}: couldn't ask` : (osTxtHas(texts ?? [], fp) ? `${host}: found` : `${host}: not found yet`))
+  dnsSaid = said
+  orgVerify(id)?
+  loadOrgs()
+
+action invite(id: string)
+  let o = orgHere(id)
+  if o == none return
+  let ring = ringOpen()?
+  let token = crypto.randomBytes(32)
+  let addr = `${inviteName.trim().toLowerCase()}@${o?.domain ?? ""}`
+  let rec = osRecordMake(ring.identity, "invite", {v: 1, org: id, addr, role: inviteRole, exp: now() + 7 * 86400000})?
+  inviteCreate(osRecordWire(rec), b64u(sha([token])?))?
+  inviteLink = `${route.origin}/invite#inv1.${b32(token)}`
+  inviteName = ""
+
+// Each waiting member's keys checked here, under the identity key they sent, and their handle
+// signed with the organization's key.
+action signWaiting(id: string)
+  let o = orgHere(id)
+  if o == none return
+  let ring = ringOpen()?
+  let seed = ring.orgs[o?.domain ?? ""]
+  if seed == none fail("This browser's keyring doesn't hold the organization's key.")?
+  let orgSeed = unb64u(`${seed}`)?
+  for w in orgPending(id)?
+    for e in Object.entries(w.appkeys ?? {})
+      osAppKeysCheck(w.identityPk, w.account, {type: "appkeys", body: unb64u(`${e[1].body}`)?, sig: unb64u(`${e[1].sig}`)?})?
+    let value = {v: 1, addr: w.addr, account: w.account, identity: b64u(w.identityPk), apps: w.appkeys, noDevices: o?.noDevices ?? false, at: now()}
+    orgSignHandle(id, w.account, osRecordWire(osRecordMake(orgSeed, "handle", value)?)) else err => false
+  loadOrg(id)
+
+action setPolicy(id: string, which: string, on: bool)
+  let o = orgHere(id)
+  if o == none return
+  orgPolicies(id, which == "two" ? on : o?.twoPasskeys ?? false, which == "keys" ? on : o?.keysOnly ?? false, which == "devices" ? on : o?.noDevices ?? false)?
+  loadOrgs()
+
+// ---- The invited person's side: the link's secret, taken out of the address
+
+state inviteFrag = ""
+state invited: InviteSeen? = none
+state invitedOk = ""
+
+action showInvite
+  if inviteFrag == "" return
+  let shown = inviteShow(inviteFrag.slice(5))?
+  // The invitation checked here, under the identity key of the handle of whoever sent it.
+  let r = osRecordFromWire(shown.invite)?
+  let good = osVerify(identityOfHandle(shown.inviterHandle)?, "invite", r.body, r.sig) else false
+  invitedOk = good ? "signed" : "unsigned"
+  invited = shown
+
+action acceptInvite
+  let i = invited
+  if i == none || invitedOk != "signed" fail("That invitation couldn't be checked.")?
+  suInvite = inviteFrag.slice(5)
+  suInvitedAddr = i?.addr ?? ""
+  suName = (i?.addr ?? "").split("@")[0]
+  suNameSaid = "available"
+  suStep = 2
+  go("/signup")
+
+// ---- Screens
+
+component Tabbed(value: string, options: string[])
+  row gap=20 border-bottom="1px solid" border-color=line
+    for o in options key=o
+      button o type=button press={value = o} padding="0 0 10px" margin-bottom=-1 border=none border-bottom="1.5px solid" border-color=(value == o ? "fg" : "transparent") background=transparent color=(value == o ? "fg" : "dim") font=inherit font-size=13.5 font-weight=(value == o ? 500 : 400) cursor=pointer
+
+component OrgList
+  Section title="Organizations" note="An organization claims a domain and signs its members' keys."
+    for o in myOrgs key=o.id
+      SetRow glyph="building-2"
+        Two title=o.name sub=`${o.domain} · ${o.role}${o.verified ? "" : " · domain not verified"}`
+        Button "Open" press={go(`/org/${o.id}`)} variant="outline" size="sm"
+    column gap=10 padding="12px 0"
+      Field value=orgName placeholder="Organization name"
+      Field value=orgDomain placeholder="Its domain, like acme.com"
+      Said words=failure(makeOrg)
+      row
+        Button "Create organization" press=makeOrg variant="outline" size="sm" disabled=(orgName.trim() == "" || orgDomain.trim() == "")
+
+component OrgPage(id: string)
+  task
+    loadOrg(id)
+  column min-height=100dvh background=bg color=fg
+    PaneHead title=(orgHere(id)?.name ?? "Organization") back="/account"
+    Page width=720
+      column gap=20
+        column gap=6
+          text (orgHere(id)?.name ?? "") font-size=20 font-weight=600 letter-spacing="-0.015em"
+          if orgHere(id)?.verified == true
+            Note `${orgHere(id)?.domain ?? ""} verified` glyph="badge-check" tone="ok"
+          else
+            Note `${orgHere(id)?.domain ?? ""} not verified yet` glyph="clock" tone="warn"
+        Tabbed value=orgTab options=["Members", "Domain", "Policies"]
+      match orgTab
+        "Members"
+          OrgMembers id=id
+        "Domain"
+          OrgDomain id=id
+        else
+          OrgPolicies id=id
+
+component OrgMembers(id: string)
+  column gap=28
+    Section title=`${members.length} member${members.length == 1 ? "" : "s"}`
+      for m in members key=m.addr
+        SetRow glyph="user"
+          Two title=m.addr sub=`${m.role} · ${m.passkeys} passkey${m.passkeys == 1 ? "" : "s"}${m.pending ? " · waiting to be signed in" : ""}`
+    if pendingCount > 0
+      row gap=12 align-items=center
+        Note `${pendingCount} waiting for their keys to be signed` glyph="key-round" tone="warn"
+        Button "Sign them in" press={signWaiting(id)} size="sm"
+      Said words=failure(signWaiting)
+    Section title="Invite" note="They make an account with a password, an Account Key and passkeys. The link's secret never reaches the server."
+      column gap=10 padding="12px 0"
+        row align-items=center height=38 border="1px solid" border-color=line border-radius=7 padding="0 11px"
+          input value=inviteName aria-label="Invitee" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none
+          text `@${orgHere(id)?.domain ?? ""}` color=dim font-size=14
+        row gap=8
+          Button "Member" press={inviteRole = "member"} variant=(inviteRole == "member" ? "default" : "outline") size="sm"
+          if orgHere(id)?.role == "owner"
+            Button "Admin" press={inviteRole = "admin"} variant=(inviteRole == "admin" ? "default" : "outline") size="sm"
+        Said words=failure(invite)
+        row
+          Button "Make the link" press={invite(id)} size="sm" disabled=(inviteName.trim() == "")
+        if inviteLink != ""
+          text inviteLink font-family=mono() font-size=12.5 word-break=break-all id="invite-link"
+
+component OrgDomain(id: string)
+  column gap=16
+    text "Add this record at your DNS host. The server checks it, and this page asks two resolvers itself." font-size=13.5 color=dim line-height=1.5
+    column border-top="1px solid" border-color=line
+      row gap=12 align-items=flex-start padding="12px 0" border-bottom="1px solid" border-color=line
+        text "TXT" font-size=12.5 color=dim width=36
+        column flex=1 min-width=0 gap=3
+          text `_os.${orgHere(id)?.domain ?? ""}` font-family=mono() font-size=12.5
+          text (orgHere(id)?.txt ?? "") font-family=mono() font-size=12 color=dim word-break=break-all id="os-txt"
+    for line in dnsSaid key=line
+      Note line glyph=(line.endsWith("found") ? "circle-check" : "circle-dashed") tone=(line.endsWith(": found") ? "ok" : "")
+    Said words=failure(checkDomain)
+    row
+      Button "Check" press={checkDomain(id)} variant="outline" size="sm"
+
+component OrgPolicies(id: string)
+  let o = orgHere(id)
+  let owner = o?.role == "owner"
+  Section title="Sign-in" note=(owner ? "Applies to members from their next sign-in." : "Only an owner can change these.")
+    SetRow glyph="key-round"
+      Two title="Require two passkeys" sub="A member's keys aren't signed until they have both"
+      Button (o?.twoPasskeys == true ? "On" : "Off") press={setPolicy(id, "two", !(o?.twoPasskeys ?? false))} variant="outline" size="sm" disabled=(!owner)
+    SetRow glyph="usb"
+      Two title="Security keys only" sub="No passkeys that sync between devices"
+      Button (o?.keysOnly == true ? "On" : "Off") press={setPolicy(id, "keys", !(o?.keysOnly ?? false))} variant="outline" size="sm" disabled=(!owner)
+    SetRow glyph="laptop"
+      Two title="No trusted devices" sub="The password at every sign-in"
+      Button (o?.noDevices == true ? "On" : "Off") press={setPolicy(id, "devices", !(o?.noDevices ?? false))} variant="outline" size="sm" disabled=(!owner)
+  Said words=failure(setPolicy)
+
+component AcceptInvite
+  task
+    showInvite()
+  AuthPage
+    if invited == none
+      Head title="An invitation" sub=(failure(showInvite) ?? "Reading it…")
+    else
+      Head title=`Join ${invited?.orgName ?? ""}` sub=`${invited?.by ?? ""} invited you as ${invited?.addr ?? ""}.`
+      column gap=10
+        if invited?.verified == true
+          Note `${invited?.domain ?? ""} is verified by its DNS record` glyph="badge-check" tone="ok"
+        if invitedOk == "signed"
+          Note "The invitation is signed by its sender's key" glyph="badge-check" tone="ok"
+        else
+          Note "The invitation's signature doesn't check out" glyph="triangle-alert" tone="danger"
+        if invited?.twoPasskeys == true
+          Note "Two passkeys are required" glyph="key-round"
+        if invited?.keysOnly == true
+          Note "Security keys only" glyph="usb"
+        if invited?.noDevices == true
+          Note "No trusted devices: your password at every sign-in" glyph="laptop"
+        Note `${invited?.orgName ?? ""} can't read your mail` glyph="eye-off"
+      Said words=failure(acceptInvite)
+      Button "Accept and create account" press=acceptInvite width=100% size="lg" disabled=(invitedOk != "signed")

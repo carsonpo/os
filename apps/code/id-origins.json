@@ -1,0 +1,4 @@
+{
+  "production": "https://id.os.software",
+  "development": "http://localhost:4877"
+}

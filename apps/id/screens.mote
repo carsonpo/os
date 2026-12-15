@@ -1,0 +1,195 @@
+// The screens of id.os.software, from mockup/id.mote. Plain: black on white, one column.
+
+fn glyphs(): string[] = [icon("check"), icon("info"), icon("triangle-alert"), icon("key-round"), icon("fingerprint"), icon("file-key-2"), icon("laptop"), icon("x"), icon("copy"), icon("refresh-cw"), icon("log-out"), icon("scan-line"), icon("building-2"), icon("user"), icon("badge-check"), icon("clock"), icon("circle-check"), icon("circle-dashed"), icon("usb"), icon("eye-off"), icon("chevron-left"), icon("globe"), icon("lock-keyhole")]
+// (Called so that the build keeps it: an `icon` drawn from a value can draw only the names
+// written with `icon("…")` in code the page has. MOTE_PROMPT item 25.)
+state glyphsNamed: string[] = glyphs()
+
+component AuthPage
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box background=bg color=fg
+    phone justify-content=flex-start padding="56px 20px 24px"
+    column width=340 max-width=100% gap=22
+      row align-items=center justify-content=space-between gap=8
+        text "os" font-weight=700 font-size=20 letter-spacing="-0.04em"
+        if grantTargetApp != ""
+          row gap=6 align-items=center padding="4px 10px" border="1px solid" border-color=line border-radius=999 background=card font-size=12 color=dim
+            icon "lock-keyhole" size=12 color=ok
+            text `Signing in to ${grantAppLabel(grantTargetApp)}`
+      slot
+
+// Central forwarding popup shown while ID OS mints the encrypted app handoff token and redirects,
+// replacing any brief flash of the Account screen.
+component ForwardingPopup
+  let target = grantAppLabel(grantTargetApp)
+  column position=fixed inset=0 z-index=60 align-items=center justify-content=center padding=24 background=bg color=fg id="id-forwarding"
+    column width="min(360px, 100%)" padding="28px 24px" gap=14 align-items=center text-align=center border="1px solid" border-color=line border-radius=14 background=card box-shadow="0 16px 48px #00000024"
+      view width=52 height=52 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center animation="pulse 1.6s ease-in-out infinite"
+        icon "lock-keyhole" size=22 color=ok stroke-width=1.75
+      column gap=4 align-items=center
+        text `Forwarding you to ${target}…` font-size=16 font-weight=600 letter-spacing="-0.01em"
+        text `Handing off your encrypted ${target} key securely.` font-size=13 color=dim line-height=1.5
+      if idAddress != ""
+        text idAddress font-family=mono() font-size=12 color=dim
+
+component Head(title: string, sub: string)
+  column gap=6
+    text title font-size=20 font-weight=600 letter-spacing="-0.015em"
+    text sub font-size=14 color=dim line-height=1.5
+
+component Labeled(label: string, hint: string?)
+  column gap=6
+    text label font-size=13 font-weight=500
+    slot
+    if hint
+      text hint font-size=12.5 color=dim line-height=1.45
+
+component Touch(label: string, sub: string)
+  column gap=16 padding="4px 0"
+    view width=52 height=52 border-radius=50% border="1px solid" border-color=line display=flex align-items=center justify-content=center animation="pulse 2s ease-in-out infinite"
+      icon "fingerprint" size=24 stroke-width=1.5
+    Head title=label sub=sub
+
+component Said(words: string?)
+  if words != none && words != ""
+    text words color=danger font-size=13 line-height=1.45 id="said"
+
+component Busy
+  if idBusy != ""
+    text idBusy font-size=13 color=dim id="busy"
+
+// ---- Signing in
+
+component Unlock
+  AuthPage
+    Two title=(idDevice?.address ?? "") sub="This device is trusted"
+    Head title=(idStale ? "Session timed out" : "Locked") sub=(idStale ? "Touch your passkey to reconnect and continue." : "Use your passkey to unlock. No password is needed on this device.")
+    Busy
+    Said words=failure(unlockHere)
+    Button "Unlock with passkey" press=unlockHere width=100% size="lg"
+    row justify-content=space-between font-size=13.5
+      Button "Use password instead" press={siUsePassword = true} variant="ghost" size="sm"
+      Button "Forget this device" press=forgetDevice variant="ghost" size="sm"
+
+// The door: the trusted device's unlock, or the full sign-in.
+component Door
+  if !idDeviceRead
+    AuthPage
+      text " "
+  else if idDevice != none && !siUsePassword
+    Unlock
+  else
+    SignIn
+
+component SignIn
+  AuthPage
+    if siStep == 1
+      Head title="Sign in" sub="This device is new, so it needs your password and phrase once."
+      column gap=14
+        Labeled label="Address"
+          OsField value=siAddress type="email" placeholder="you@os.email"
+        Labeled label="Password"
+          OsField value=siPassword type="password"
+        Labeled label="Phrase" hint="The twelve words on your Emergency Kit."
+          OsField value=siKey placeholder="twelve words" code=true
+        Button "Scan your kit" press=scanKit variant="outline" size="sm" id="scan-kit"
+          icon "scan-line" size=15
+      Checkbox "Trust this device" checked=siTrust
+      Said words=(failure(signIn) ?? failure(unlockHere) ?? failure(scanKit))
+      Button "Continue" press=signIn width=100% size="lg"
+      row justify-content=space-between font-size=13.5
+        link "Create account" href="/signup" color=fg
+    else
+      Touch label="Use your passkey" sub="Touch your security key or use your device's own unlock. Either of your passkeys works."
+      Busy
+
+// ---- Signing up
+
+fn stepNames(): string[] = ["Address", "Password", "Phrase", "Passkeys", "Emergency Kit"]
+
+component Steps(at: number)
+  column gap=8
+    row gap=4
+      for s, i in stepNames() key=s
+        view flex=1 height=2 background=(i < at ? "fg" : "line")
+    text `Step ${at} of 5` font-size=12.5 color=dim
+
+component SignUp
+  derive strength = strengthOf(suPassword)
+  AuthPage
+    Steps at=suStep
+    match suStep
+      1
+        Head title="Choose your address" sub="You'll sign in with it, and people will reach you at it."
+        column gap=8
+          row align-items=center height=38 border="1px solid" border-color=line border-radius=7 padding="0 11px"
+            input value=suName aria-label="Name" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" spellcheck=false
+            text "@os.email" color=dim font-size=14
+          if suName.trim().length < 3
+            Note "At least 3 characters" glyph="info"
+          else if suNameSaid == "available"
+            Note "Available" glyph="check" tone="ok"
+          else if suNameSaid == "taken"
+            Note "Taken, or not allowed" glyph="x" tone="danger"
+        Said words=failure(suNext)
+        Button "Continue" press=suNext width=100% size="lg" disabled=(suNameSaid != "available")
+      2
+        Head title="Choose a password" sub="Nobody can reset it, so pick one you'll remember."
+        column gap=8
+          OsField value=suPassword type="password" placeholder="A long phrase works well"
+          row gap=4
+            for i in [0, 1, 2, 3] key=i
+              view flex=1 height=2 background=(i < strength ? "fg" : "line")
+          text (suPassword.length == 0 ? " " : (strength < 2 ? "Weak" : (strength < 4 ? "Fair" : "Strong"))) font-size=12.5 color=dim min-height=18
+        Said words=failure(suNext)
+        Button "Continue" press=suNext width=100% size="lg"
+        Button "Back" press=suBack variant="ghost" width=100%
+      3
+        Head title="Your phrase" sub="Twelve words that protect your account together with your password. Nobody can recover them for you: write them down, in order."
+        if !suOwn
+          column gap=12
+            view display=grid grid-template-columns="repeat(3, 1fr)" gap="8px 16px" padding="14px 16px" border-radius=8 background=card font-family=mono() font-size=14 id="phrase-words"
+              for w in suKeyText.split(" ").map((w, i) => ({w, i})) key=w.i
+                row gap=6
+                  text `${w.i + 1}` color=dim min-width=18 text-align=right
+                  text w.w
+            text suKeyText display=none id="phrase"
+            row gap=8
+              Button "Copy" press={clipboard.put(suKeyText) else false} variant="outline" size="sm"
+              Button "Make another" press=suAnotherKey variant="ghost" size="sm"
+        else
+          Labeled label="Your own phrase" hint="Twelve words from the BIP39 list, with a check that holds. Words you chose yourself are much weaker than words picked at random, and nothing here can tell."
+            OsField value=suOwnKey placeholder="twelve words" code=true
+        Checkbox "Use my own phrase" checked=suOwn
+        Busy
+        Said words=failure(suNext)
+        Button "Continue" press=suNext width=100% size="lg" disabled=(idBusy != "")
+        Button "Back" press=suBack variant="ghost" width=100%
+      4
+        Head title="Add passkeys" sub="Every sign-in needs one. Add two, so losing one doesn't lock you out; you can have up to five."
+        column border-top="1px solid" border-color=line
+          KeySlot n=1 filled=(suPasskeys >= 1) label=(suPasskeyKinds[0] ?? "") press=suFirstPasskey
+          KeySlot n=2 filled=(suPasskeys >= 2) label=(suPasskeyKinds[1] ?? "") press={addPasskey("")} enabled=(suPasskeys >= 1)
+        if suPasskeys == 1
+          Note "With one passkey, losing it means losing the account" glyph="triangle-alert" tone="warn"
+        Busy
+        Said words=(failure(suFirstPasskey) ?? failure(addPasskey))
+        Button "Continue" press={suStep = 5} width=100% size="lg" disabled=(suPasskeys == 0)
+        if suPasskeys == 0
+          Button "Back" press=suBack variant="ghost" width=100%
+      5
+        Head title="Save your Emergency Kit" sub="A one-page PDF with your address and phrase. Print it and keep it away from your devices."
+        row gap=12 align-items=center padding="12px 14px" border="1px solid" border-color=line border-radius=8
+          icon "file-key-2" size=18 color=dim stroke-width=1.5
+          Two title="OS Emergency Kit.pdf" sub="1 page"
+          Button "Save" press=saveKit variant="outline" size="sm" id="save-kit"
+        Checkbox "I've stored it somewhere safe" checked=suSaved
+        Said words=(failure(saveKit) ?? failure(suFinish))
+        Button "Finish" press=suFinish width=100% size="lg" disabled=(!suSaved)
+
+component KeySlot(n: number, filled: bool, label: string, press: () => none, enabled: bool?)
+  row gap=12 align-items=center padding="12px 0" border-bottom="1px solid" border-color=line min-height=36
+    icon (filled ? "check" : "key-round") size=16 color=(filled ? "ok" : "dim") stroke-width=1.75
+    Two title=(filled ? label : `Passkey ${n}`) sub=(filled ? "Added" : (n == 1 ? "Required" : "Recommended"))
+    if !filled
+      Button "Add" press=press size="sm" variant=(n == 1 ? "default" : "outline") disabled=(enabled == false)
+

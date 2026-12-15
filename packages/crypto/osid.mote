@@ -1,0 +1,409 @@
+// osid/v1: the identity (docs/PROTOCOL.md §2 to §4): the phrase, the keys from a password and a
+// phrase, the master key's slots, signing in, app keys, device records and the hand-off of an
+// app's key. The vault's formats (§8) are in vaultfmt.mote; objects, records and journals (os/v1,
+// §5 to §7) in os.mote, records.mote and journal.mote. Where this file and the protocol disagree,
+// the protocol is right. Checked against test/vectors/osid-v1.json by test/crypto.
+
+// ── Credentials (§2) ──────────────────────────────────────────────────────────────────────
+
+fn osidPassword(password: string): bytes = bytes(password.normalize("NFC"))
+
+// §2.2: the phrase. BIP39's encoding of 16 bytes (bip39Words, at the end of this file).
+fn bitsOf(b: bytes, count: number): string
+  let out: string[] = []
+  for i in [...Array(b.length).keys()]
+    out.push(b[i].toString(2).padStart(8, "0"))
+  return out.join("").slice(0, count)
+
+fn osidPhraseShown(key: bytes): string
+  if key.length != 16 fail("a phrase is 16 bytes")?
+  let bits = bitsOf(key, 128) + bitsOf(sha([key])?, 4)
+  let words: string[] = []
+  for i in [...Array(12).keys()]
+    words.push(`${bip39Words()[parseInt(bits.slice(i * 11, i * 11 + 11), 2)]}`)
+  return words.join(" ")
+
+// A phrase's words, lower case, split on any white space.
+fn phraseWords(text: string): string[] = text.replaceAll("\n", " ").replaceAll("\r", " ").replaceAll("\t", " ").trim().toLowerCase().split(" ").map(w => w.trim()).filter(w => w != "")
+
+// What is wrong with a phrase, in words; "" when nothing is: twelve words of the list,
+// their check holding.
+fn osidPhraseProblem(text: string): string
+  let words = phraseWords(text)
+  if words.length != 12 return `A phrase is 12 words, and this is ${words.length}.`
+  let off = words.find(w => !bip39Words().includes(w))
+  if off != none return `"${off}" isn't one of the phrase's words.`
+  let all = phraseBits(words)
+  if bitsOf(sha([phraseKey(all)])?, 4) != all.slice(128) return "That phrase has a word wrong or out of order: its check doesn't hold."
+  return ""
+
+fn phraseBits(words: string[]): string = words.map(w => bip39Words().indexOf(w).toString(2).padStart(11, "0")).join("")
+
+fn phraseKey(bits: string): bytes = bytes.hex([...Array(16).keys()].map(i => parseInt(bits.slice(i * 8, i * 8 + 8), 2).toString(16).padStart(2, "0")).join("")) else bytes.new(16)
+
+// A phrase read back (case and extra spaces ignored); fails saying what is wrong.
+fn osidPhraseRead(text: string): bytes
+  let why = osidPhraseProblem(text)?
+  if why != "" fail(why)?
+  return phraseKey(phraseBits(phraseWords(text)))
+
+// Whether a text looks like a phrase (letters and white space, several words), as a sign-in
+// field asks before it says what is wrong with one.
+fn osidLooksLikePhrase(text: string): bool = phraseWords(text).length >= 6 && onlyOf(phraseWords(text).join(""), "abcdefghijklmnopqrstuvwxyz")
+
+// §2.3
+fn osidSalt(address: string): bytes = sha([bytes("osid/v1/salt"), osUser(address)])?.slice(0, 16)
+
+fn osidSubkey(ikm: bytes, info: string): bytes = crypto.hkdf(ikm, {salt: "osid/v1", info, length: 32})?
+
+shape OsidKeys
+  loc: bytes
+  authSeed: bytes
+  authPk: bytes
+  kek: bytes
+  loginId: string
+
+// The keys from Argon2id's output and the phrase's 16 bytes.
+fn osidSubkeys(pwKey: bytes, phraseKey: bytes): OsidKeys
+  if phraseKey.length != 16 fail("a phrase is 16 bytes")?
+  let ikm = bytes.join([pwKey, phraseKey])
+  let loc = osidSubkey(ikm, "loc")?
+  let authSeed = osidSubkey(ikm, "auth")?
+  return {loc, authSeed, authPk: crypto.ed25519.keyPair(authSeed)?.public, kek: osidSubkey(ikm, "kek")?, loginId: crypto.reveal(osidLoginId(loc)?)}
+
+fn osidLoginId(loc: bytes): string = b32(sha([bytes("osid/v1/login"), crypto.hmac(loc, "account")?])?.slice(0, 16))
+
+// The whole of §2.3. Argon2id at 64 MiB, t 3, p 1; it runs in Mote's argon2 worker.
+fn osidDerive(address: string, password: string, phraseKey: bytes): OsidKeys
+  let pwKey = crypto.argon2id(osidPassword(password), osidSalt(address)?, {memory: 65536, time: 3, parallelism: 1, length: 32, bytes: true})?
+  return osidSubkeys(pwKey, phraseKey)?
+
+// ── The master key's slots (§2.4) ─────────────────────────────────────────────────────────
+
+shape OsidSlot
+  nonce: bytes
+  ct: bytes
+
+fn osidSlotAad(layer: string, account: bytes, credential: bytes): bytes
+  if account.length != 16 fail("an account id is 16 bytes")?
+  return cat([bytes(`osid/v1/slot-${layer}`), account, credential])
+
+fn osidSlotInnerKey(prf: bytes): bytes = crypto.hkdf(prf, {salt: "osid/v1", info: "slot-inner", length: 32})?
+fn osidSlotOuterKey(kek: bytes): bytes = crypto.hkdf(kek, {salt: "osid/v1", info: "slot-outer", length: 32})?
+
+// The inner layer, 60 bytes: n_in ‖ AES-256-GCM(k_in, n_in, MK, aad). `nonce`: vectors only.
+fn osidSlotInner(prf: bytes, account: bytes, credential: bytes, mk: bytes, nonce: bytes?): bytes
+  if mk.length != 32 fail("a master key is 32 bytes")?
+  let n = nonce ?? crypto.randomBytes(12)
+  return crypto.reveal(bytes.join([n, crypto.aes.seal(osidSlotInnerKey(prf)?, n, mk, {aad: osidSlotAad("inner", account, credential)?})?]))
+
+// The outer layer around an inner one: the slot as the server keeps it. `nonce`: vectors only.
+fn osidSlotOuterSeal(kek: bytes, account: bytes, credential: bytes, inner: bytes, nonce: bytes?): OsidSlot
+  if inner.length != 60 fail("a slot's inner layer is 60 bytes")?
+  let n = nonce ?? crypto.randomBytes(12)
+  return crypto.reveal({nonce: n, ct: crypto.aes.seal(osidSlotOuterKey(kek)?, n, inner, {aad: osidSlotAad("outer", account, credential)?})?})
+
+// The inner layer out of a slot, with the password's kek alone (a password change); none if it
+// does not open.
+fn osidSlotOuterOpen(kek: bytes, account: bytes, credential: bytes, slot: OsidSlot): bytes?
+  if slot.nonce.length != 12 || slot.ct.length != 76 return none
+  let inner = crypto.aes.open(osidSlotOuterKey(kek)?, slot.nonce, slot.ct, {aad: osidSlotAad("outer", account, credential)?}) else none
+  return inner == none || inner.length != 60 ? none : crypto.reveal(inner)
+
+// A new slot for a passkey: both layers.
+fn osidSlotMake(kek: bytes, prf: bytes, account: bytes, credential: bytes, mk: bytes): OsidSlot = crypto.reveal(osidSlotOuterSeal(kek, account, credential, osidSlotInner(prf, account, credential, mk, none)?, none)?)
+
+// MK from a slot, or none: either layer failing gives nothing, and says nothing of which.
+fn osidSlotOpen(kek: bytes, prf: bytes, account: bytes, credential: bytes, slot: OsidSlot): bytes?
+  let inner = osidSlotOuterOpen(kek, account, credential, slot)?
+  if inner == none return none
+  let i = inner ?? bytes.new(60)
+  let mk = crypto.aes.open(osidSlotInnerKey(prf)?, i.slice(0, 12), i.slice(12), {aad: osidSlotAad("inner", account, credential)?}) else none
+  return mk == none || mk.length != 32 ? none : mk
+
+// ── Signing in (§3) ───────────────────────────────────────────────────────────────────────
+
+// What the sign-in key signs: "osid/v1/login" ‖ c ‖ H(authenticator data ‖ H(client data JSON)).
+fn osidLoginMessage(challenge: bytes, authData: bytes, clientDataJson: bytes): bytes = osidLoginMessageOf(challenge, authData, sha([clientDataJson])?)?
+
+// The same, from the client data's hash (what a passkey check gives back).
+fn osidLoginMessageOf(challenge: bytes, authData: bytes, clientDataHash: bytes): bytes
+  if challenge.length != 32 fail("a sign-in challenge is 32 bytes")?
+  if clientDataHash.length != 32 fail("a client data hash is 32 bytes")?
+  return cat([bytes("osid/v1/login"), challenge, sha([authData, clientDataHash])?])
+
+// What an app's signing key signs to sign in to its own back end.
+fn osidAppLoginMessage(app: string, challenge: bytes): bytes
+  if challenge.length != 32 fail("a sign-in challenge is 32 bytes")?
+  return cat([bytes("osid/v1/app-login"), bytes(app), bytes.new(1), challenge])
+
+shape OsidFakeCred
+  id: bytes
+  salt: bytes
+
+// The made-up answer `loginBegin` gives an unknown login id: stable for that id, shaped as a real
+// one. `secret` is the deployment's FAKE_SECRET, 32 bytes, never logged.
+fn osidFakeAnswer(secret: bytes, loginId: string): OsidFakeCred[]
+  let f = crypto.hkdf(secret, {salt: "osid/v1", info: cat([bytes("fake/"), bytes(loginId)]), length: 194})?
+  let count = (f[192] & 1) + 1
+  let out: OsidFakeCred[] = []
+  for c in [...Array(count).keys()]
+    let len = [16, 20, 32, 64][(f[193] >> (2 * c)) & 3]
+    out.push({id: f.slice(96 * c, 96 * c + len), salt: f.slice(96 * c + 64, 96 * c + 96)})
+  return out
+
+// ── Staying unlocked (§4.2) ──────────────────────────────────────────────────────────────
+
+// The AAD of a kept session's secrets: "osid/v1/kept/" ‖ app ‖ 0x00 ‖ account (its 26 characters).
+fn osidKeptAad(app: string, account: string): bytes = cat([bytes(`osid/v1/kept/${app}`), bytes.new(1), bytes(account)])
+
+// ── App keys (§4.1) ───────────────────────────────────────────────────────────────────────
+
+fn osidApps(): string[] = ["id", "mail", "vault", "chat", "code", "climb", "messenger", "docs", "photos"]
+
+// The apps an account has keys of its own for (receiving and signing), certified in its handle.
+fn osidKeyedApps(): string[] = ["mail", "messenger", "vault", "code"]
+
+fn osidAppKey(mk: bytes, app: string): bytes
+  if !osidApps().includes(app) fail(`no app is called ${app}`)?
+  return crypto.hkdf(mk, {salt: "osid/v1", info: `app/${app}`, length: 32})?
+
+// ── Scoped encrypted integrations (ID OS global API keys & shared preferences) ───────────
+
+fn osidIntMasterKey(akId: bytes): bytes = crypto.hkdf(akId, {salt: "osid/v1", info: "integrations-master", length: 32})?
+fn osidIntAppKey(akApp: bytes): bytes = crypto.hkdf(akApp, {salt: "osid/v1", info: "integrations", length: 32})?
+fn osidIntMasterAad(account: string): bytes = cat([bytes("osid/v1/integrations/master"), bytes.new(1), bytes(account)])
+fn osidIntAppAad(app: string, account: string): bytes = cat([bytes(`osid/v1/integrations/app/${app}`), bytes.new(1), bytes(account)])
+
+fn osidIntMasterSeal(akId: bytes, account: string, doc: json): bytes
+  let nonce = crypto.randomBytes(12)
+  let ct = crypto.aes.seal(osidIntMasterKey(akId)?, nonce, bytes(JSON.stringify(doc)), {aad: osidIntMasterAad(account)})?
+  return crypto.reveal(bytes.join([nonce, ct]))
+
+fn osidIntMasterOpen(akId: bytes, account: string, sealed: bytes): json
+  if sealed.length < 29 return none
+  let plain = crypto.aes.open(osidIntMasterKey(akId)?, sealed.slice(0, 12), sealed.slice(12), {aad: osidIntMasterAad(account)}) else none
+  if plain == none return none
+  return JSON.parse(plain?.text() ?? "null") else none
+
+fn osidIntAppSeal(akApp: bytes, app: string, account: string, doc: json): bytes
+  let nonce = crypto.randomBytes(12)
+  let ct = crypto.aes.seal(osidIntAppKey(akApp)?, nonce, bytes(JSON.stringify(doc)), {aad: osidIntAppAad(app, account)})?
+  return crypto.reveal(bytes.join([nonce, ct]))
+
+fn osidIntAppOpen(akApp: bytes, app: string, account: string, sealed: bytes): json
+  if sealed.length < 29 return none
+  let plain = crypto.aes.open(osidIntAppKey(akApp)?, sealed.slice(0, 12), sealed.slice(12), {aad: osidIntAppAad(app, account)}) else none
+  if plain == none return none
+  return JSON.parse(plain?.text() ?? "null") else none
+
+// ── Device records (§4.3), with device.mote ──────────────────────────────────────────────
+
+// K ‖ loc_key ‖ auth_seed ‖ kek, sealed by the device key: always the 112-byte form.
+fn osidDeviceSeal(dk: bytes, keys: OsidKeys, phraseKey: bytes, saltHex: string): DeviceLock = deviceLock("osid/v1", dk, "device-secrets", "device-secrets", bytes.join([phraseKey, keys.loc, keys.authSeed, keys.kek]), saltHex)?
+
+shape OsidDeviceSecrets
+  phraseKey: bytes
+  loc: bytes
+  authSeed: bytes
+  kek: bytes
+
+fn osidDeviceOpen(dk: bytes, lock: DeviceLock, saltHex: string): OsidDeviceSecrets?
+  let d = deviceUnlock("osid/v1", dk, "device-secrets", "device-secrets", lock, saltHex)?
+  if d == none || d.length != 112 return none
+  return {phraseKey: d.slice(0, 16), loc: d.slice(16, 48), authSeed: d.slice(48, 80), kek: d.slice(80, 112)}
+
+// ── The hand-off of an app's key (§4.4) ──────────────────────────────────────────────────
+
+fn osidGrantKey(shared: bytes, app: string, appPk: bytes, idPk: bytes): bytes = crypto.hkdf(shared, {salt: "osid/v1", info: cat([bytes(`grant/${app}`), bytes.new(1), appPk, idPk]), length: 32})?
+
+fn osidGrantAad(origin: string, state: string): bytes = cat([bytes("osid/v1/grant"), bytes(origin), bytes.new(1), bytes(state)])
+
+fn osidStateOk(state: string): bool = state.length >= 1 && state.length <= 64 && onlyOf(state, "abcdefghijklmnopqrstuvwxyz0123456789_-")
+
+// The fragment an app sends the identity app: `grant1.{app}.{b32(a_pk)}.{state}`.
+fn osidGrantRequest(app: string, appPk: bytes, state: string): string
+  if !osidApps().includes(app) || app == "id" fail(`no app is called ${app}`)?
+  if !osidStateOk(state) fail("a state is 1 to 64 of a-z, 0-9, _ and -")?
+  return `grant1.${app}.${b32(appPk)}.${state}`
+
+shape OsidGrantAsked
+  app: string
+  appPk: bytes
+  state: string
+
+fn osidGrantRead(fragment: string): OsidGrantAsked
+  let p = fragment.split(".")
+  if p.length != 4 || p[0] != "grant1" fail("not a grant request")?
+  if !osidApps().includes(p[1]) || p[1] == "id" fail("not a grant request")?
+  if !osidStateOk(p[3]) fail("not a grant request")?
+  let appPk = unb32(p[2])?
+  if appPk.length != 32 fail("not a grant request")?
+  return {app: p[1], appPk, state: p[3]}
+
+// The identity app's answer: `take1.{state}.{b64u(e_pk ‖ nonce ‖ ct)}`. `idSeed` and `nonce`:
+// vectors only.
+fn osidGrantAnswer(asked: OsidGrantAsked, origin: string, akApp: bytes, token: bytes, idSeed: bytes?, nonce: bytes?): string
+  if akApp.length != 32 || token.length != 32 fail("an app key and a token are 32 bytes each")?
+  let e = idSeed == none ? crypto.x25519.keyPair()? : crypto.x25519.keyPair(idSeed)?
+  let key = osidGrantKey(crypto.x25519.shared(e.private, asked.appPk)?, asked.app, asked.appPk, e.public)?
+  let n = nonce ?? crypto.randomBytes(12)
+  return crypto.reveal(`take1.${asked.state}.${b64u(bytes.join([e.public, n, crypto.aes.seal(key, n, bytes.join([akApp, token]), {aad: osidGrantAad(origin, asked.state)})?]))}`)
+
+// The state an answer names ("" if it is not an answer): which waiting window it is for (§4.4).
+fn osidGrantStateOf(fragment: string): string
+  let p = fragment.split(".")
+  return p.length == 3 && p[0] == "take1" && osidStateOk(p[1]) ? p[1] : ""
+
+shape OsidGranted
+  akApp: bytes
+  token: bytes
+
+// Opened by the app with its one-time private key; none if it was not for this app, origin and state.
+fn osidGrantOpen(fragment: string, app: string, appSk: bytes, origin: string, state: string): OsidGranted?
+  let p = fragment.split(".")
+  if p.length != 3 || p[0] != "take1" || p[1] != state return none
+  let raw = unb64u(p[2]) else bytes.new(0)
+  if raw.length != 32 + 12 + 64 + 16 return none
+  let a = crypto.x25519.keyPair(appSk)?
+  let idPk = raw.slice(0, 32)
+  let shared = crypto.x25519.shared(appSk, idPk) else none
+  if shared == none return none
+  let key = osidGrantKey(shared, app, a.public, idPk)?
+  let plain = crypto.aes.open(key, raw.slice(32, 44), raw.slice(44), {aad: osidGrantAad(origin, state)}) else none
+  if plain == none return none
+  return {akApp: plain.slice(0, 32), token: plain.slice(32)}
+
+// BIP39's English wordlist (bitcoin/bips, bip-0039/english.txt, whose SHA-256 is
+// 2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda), written in so that a worker
+// can read it too.
+fn bip39Words(): string[] = [
+  "abandon", "ability", "able", "about", "above", "absent", "absorb", "abstract", "absurd", "abuse", "access", "accident", "account", "accuse", "achieve", "acid",
+  "acoustic", "acquire", "across", "act", "action", "actor", "actress", "actual", "adapt", "add", "addict", "address", "adjust", "admit", "adult", "advance",
+  "advice", "aerobic", "affair", "afford", "afraid", "again", "age", "agent", "agree", "ahead", "aim", "air", "airport", "aisle", "alarm", "album",
+  "alcohol", "alert", "alien", "all", "alley", "allow", "almost", "alone", "alpha", "already", "also", "alter", "always", "amateur", "amazing", "among",
+  "amount", "amused", "analyst", "anchor", "ancient", "anger", "angle", "angry", "animal", "ankle", "announce", "annual", "another", "answer", "antenna", "antique",
+  "anxiety", "any", "apart", "apology", "appear", "apple", "approve", "april", "arch", "arctic", "area", "arena", "argue", "arm", "armed", "armor",
+  "army", "around", "arrange", "arrest", "arrive", "arrow", "art", "artefact", "artist", "artwork", "ask", "aspect", "assault", "asset", "assist", "assume",
+  "asthma", "athlete", "atom", "attack", "attend", "attitude", "attract", "auction", "audit", "august", "aunt", "author", "auto", "autumn", "average", "avocado",
+  "avoid", "awake", "aware", "away", "awesome", "awful", "awkward", "axis", "baby", "bachelor", "bacon", "badge", "bag", "balance", "balcony", "ball",
+  "bamboo", "banana", "banner", "bar", "barely", "bargain", "barrel", "base", "basic", "basket", "battle", "beach", "bean", "beauty", "because", "become",
+  "beef", "before", "begin", "behave", "behind", "believe", "below", "belt", "bench", "benefit", "best", "betray", "better", "between", "beyond", "bicycle",
+  "bid", "bike", "bind", "biology", "bird", "birth", "bitter", "black", "blade", "blame", "blanket", "blast", "bleak", "bless", "blind", "blood",
+  "blossom", "blouse", "blue", "blur", "blush", "board", "boat", "body", "boil", "bomb", "bone", "bonus", "book", "boost", "border", "boring",
+  "borrow", "boss", "bottom", "bounce", "box", "boy", "bracket", "brain", "brand", "brass", "brave", "bread", "breeze", "brick", "bridge", "brief",
+  "bright", "bring", "brisk", "broccoli", "broken", "bronze", "broom", "brother", "brown", "brush", "bubble", "buddy", "budget", "buffalo", "build", "bulb",
+  "bulk", "bullet", "bundle", "bunker", "burden", "burger", "burst", "bus", "business", "busy", "butter", "buyer", "buzz", "cabbage", "cabin", "cable",
+  "cactus", "cage", "cake", "call", "calm", "camera", "camp", "can", "canal", "cancel", "candy", "cannon", "canoe", "canvas", "canyon", "capable",
+  "capital", "captain", "car", "carbon", "card", "cargo", "carpet", "carry", "cart", "case", "cash", "casino", "castle", "casual", "cat", "catalog",
+  "catch", "category", "cattle", "caught", "cause", "caution", "cave", "ceiling", "celery", "cement", "census", "century", "cereal", "certain", "chair", "chalk",
+  "champion", "change", "chaos", "chapter", "charge", "chase", "chat", "cheap", "check", "cheese", "chef", "cherry", "chest", "chicken", "chief", "child",
+  "chimney", "choice", "choose", "chronic", "chuckle", "chunk", "churn", "cigar", "cinnamon", "circle", "citizen", "city", "civil", "claim", "clap", "clarify",
+  "claw", "clay", "clean", "clerk", "clever", "click", "client", "cliff", "climb", "clinic", "clip", "clock", "clog", "close", "cloth", "cloud",
+  "clown", "club", "clump", "cluster", "clutch", "coach", "coast", "coconut", "code", "coffee", "coil", "coin", "collect", "color", "column", "combine",
+  "come", "comfort", "comic", "common", "company", "concert", "conduct", "confirm", "congress", "connect", "consider", "control", "convince", "cook", "cool", "copper",
+  "copy", "coral", "core", "corn", "correct", "cost", "cotton", "couch", "country", "couple", "course", "cousin", "cover", "coyote", "crack", "cradle",
+  "craft", "cram", "crane", "crash", "crater", "crawl", "crazy", "cream", "credit", "creek", "crew", "cricket", "crime", "crisp", "critic", "crop",
+  "cross", "crouch", "crowd", "crucial", "cruel", "cruise", "crumble", "crunch", "crush", "cry", "crystal", "cube", "culture", "cup", "cupboard", "curious",
+  "current", "curtain", "curve", "cushion", "custom", "cute", "cycle", "dad", "damage", "damp", "dance", "danger", "daring", "dash", "daughter", "dawn",
+  "day", "deal", "debate", "debris", "decade", "december", "decide", "decline", "decorate", "decrease", "deer", "defense", "define", "defy", "degree", "delay",
+  "deliver", "demand", "demise", "denial", "dentist", "deny", "depart", "depend", "deposit", "depth", "deputy", "derive", "describe", "desert", "design", "desk",
+  "despair", "destroy", "detail", "detect", "develop", "device", "devote", "diagram", "dial", "diamond", "diary", "dice", "diesel", "diet", "differ", "digital",
+  "dignity", "dilemma", "dinner", "dinosaur", "direct", "dirt", "disagree", "discover", "disease", "dish", "dismiss", "disorder", "display", "distance", "divert", "divide",
+  "divorce", "dizzy", "doctor", "document", "dog", "doll", "dolphin", "domain", "donate", "donkey", "donor", "door", "dose", "double", "dove", "draft",
+  "dragon", "drama", "drastic", "draw", "dream", "dress", "drift", "drill", "drink", "drip", "drive", "drop", "drum", "dry", "duck", "dumb",
+  "dune", "during", "dust", "dutch", "duty", "dwarf", "dynamic", "eager", "eagle", "early", "earn", "earth", "easily", "east", "easy", "echo",
+  "ecology", "economy", "edge", "edit", "educate", "effort", "egg", "eight", "either", "elbow", "elder", "electric", "elegant", "element", "elephant", "elevator",
+  "elite", "else", "embark", "embody", "embrace", "emerge", "emotion", "employ", "empower", "empty", "enable", "enact", "end", "endless", "endorse", "enemy",
+  "energy", "enforce", "engage", "engine", "enhance", "enjoy", "enlist", "enough", "enrich", "enroll", "ensure", "enter", "entire", "entry", "envelope", "episode",
+  "equal", "equip", "era", "erase", "erode", "erosion", "error", "erupt", "escape", "essay", "essence", "estate", "eternal", "ethics", "evidence", "evil",
+  "evoke", "evolve", "exact", "example", "excess", "exchange", "excite", "exclude", "excuse", "execute", "exercise", "exhaust", "exhibit", "exile", "exist", "exit",
+  "exotic", "expand", "expect", "expire", "explain", "expose", "express", "extend", "extra", "eye", "eyebrow", "fabric", "face", "faculty", "fade", "faint",
+  "faith", "fall", "false", "fame", "family", "famous", "fan", "fancy", "fantasy", "farm", "fashion", "fat", "fatal", "father", "fatigue", "fault",
+  "favorite", "feature", "february", "federal", "fee", "feed", "feel", "female", "fence", "festival", "fetch", "fever", "few", "fiber", "fiction", "field",
+  "figure", "file", "film", "filter", "final", "find", "fine", "finger", "finish", "fire", "firm", "first", "fiscal", "fish", "fit", "fitness",
+  "fix", "flag", "flame", "flash", "flat", "flavor", "flee", "flight", "flip", "float", "flock", "floor", "flower", "fluid", "flush", "fly",
+  "foam", "focus", "fog", "foil", "fold", "follow", "food", "foot", "force", "forest", "forget", "fork", "fortune", "forum", "forward", "fossil",
+  "foster", "found", "fox", "fragile", "frame", "frequent", "fresh", "friend", "fringe", "frog", "front", "frost", "frown", "frozen", "fruit", "fuel",
+  "fun", "funny", "furnace", "fury", "future", "gadget", "gain", "galaxy", "gallery", "game", "gap", "garage", "garbage", "garden", "garlic", "garment",
+  "gas", "gasp", "gate", "gather", "gauge", "gaze", "general", "genius", "genre", "gentle", "genuine", "gesture", "ghost", "giant", "gift", "giggle",
+  "ginger", "giraffe", "girl", "give", "glad", "glance", "glare", "glass", "glide", "glimpse", "globe", "gloom", "glory", "glove", "glow", "glue",
+  "goat", "goddess", "gold", "good", "goose", "gorilla", "gospel", "gossip", "govern", "gown", "grab", "grace", "grain", "grant", "grape", "grass",
+  "gravity", "great", "green", "grid", "grief", "grit", "grocery", "group", "grow", "grunt", "guard", "guess", "guide", "guilt", "guitar", "gun",
+  "gym", "habit", "hair", "half", "hammer", "hamster", "hand", "happy", "harbor", "hard", "harsh", "harvest", "hat", "have", "hawk", "hazard",
+  "head", "health", "heart", "heavy", "hedgehog", "height", "hello", "helmet", "help", "hen", "hero", "hidden", "high", "hill", "hint", "hip",
+  "hire", "history", "hobby", "hockey", "hold", "hole", "holiday", "hollow", "home", "honey", "hood", "hope", "horn", "horror", "horse", "hospital",
+  "host", "hotel", "hour", "hover", "hub", "huge", "human", "humble", "humor", "hundred", "hungry", "hunt", "hurdle", "hurry", "hurt", "husband",
+  "hybrid", "ice", "icon", "idea", "identify", "idle", "ignore", "ill", "illegal", "illness", "image", "imitate", "immense", "immune", "impact", "impose",
+  "improve", "impulse", "inch", "include", "income", "increase", "index", "indicate", "indoor", "industry", "infant", "inflict", "inform", "inhale", "inherit", "initial",
+  "inject", "injury", "inmate", "inner", "innocent", "input", "inquiry", "insane", "insect", "inside", "inspire", "install", "intact", "interest", "into", "invest",
+  "invite", "involve", "iron", "island", "isolate", "issue", "item", "ivory", "jacket", "jaguar", "jar", "jazz", "jealous", "jeans", "jelly", "jewel",
+  "job", "join", "joke", "journey", "joy", "judge", "juice", "jump", "jungle", "junior", "junk", "just", "kangaroo", "keen", "keep", "ketchup",
+  "key", "kick", "kid", "kidney", "kind", "kingdom", "kiss", "kit", "kitchen", "kite", "kitten", "kiwi", "knee", "knife", "knock", "know",
+  "lab", "label", "labor", "ladder", "lady", "lake", "lamp", "language", "laptop", "large", "later", "latin", "laugh", "laundry", "lava", "law",
+  "lawn", "lawsuit", "layer", "lazy", "leader", "leaf", "learn", "leave", "lecture", "left", "leg", "legal", "legend", "leisure", "lemon", "lend",
+  "length", "lens", "leopard", "lesson", "letter", "level", "liar", "liberty", "library", "license", "life", "lift", "light", "like", "limb", "limit",
+  "link", "lion", "liquid", "list", "little", "live", "lizard", "load", "loan", "lobster", "local", "lock", "logic", "lonely", "long", "loop",
+  "lottery", "loud", "lounge", "love", "loyal", "lucky", "luggage", "lumber", "lunar", "lunch", "luxury", "lyrics", "machine", "mad", "magic", "magnet",
+  "maid", "mail", "main", "major", "make", "mammal", "man", "manage", "mandate", "mango", "mansion", "manual", "maple", "marble", "march", "margin",
+  "marine", "market", "marriage", "mask", "mass", "master", "match", "material", "math", "matrix", "matter", "maximum", "maze", "meadow", "mean", "measure",
+  "meat", "mechanic", "medal", "media", "melody", "melt", "member", "memory", "mention", "menu", "mercy", "merge", "merit", "merry", "mesh", "message",
+  "metal", "method", "middle", "midnight", "milk", "million", "mimic", "mind", "minimum", "minor", "minute", "miracle", "mirror", "misery", "miss", "mistake",
+  "mix", "mixed", "mixture", "mobile", "model", "modify", "mom", "moment", "monitor", "monkey", "monster", "month", "moon", "moral", "more", "morning",
+  "mosquito", "mother", "motion", "motor", "mountain", "mouse", "move", "movie", "much", "muffin", "mule", "multiply", "muscle", "museum", "mushroom", "music",
+  "must", "mutual", "myself", "mystery", "myth", "naive", "name", "napkin", "narrow", "nasty", "nation", "nature", "near", "neck", "need", "negative",
+  "neglect", "neither", "nephew", "nerve", "nest", "net", "network", "neutral", "never", "news", "next", "nice", "night", "noble", "noise", "nominee",
+  "noodle", "normal", "north", "nose", "notable", "note", "nothing", "notice", "novel", "now", "nuclear", "number", "nurse", "nut", "oak", "obey",
+  "object", "oblige", "obscure", "observe", "obtain", "obvious", "occur", "ocean", "october", "odor", "off", "offer", "office", "often", "oil", "okay",
+  "old", "olive", "olympic", "omit", "once", "one", "onion", "online", "only", "open", "opera", "opinion", "oppose", "option", "orange", "orbit",
+  "orchard", "order", "ordinary", "organ", "orient", "original", "orphan", "ostrich", "other", "outdoor", "outer", "output", "outside", "oval", "oven", "over",
+  "own", "owner", "oxygen", "oyster", "ozone", "pact", "paddle", "page", "pair", "palace", "palm", "panda", "panel", "panic", "panther", "paper",
+  "parade", "parent", "park", "parrot", "party", "pass", "patch", "path", "patient", "patrol", "pattern", "pause", "pave", "payment", "peace", "peanut",
+  "pear", "peasant", "pelican", "pen", "penalty", "pencil", "people", "pepper", "perfect", "permit", "person", "pet", "phone", "photo", "phrase", "physical",
+  "piano", "picnic", "picture", "piece", "pig", "pigeon", "pill", "pilot", "pink", "pioneer", "pipe", "pistol", "pitch", "pizza", "place", "planet",
+  "plastic", "plate", "play", "please", "pledge", "pluck", "plug", "plunge", "poem", "poet", "point", "polar", "pole", "police", "pond", "pony",
+  "pool", "popular", "portion", "position", "possible", "post", "potato", "pottery", "poverty", "powder", "power", "practice", "praise", "predict", "prefer", "prepare",
+  "present", "pretty", "prevent", "price", "pride", "primary", "print", "priority", "prison", "private", "prize", "problem", "process", "produce", "profit", "program",
+  "project", "promote", "proof", "property", "prosper", "protect", "proud", "provide", "public", "pudding", "pull", "pulp", "pulse", "pumpkin", "punch", "pupil",
+  "puppy", "purchase", "purity", "purpose", "purse", "push", "put", "puzzle", "pyramid", "quality", "quantum", "quarter", "question", "quick", "quit", "quiz",
+  "quote", "rabbit", "raccoon", "race", "rack", "radar", "radio", "rail", "rain", "raise", "rally", "ramp", "ranch", "random", "range", "rapid",
+  "rare", "rate", "rather", "raven", "raw", "razor", "ready", "real", "reason", "rebel", "rebuild", "recall", "receive", "recipe", "record", "recycle",
+  "reduce", "reflect", "reform", "refuse", "region", "regret", "regular", "reject", "relax", "release", "relief", "rely", "remain", "remember", "remind", "remove",
+  "render", "renew", "rent", "reopen", "repair", "repeat", "replace", "report", "require", "rescue", "resemble", "resist", "resource", "response", "result", "retire",
+  "retreat", "return", "reunion", "reveal", "review", "reward", "rhythm", "rib", "ribbon", "rice", "rich", "ride", "ridge", "rifle", "right", "rigid",
+  "ring", "riot", "ripple", "risk", "ritual", "rival", "river", "road", "roast", "robot", "robust", "rocket", "romance", "roof", "rookie", "room",
+  "rose", "rotate", "rough", "round", "route", "royal", "rubber", "rude", "rug", "rule", "run", "runway", "rural", "sad", "saddle", "sadness",
+  "safe", "sail", "salad", "salmon", "salon", "salt", "salute", "same", "sample", "sand", "satisfy", "satoshi", "sauce", "sausage", "save", "say",
+  "scale", "scan", "scare", "scatter", "scene", "scheme", "school", "science", "scissors", "scorpion", "scout", "scrap", "screen", "script", "scrub", "sea",
+  "search", "season", "seat", "second", "secret", "section", "security", "seed", "seek", "segment", "select", "sell", "seminar", "senior", "sense", "sentence",
+  "series", "service", "session", "settle", "setup", "seven", "shadow", "shaft", "shallow", "share", "shed", "shell", "sheriff", "shield", "shift", "shine",
+  "ship", "shiver", "shock", "shoe", "shoot", "shop", "short", "shoulder", "shove", "shrimp", "shrug", "shuffle", "shy", "sibling", "sick", "side",
+  "siege", "sight", "sign", "silent", "silk", "silly", "silver", "similar", "simple", "since", "sing", "siren", "sister", "situate", "six", "size",
+  "skate", "sketch", "ski", "skill", "skin", "skirt", "skull", "slab", "slam", "sleep", "slender", "slice", "slide", "slight", "slim", "slogan",
+  "slot", "slow", "slush", "small", "smart", "smile", "smoke", "smooth", "snack", "snake", "snap", "sniff", "snow", "soap", "soccer", "social",
+  "sock", "soda", "soft", "solar", "soldier", "solid", "solution", "solve", "someone", "song", "soon", "sorry", "sort", "soul", "sound", "soup",
+  "source", "south", "space", "spare", "spatial", "spawn", "speak", "special", "speed", "spell", "spend", "sphere", "spice", "spider", "spike", "spin",
+  "spirit", "split", "spoil", "sponsor", "spoon", "sport", "spot", "spray", "spread", "spring", "spy", "square", "squeeze", "squirrel", "stable", "stadium",
+  "staff", "stage", "stairs", "stamp", "stand", "start", "state", "stay", "steak", "steel", "stem", "step", "stereo", "stick", "still", "sting",
+  "stock", "stomach", "stone", "stool", "story", "stove", "strategy", "street", "strike", "strong", "struggle", "student", "stuff", "stumble", "style", "subject",
+  "submit", "subway", "success", "such", "sudden", "suffer", "sugar", "suggest", "suit", "summer", "sun", "sunny", "sunset", "super", "supply", "supreme",
+  "sure", "surface", "surge", "surprise", "surround", "survey", "suspect", "sustain", "swallow", "swamp", "swap", "swarm", "swear", "sweet", "swift", "swim",
+  "swing", "switch", "sword", "symbol", "symptom", "syrup", "system", "table", "tackle", "tag", "tail", "talent", "talk", "tank", "tape", "target",
+  "task", "taste", "tattoo", "taxi", "teach", "team", "tell", "ten", "tenant", "tennis", "tent", "term", "test", "text", "thank", "that",
+  "theme", "then", "theory", "there", "they", "thing", "this", "thought", "three", "thrive", "throw", "thumb", "thunder", "ticket", "tide", "tiger",
+  "tilt", "timber", "time", "tiny", "tip", "tired", "tissue", "title", "toast", "tobacco", "today", "toddler", "toe", "together", "toilet", "token",
+  "tomato", "tomorrow", "tone", "tongue", "tonight", "tool", "tooth", "top", "topic", "topple", "torch", "tornado", "tortoise", "toss", "total", "tourist",
+  "toward", "tower", "town", "toy", "track", "trade", "traffic", "tragic", "train", "transfer", "trap", "trash", "travel", "tray", "treat", "tree",
+  "trend", "trial", "tribe", "trick", "trigger", "trim", "trip", "trophy", "trouble", "truck", "true", "truly", "trumpet", "trust", "truth", "try",
+  "tube", "tuition", "tumble", "tuna", "tunnel", "turkey", "turn", "turtle", "twelve", "twenty", "twice", "twin", "twist", "two", "type", "typical",
+  "ugly", "umbrella", "unable", "unaware", "uncle", "uncover", "under", "undo", "unfair", "unfold", "unhappy", "uniform", "unique", "unit", "universe", "unknown",
+  "unlock", "until", "unusual", "unveil", "update", "upgrade", "uphold", "upon", "upper", "upset", "urban", "urge", "usage", "use", "used", "useful",
+  "useless", "usual", "utility", "vacant", "vacuum", "vague", "valid", "valley", "valve", "van", "vanish", "vapor", "various", "vast", "vault", "vehicle",
+  "velvet", "vendor", "venture", "venue", "verb", "verify", "version", "very", "vessel", "veteran", "viable", "vibrant", "vicious", "victory", "video", "view",
+  "village", "vintage", "violin", "virtual", "virus", "visa", "visit", "visual", "vital", "vivid", "vocal", "voice", "void", "volcano", "volume", "vote",
+  "voyage", "wage", "wagon", "wait", "walk", "wall", "walnut", "want", "warfare", "warm", "warrior", "wash", "wasp", "waste", "water", "wave",
+  "way", "wealth", "weapon", "wear", "weasel", "weather", "web", "wedding", "weekend", "weird", "welcome", "west", "wet", "whale", "what", "wheat",
+  "wheel", "when", "where", "whip", "whisper", "wide", "width", "wife", "wild", "will", "win", "window", "wine", "wing", "wink", "winner",
+  "winter", "wire", "wisdom", "wise", "wish", "witness", "wolf", "woman", "wonder", "wood", "wool", "word", "work", "world", "worry", "worth",
+  "wrap", "wreck", "wrestle", "wrist", "write", "wrong", "yard", "year", "yellow", "you", "young", "youth", "zebra", "zero", "zone", "zoo"
+]

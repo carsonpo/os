@@ -1,0 +1,76 @@
+// Passkeys in a page with NO back end, as a vault uses them (RSPM's PROTOCOL 10.2): each is
+// made and asked here, nothing is sent anywhere or checked, and only what its PRF extension
+// gives is used. What tests/all.sh real_passkey_prf drives in Chrome with two virtual
+// authenticators that have the PRF (tests/passkey_local.real.mjs).
+//
+// (A page that showed a PRF output would have given a secret away. This one shows whether a
+// key derived from it is the one derived when the passkey was made, and never the key.)
+app "Vault"
+
+state salt = ""
+state ids: string[] = []
+state prints: string[] = []
+state said = ""
+state can = ""
+// (How many actions have ended: what the test waits on.)
+state runs = 0
+
+fn printOf(out: bytes?): string = out == none ? "nothing" : (crypto.hkdf(out, {salt: "rspm/v1", info: "a test's print", length: 16})?).hex()
+
+fn same(id: string, out: bytes?): string
+  let at = ids.indexOf(id)
+  return `passkey ${at + 1}, the same key: ${at >= 0 && printOf(out)? == prints[at]}`
+
+action look
+  can = `${passkey.prfSupported()?}`
+
+// Registered as RSPM does: verification required, not discoverable, no attestation, never
+// one authenticator twice. The PRF output at registration, or by an assertion after it.
+action enroll
+  if salt == "" salt = (bytes.hex(crypto.random(32))?).base64url()
+  let made = passkey.create({user: {name: "rspm Account Key"}, userVerification: "required", residentKey: "discouraged", attestation: "none", excludeCredentials: ids.map(id => ({id})), extensions: {prf: {eval: {first: salt}}}})?
+  let out = made.prf.first ?? (passkey.get({allowCredentials: [{id: made.id}], userVerification: "required", extensions: {prf: {eval: {first: salt}}}})?).prf.first
+  ids = [...ids, made.id]
+  prints = [...prints, printOf(out)?]
+  said = `passkey ${ids.length} made: prf ${made.prf.enabled}, its output as it was made: ${made.prf.first != none}, attachment ${made.attachment}, aaguid ${made.aaguid}, its secret carried by what is sent: ${JSON.stringify(made).includes("prf") || Object.keys(made).includes("prf")}`
+  runs += 1
+
+// One assertion, any registered passkey, the record's salt.
+action unlock
+  let got = passkey.get({allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: salt}}}})?
+  said = same(got.id, got.prf.first)?
+  runs += 1
+
+// The same, with each passkey's salt named for it, and the salt as bytes.
+action unlockEach
+  let salts: json = {}
+  for id in ids
+    salts[id] = {first: bytes.base64url(salt)?}
+  let got = passkey.get({allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {evalByCredential: salts}}})?
+  said = same(got.id, got.prf.first)?
+  runs += 1
+
+// Another salt first and the record's second: two outputs, the second the key.
+action two
+  let got = passkey.get({allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: bytes.hex(crypto.random(32))?, second: salt}}}})?
+  let at = ids.indexOf(got.id)
+  said = `another salt, another key: ${printOf(got.prf.first)? != prints[at]}; the second, ${same(got.id, got.prf.second)?}`
+  runs += 1
+
+// Nothing asked of the PRF: nothing given.
+action plain
+  let got = passkey.get({allowCredentials: ids.map(id => ({id})), userVerification: "required"})?
+  said = `with no PRF asked: ${printOf(got.prf.first)?}, signed: ${got.signature != ""}`
+  runs += 1
+
+column gap=8 padding=16
+  text said id="said"
+  text can id="can"
+  text `${runs}` id="runs"
+  text `${failure(enroll) ?? ""}${failure(unlock) ?? ""}${failure(look) ?? ""}${failure(unlockEach) ?? ""}${failure(two) ?? ""}${failure(plain) ?? ""}` id="failed"
+  button "Look" press=look id="look"
+  button "Enroll" press=enroll id="enroll"
+  button "Unlock" press=unlock id="unlock"
+  button "Unlock, each its salt" press=unlockEach id="each"
+  button "Two salts" press=two id="two"
+  button "No PRF" press=plain id="plain"

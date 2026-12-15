@@ -1,0 +1,281 @@
+// Shared Zero-Knowledge E2EE Secret Scrubbing Modal (`ScrubGuardModal`) for climb.os.software
+// and code.os.software. Exact parity with megaclimb/src/vault.mote and conmigo/llm/secrets.ts:
+//   - Auto-discovers `.env`, `.envrc`, `~/.conmigo/vault`, `~/megaclimb-data/vault`, workspace
+//     `.env*`, `~/.ssh`, `~/.nebius`, and secret-ish process env vars LIVE from the linked daemon.
+//   - Raw discovered values stay strictly inside daemon RAM (only names & masked fingerprints travel
+//     over the forward-secret X25519 + AES-256-GCM relay).
+//   - Custom user-entered scrub values are encrypted client-side in the app's OS journal (`AK_app`)
+//     and synced directly to `os-daemon` via E2EE RPC.
+
+wants fn scrubActiveDaemonName(): string
+wants fn scrubRpc(t: string, payload: json, timeoutMs: number): json
+wants fn scrubAttachedFolders(): json[]
+
+state scrubOpen = false
+state scrubTab = "Env"
+state scrubFilter = "all"
+state scrubSearch = ""
+state scrubLoading = false
+state scrubSaving = false
+state scrubErr = ""
+state scrubNote = ""
+
+// Auto-suggested candidates from `redact.discover` (metadata only — never raw values).
+state scrubCandidates: json[] = []
+state scrubDisabledNames: string[] = []
+state scrubExtraEnabled: string[] = []
+// Custom specific values to scrub (encrypted in OS journal `scrub.put`, synced via E2EE RPC).
+state scrubCustomRules: json[] = []
+state scrubNewLabel = ""
+state scrubNewValue = ""
+
+state scrubArmedCount = 0
+state scrubPatternCount = 15
+state scrubHydrated = false
+
+// Live test state
+state scrubTestInput = ""
+state scrubTestOutput = ""
+state scrubTestHits: string[] = []
+state scrubTesting = false
+
+fn scrubIsSelected(c: json): bool
+  let name = `${c.name ?? ""}`
+  if c.blacklisted == true return true
+  if c.tooShort == true return false
+  if scrubDisabledNames.includes(name) return false
+  if scrubExtraEnabled.includes(name) return true
+  return c.suggested == true || c.selected == true
+
+fn scrubMatchFilter(c: json, q: string): bool
+  if scrubFilter == "suggested" && c.suggested != true return false
+  if scrubFilter == "locked" && c.blacklisted != true return false
+  if scrubFilter == "public" && c.isPublic != true && c.tooShort != true return false
+  if q == "" return true
+  return `${c.name ?? ""}`.toLowerCase().includes(q) || `${c.source ?? ""}`.toLowerCase().includes(q)
+
+action scrubHydrateFromJournal(saved: json)
+  if saved == none return
+  if Array.isArray(saved.disabledNames) scrubDisabledNames = saved.disabledNames.map(x => `${x}`)
+  if Array.isArray(saved.enabledNames) scrubExtraEnabled = saved.enabledNames.map(x => `${x}`)
+  if Array.isArray(saved.customRules) scrubCustomRules = saved.customRules
+  if saved.armedCount != none scrubArmedCount = Number(saved.armedCount)
+
+action scrubEnsureHydrated
+  if !scrubHydrated && folded?.scrub != none
+    scrubHydrateFromJournal(folded.scrub)
+    scrubHydrated = true
+
+watch folded
+  if folded?.scrub != none && !scrubHydrated
+    scrubHydrateFromJournal(folded.scrub)
+    scrubHydrated = true
+
+action scrubDiscoverFromDaemon
+  let dName = scrubActiveDaemonName()
+  if dName == ""
+    scrubErr = "Link and run os-daemon to auto-discover .env / .envrc / SSH / Nebius values on your machine."
+    return
+  scrubLoading = true
+  scrubErr = ""
+  scrubNote = ""
+  let res = scrubRpc("redact.discover", {folders: scrubAttachedFolders()}, 20000)
+  scrubLoading = false
+  if res.ok != true
+    scrubErr = `${res.error ?? "Could not reach os-daemon over E2EE relay."}`
+    return
+  let data: json = res.data ?? {}
+  scrubCandidates = data.candidates ?? []
+  scrubArmedCount = Number(data.armedCount ?? 0)
+  scrubPatternCount = Number(data.patternCount ?? 15)
+  scrubNote = `Scanned ${scrubCandidates.length} env & key entries on ${dName} (values stayed on daemon)`
+
+action openScrubGuard
+  scrubEnsureHydrated()
+  scrubErr = ""
+  scrubNote = ""
+  scrubOpen = true
+  if scrubActiveDaemonName() != ""
+    scrubDiscoverFromDaemon()
+
+action toggleScrubCandidate(c: json)
+  if c.blacklisted == true || c.tooShort == true return
+  let name = `${c.name ?? ""}`
+  let cur = scrubIsSelected(c)
+  if cur
+    if !scrubDisabledNames.includes(name) scrubDisabledNames = [...scrubDisabledNames, name]
+    scrubExtraEnabled = scrubExtraEnabled.filter(x => x != name)
+  else
+    scrubDisabledNames = scrubDisabledNames.filter(x => x != name)
+    if !scrubExtraEnabled.includes(name) scrubExtraEnabled = [...scrubExtraEnabled, name]
+
+action selectAllSuggestedScrub
+  scrubDisabledNames = []
+  scrubExtraEnabled = []
+  scrubNote = "Selected all auto-suggested secrets & hard-locked keys."
+
+action addCustomScrubRule
+  let nm = scrubNewLabel.trim().toUpperCase().replaceAll(" ", "_")
+  let val = scrubNewValue.trim()
+  if nm == "" || val.length < 8
+    scrubErr = "Give the value a label and at least 8 characters (shorter strings would mangle ordinary text)."
+    return
+  scrubErr = ""
+  scrubCustomRules = [...scrubCustomRules.filter(x => `${x.name}` != nm), {name: nm, value: val, len: val.length}]
+  scrubNewLabel = ""
+  scrubNewValue = ""
+
+action removeCustomScrubRule(name: string)
+  scrubCustomRules = scrubCustomRules.filter(x => `${x.name}` != name)
+
+action saveAndArmScrub
+  scrubSaving = true
+  scrubErr = ""
+  let dName = scrubActiveDaemonName()
+  if dName != ""
+    let res = scrubRpc("redact.configure", {
+      folders: scrubAttachedFolders(),
+      disabledNames: scrubDisabledNames,
+      enabledNames: scrubExtraEnabled,
+      customRules: scrubCustomRules.map(r => ({name: `${r.name}`, value: `${r.value}`}))
+    }, 20000)
+    if res.ok != true
+      scrubSaving = false
+      scrubErr = `${res.error ?? "Failed to sync redactor config to os-daemon."}`
+      return
+    scrubArmedCount = Number(res.data?.armedCount ?? scrubArmedCount)
+    scrubPatternCount = Number(res.data?.patternCount ?? 15)
+  else
+    scrubArmedCount = scrubCustomRules.length + scrubCandidates.filter(c => scrubIsSelected(c)).length
+  journalWrite([{op: "scrub.put", data: {disabledNames: scrubDisabledNames, enabledNames: scrubExtraEnabled, customRules: scrubCustomRules, armedCount: scrubArmedCount, at: now()}}])
+  scrubSaving = false
+  scrubNote = dName != "" ? `E2EE synced & armed (${scrubArmedCount} secrets + ${scrubPatternCount} patterns on ${dName})` : "Saved encrypted in your OS journal (will arm on daemon once linked)"
+
+action runScrubLiveTest
+  let sample = scrubTestInput.trim()
+  if sample == "" return
+  if scrubActiveDaemonName() == ""
+    scrubErr = "Link and run os-daemon to run a live scrub test."
+    return
+  scrubTesting = true
+  scrubErr = ""
+  let res = scrubRpc("redact.test", {sample}, 15000)
+  scrubTesting = false
+  if res.ok != true
+    scrubErr = `${res.error ?? "Live test failed."}`
+    return
+  scrubTestOutput = `${res.data?.scrubbed ?? ""}`
+  scrubTestHits = (res.data?.hits ?? []).map(x => `${x}`)
+
+component ScrubGuardButton
+  let armed = scrubArmedCount > 0 ? scrubArmedCount : scrubCustomRules.length
+  Button (armed > 0 ? `E2EE Scrub (${armed})` : "E2EE Scrub") press=openScrubGuard variant="outline" size="xs" title="End-to-end encrypted secret scrubber for all LLM requests"
+    icon "shield" size=12 color=(armed > 0 ? "ok" : "dim")
+
+component ScrubGuardModal
+  let q = scrubSearch.trim().toLowerCase()
+  let visible = scrubCandidates.filter(c => scrubMatchFilter(c, q))
+  let selCount = scrubCandidates.filter(c => scrubIsSelected(c)).length
+  let lockedCount = scrubCandidates.filter(c => c.blacklisted == true).length
+  let dName = scrubActiveDaemonName()
+  Dialog open=scrubOpen title="Scrub Specific Values from Every LLM Request" description="Zero-knowledge, end-to-end encrypted secret redactor (Megaclimb & Conmigo parity)." width=780 max-width="96vw"
+    column gap=12 max-height="80vh" min-height=0
+      // ── Explicit Zero-Knowledge E2EE Verification Banner ──
+      column gap=6 padding="11px 14px" border="1px solid" border-color=ok border-radius=9 background=card
+        row gap=8 align-items=center flex-wrap=wrap
+          icon "lock" size=14 color=ok
+          text "End-to-End Encrypted · Zero-Knowledge Redactor" font-size=13 font-weight=600 color=ok
+          Badge (dName != "" ? `X25519 + AES-GCM · ${dName}` : "Journal E2EE (AK_app)") variant="secondary"
+        text "Discovered .env / .envrc / SSH / Nebius values stay strictly inside your daemon's RAM — only variable names and masked fingerprints cross the encrypted relay. Custom scrub values are encrypted in your OS journal and synced directly to your daemon. Every prompt, file read, tool output, and MCP call is scrubbed fail-closed across 6 encodings, 16-char sliding windows, and 15 credential patterns before leaving for any LLM." font-size=12 color=dim line-height=1.5
+      // ── Tabs ──
+      row gap=8 align-items=center justify-content=space-between flex-wrap=wrap
+        Tabs value=scrubTab options=["Env", "Custom", "Test"]
+        row gap=6 align-items=center
+          if scrubTab == "Env"
+            Button "Select all suggested" press=selectAllSuggestedScrub variant="ghost" size="xs"
+            Button (scrubLoading ? "Scanning…" : "Refresh from daemon") press=scrubDiscoverFromDaemon variant="outline" size="xs" disabled=scrubLoading
+      if scrubErr != ""
+        text scrubErr font-size=12.5 color=danger
+      if scrubNote != ""
+        row gap=6 align-items=center font-size=12 color=ok
+          icon "check" size=13 color=ok
+          text scrubNote
+      // ── Tab 1: Auto-Suggested .env / .envrc / Key Discovery ──
+      if scrubTab == "Env"
+        row gap=8 align-items=center flex-wrap=wrap
+          view flex=1 min-width=180
+            OsField value=scrubSearch placeholder="Filter by variable name or source (.env, ~/.envrc, ssh, nebius)…"
+          row gap=4
+            Button `All (${scrubCandidates.length})` press={scrubFilter = "all"} variant=(scrubFilter == "all" ? "default" : "ghost") size="xs"
+            Button `Suggested` press={scrubFilter = "suggested"} variant=(scrubFilter == "suggested" ? "default" : "ghost") size="xs"
+            Button `Locked (${lockedCount})` press={scrubFilter = "locked"} variant=(scrubFilter == "locked" ? "default" : "ghost") size="xs"
+            Button `Public / Short` press={scrubFilter = "public"} variant=(scrubFilter == "public" ? "default" : "ghost") size="xs"
+        column flex=1 min-height=180 max-height=340 overflow-y=auto border="1px solid" border-color=line border-radius=8
+          if scrubLoading
+            column padding=24 align-items=center gap=6
+              text "Discovering .env, .envrc, ~/.ssh, and ~/.nebius entries over E2EE relay…" font-size=13 color=dim
+          else if visible.length == 0
+            column padding=24 align-items=center gap=6 text-align=center
+              text (scrubCandidates.length == 0 ? "No .env variables scanned yet." : "No variables match this filter.") font-size=13 font-weight=500
+              text (dName == "" ? "Link and run os-daemon to auto-suggest all .env and key values on your machine." : "Click 'Refresh from daemon' to scan ~/.envrc, ~/.env, vault folders, attached workspace .env files, ~/.ssh, and ~/.nebius.") font-size=12 color=dim max-width=440
+          else
+            for c in visible key=c.id
+              let on = scrubIsSelected(c)
+              let locked = c.blacklisted == true
+              let short = c.tooShort == true
+              row gap=10 align-items=center padding="8px 12px" border-bottom="1px solid" border-color=line background=(on ? "transparent" : "card") opacity=(short ? 0.55 : 1) cursor=(locked || short ? "default" : "pointer") press={toggleScrubCandidate(c)}
+                Checkbox "" value=on disabled=(locked || short) change={toggleScrubCandidate(c)}
+                column flex=1 min-width=0 gap=2
+                  row gap=6 align-items=center flex-wrap=wrap
+                    text `${c.name}` font-family=mono() font-size=12.5 font-weight=600
+                    Badge `${c.source}` variant="outline"
+                  text `${c.preview}` font-family=mono() font-size=11.5 color=dim
+                if locked
+                  Badge "Hard-locked" variant="destructive"
+                else if short
+                  Badge "Too short (<8)" variant="outline"
+                else if c.isPublic == true
+                  Badge (on ? "Public · Armed" : "Public · Skipped") variant="outline"
+                else
+                  Badge (on ? "Armed" : "Off") variant=(on ? "secondary" : "outline")
+      // ── Tab 2: Custom Specific Values (Encrypted in OS Journal) ──
+      else if scrubTab == "Custom"
+        column gap=10 flex=1 min-height=180 max-height=340 overflow-y=auto
+          text "Add any specific secret, token, internal hostname, or proprietary string you want scrubbed from every LLM request. Values are encrypted client-side in your OS journal and never readable by our servers." font-size=12.5 color=dim line-height=1.5
+          row gap=8 flex-wrap=wrap align-items=center
+            view width=180
+              OsField value=scrubNewLabel placeholder="LABEL (e.g. CLIENT_KEY)" code=true
+            view flex=1 min-width=200
+              OsField value=scrubNewValue placeholder="Exact secret value to scrub (≥8 chars)" type="password" code=true
+            Button "+ Add value" press=addCustomScrubRule variant="outline" size="sm"
+          if scrubCustomRules.length == 0
+            column padding=20 align-items=center border="1px solid" border-color=line border-radius=8
+              text "No custom scrub values added yet." font-size=12.5 color=dim
+          else
+            column border="1px solid" border-color=line border-radius=8
+              for r in scrubCustomRules key=r.name
+                row gap=10 align-items=center padding="8px 12px" border-bottom="1px solid" border-color=line
+                  icon "lock" size=13 color=ok
+                  column flex=1 min-width=0 gap=1
+                    text `${r.name}` font-family=mono() font-size=12.5 font-weight=600
+                    text `Encrypted in OS journal · ${r.len ?? `${r.value ?? ""}`.length} chars · replaced with «redacted:${r.name}»` font-size=11.5 color=dim
+                  Button "Remove" press={removeCustomScrubRule(`${r.name}`)} variant="ghost" size="xs"
+      // ── Tab 3: Live Redaction Verification ──
+      else
+        column gap=10 flex=1 min-height=180 max-height=340 overflow-y=auto
+          text "Test your armed E2EE redactor on your daemon before starting a session. Paste sample text (logs, curl headers, stack traces) to verify every secret turns into «redacted:NAME»." font-size=12.5 color=dim line-height=1.5
+          textarea value=scrubTestInput rows=4 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font-family=mono() font-size=12 placeholder="Paste sample log or command containing a secret or pattern (e.g. sk-or-v1-...)…"
+          row justify-content=flex-end
+            Button (scrubTesting ? "Testing…" : "Test E2EE Scrub on Daemon") press=runScrubLiveTest size="sm" disabled=(scrubTesting || scrubTestInput.trim() == "")
+          if scrubTestOutput != ""
+            column gap=6 padding=10 background=card border="1px solid" border-color=line border-radius=8
+              row gap=8 align-items=center
+                text "Scrubbed output" font-size=12 font-weight=600
+                Badge (scrubTestHits.length > 0 ? `Redacted: ${scrubTestHits.join(", ")}` : "No secrets matched") variant=(scrubTestHits.length > 0 ? "secondary" : "outline")
+              text scrubTestOutput font-family=mono() font-size=12 white-space=pre-wrap
+      // ── Footer Summary & Arm Button ──
+      row gap=10 align-items=center justify-content=space-between padding-top=8 border-top="1px solid" border-color=line flex-wrap=wrap
+        text `${selCount} env/key + ${scrubCustomRules.length} custom + ${scrubPatternCount} shape patterns` font-size=12 color=dim
+        row gap=8
+          Button "Close" press={scrubOpen = false} variant="ghost" size="sm"
+          Button (scrubSaving ? "Arming…" : "Save & Arm E2EE Redactor") press=saveAndArmScrub size="sm" disabled=scrubSaving

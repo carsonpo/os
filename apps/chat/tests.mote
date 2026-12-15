@@ -1,0 +1,68 @@
+// Chat's back end (`mote test apps/chat/app.mote`): a sign-in through the identity app's token (its
+// answer to `redeem` given), the account's one journal, and the synced key; another account
+// refused by every call. The fold, on entries made here.
+
+test "chat: the account's journal is its own; the synced key is bytes only it can ask for"
+  given env "ID_BACKEND" is "https://id.test"
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  expect signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?.account == "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  expect whoAmI()? == "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let jid = osNamedJournalId("chat", unb32("aaaaaaaaaaaaaaaaaaaaaaaaaa")?, "chat")?
+  let jkey = osJournalKey(crypto.randomBytes(32), jid)?
+  let e1 = osEntrySeal(jkey, jid, 1, none, now(), "dev1", [{op: "conv.add", id: "c1", title: "Hello", model: "m", system: "", at: 1}], none)?
+  expect head("")? == 0
+  expect head(b32(jid))? == 0
+  expect append(b32(jid), 1, e1)? == true
+  expect append(b32(jid), 1, e1) fails kind "taken"
+  expect head(b32(jid))? == 1
+  expect entries(b32(jid), 1)?.length == 1
+  // Another journal id, even a well-formed one: not hers.
+  let other = osNamedJournalId("chat", crypto.randomBytes(16), "chat")?
+  expect head(b32(other)) fails kind "refused"
+  expect syncedKey()? == none
+  expect syncedKeyPut(bytes("short")) fails kind "invalid"
+  let sealed = crypto.randomBytes(60)
+  expect syncedKeyPut(sealed)? == true
+  expect syncedKeyPut(crypto.randomBytes(61))? == true
+  expect syncedKey()?.length == 61
+  // Eve, signed in as herself: none of it.
+  as "eve@test.example"
+  trusted
+    Member.add({account: "eeeeeeeeeeeeeeeeeeeeeeeeee", user: auth.me()?.id ?? "", address: "eve@os.email"})?
+  expect head(b32(jid)) fails kind "refused"
+  expect entries(b32(jid), 1) fails kind "refused"
+  expect append(b32(jid), 2, e1) fails kind "refused"
+  expect syncedKey()? == none
+  expect syncedKeyDrop()? == true
+
+test "chat: the fold makes a tree, and the path follows the pick"
+  let e: OsEntry = {n: 1, prev: "", at: 10, device: "d", ops: [{op: "conv.add", id: "c", title: "T", model: "m", system: "S", at: 10}, {op: "msg.add", conv: "c", id: "u1", parent: "", role: "user", text: "hi", at: 11}, {op: "msg.add", conv: "c", id: "a1", parent: "u1", role: "assistant", text: "one", usage: {cost: 0.5}, at: 12}, {op: "msg.add", conv: "c", id: "a2", parent: "u1", role: "assistant", text: "tw", usage: {cost: 0.25}, at: 13}, {op: "msg.more", conv: "c", id: "a2", text: "o"}, {op: "prefs.set", model: "x"}]}
+  let s = journalFold(journalEmpty(), e)
+  let c = s.convs.c
+  expect pathOf(c, {}).map(m => m.text).join(",") == "hi,two"
+  expect pathOf(c, {u1: 0}).map(m => m.text).join(",") == "hi,one"
+  expect costOf(c) == 0.75
+  expect s.prefs.model == "x"
+  let t = threadTo(c, "u1")
+  expect t.length == 2 && t[0].role == "system" && t[1].content == "hi"
+  expect titleFrom("one two three four five six seven") == "one two three four five six…"
+  let gone = journalFold(s, {n: 2, prev: "", at: 20, device: "d", ops: [{op: "conv.del", id: "c"}]})
+  expect gone.convs.c == none
+
+test "the hand-off's relay: an answer kept by its state, given once, only well formed"
+  let a = crypto.x25519.keyPair()?
+  let st = b32(crypto.randomBytes(16))
+  let ask = osidGrantRead(osidGrantRequest("chat", a.public, st)?)?
+  let ans = osidGrantAnswer(ask, "https://chat.os.software", crypto.randomBytes(32), crypto.randomBytes(32), none, none)?
+  expect osidGrantStateOf(ans) == st
+  expect relayTake(st)? == ""
+  expect relayPut("short", ans) fails kind "invalid"
+  expect relayPut(b32(crypto.randomBytes(16)), ans) fails kind "invalid"
+  expect relayPut(st, "take1.x") fails kind "invalid"
+  expect relayPut(st, ans)? == true
+  let got = relayTake(st)?
+  expect got == ans
+  expect relayTake(st)? == ""
+  // What was relayed opens only with the asking window's key.
+  expect osidGrantOpen(got, "chat", a.private, "https://chat.os.software", st)? != none
+  expect osidGrantOpen(got, "chat", crypto.x25519.keyPair()?.private, "https://chat.os.software", st)? == none

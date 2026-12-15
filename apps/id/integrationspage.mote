@@ -1,0 +1,227 @@
+// ID OS "AI & Keys" page (/integrations): manages the user's global OpenRouter, Firecrawl,
+// Exa.ai, Artificial Analysis, and custom API keys + OpenRouter model/provider preferences.
+// Everything is encrypted client-side under AK_id and projected per-app under each AK_app.
+
+state intLoaded = false
+state intRev = 0
+state intBusy = ""
+state intSaid = ""
+state intSaved = ""
+
+// OpenRouter
+state orKey = ""
+state orApps: string[] = ["chat", "mail", "code", "climb"]
+state orTestSaid = ""
+state orConfig: json = {defaultChatModel: "anthropic/claude-sonnet-4.5", favorites: [], providerRules: {}, globalZdrOnly: false}
+state orExplorerOpen = false
+
+// Firecrawl
+state fcKey = ""
+state fcApps: string[] = ["chat", "code", "climb"]
+state fcTestSaid = ""
+
+// Exa.ai
+state exaKey = ""
+state exaApps: string[] = ["chat", "code", "climb"]
+state exaTestSaid = ""
+
+// Artificial Analysis (optional direct key)
+state aaKey = ""
+state aaApps: string[] = ["id", "chat", "code", "climb"]
+
+// Custom named secrets for Code & Climb (e.g. cloud / MCP tokens)
+state customSecrets: json[] = []
+state newCustomName = ""
+state newCustomVal = ""
+state newCustomApps: string[] = ["code", "climb"]
+
+fn intTargetApps(): string[] = ["chat", "mail", "code", "climb", "vault", "messenger"]
+
+fn toggleIn(list: string[], item: string): string[] = list.includes(item) ? list.filter(x => x != item) : [...list, item]
+
+fn buildMasterDoc(): json
+  return {
+    v: 1,
+    prefs: {keptLimitMs: keptLimitShown},
+    keys: {
+      openrouter: {key: orKey.trim(), apps: orApps},
+      firecrawl: {key: fcKey.trim(), apps: fcApps},
+      exa: {key: exaKey.trim(), apps: exaApps},
+      artificial_analysis: {key: aaKey.trim(), apps: aaApps}
+    },
+    openrouterConfig: orConfig,
+    custom: customSecrets
+  }
+
+fn buildAppProjection(app: string): json
+  let keys: json = {}
+  if orKey.trim() != "" && orApps.includes(app)
+    keys.openrouter = {key: orKey.trim()}
+  if fcKey.trim() != "" && fcApps.includes(app)
+    keys.firecrawl = {key: fcKey.trim()}
+  if exaKey.trim() != "" && exaApps.includes(app)
+    keys.exa = {key: exaKey.trim()}
+  if aaKey.trim() != "" && aaApps.includes(app)
+    keys.artificial_analysis = {key: aaKey.trim()}
+  let custom = customSecrets.filter(c => (c.apps ?? []).includes(app)).map(c => ({id: c.id, name: c.name, value: c.value}))
+  return {
+    v: 1,
+    prefs: {keptLimitMs: keptLimitShown},
+    keys,
+    openrouterConfig: orApps.includes(app) ? orConfig : {},
+    custom
+  }
+
+action loadIntegrations
+  let mk = idMk
+  if mk == none || idAccount == "" return
+  let row = myIntegrationsMaster() else err => none
+  if row == none
+    intLoaded = true
+    return
+  let akId = osidAppKey(mk ?? bytes.new(32), "id")?
+  let doc = osidIntMasterOpen(akId, idAccount, row?.ct ?? bytes.new(0)) else err => none
+  if doc != none
+    intRev = row?.rev ?? 0
+    let k = doc.keys ?? {}
+    orKey = `${k.openrouter?.key ?? ""}`
+    orApps = k.openrouter?.apps ?? ["chat", "mail", "code", "climb"]
+    fcKey = `${k.firecrawl?.key ?? ""}`
+    fcApps = k.firecrawl?.apps ?? ["chat", "code", "climb"]
+    exaKey = `${k.exa?.key ?? ""}`
+    exaApps = k.exa?.apps ?? ["chat", "code", "climb"]
+    aaKey = `${k.artificial_analysis?.key ?? ""}`
+    aaApps = k.artificial_analysis?.apps ?? ["id", "chat", "code", "climb"]
+    orConfig = doc.openrouterConfig ?? {defaultChatModel: "anthropic/claude-sonnet-4.5", favorites: [], providerRules: {}, globalZdrOnly: false}
+    customSecrets = doc.custom ?? []
+  intLoaded = true
+
+action saveIntegrations
+  let mk = idMk
+  if mk == none || idAccount == "" fail("Sign in first.")?
+  intBusy = "Encrypting and saving…"
+  intSaid = ""
+  intSaved = ""
+  let masterKey = mk ?? bytes.new(32)
+  let akId = osidAppKey(masterKey, "id")?
+  let masterCt = osidIntMasterSeal(akId, idAccount, buildMasterDoc())?
+  let projections: AppSecretPut[] = []
+  for app in intTargetApps()
+    let akApp = osidAppKey(masterKey, app)?
+    projections.push({app, ct: osidIntAppSeal(akApp, app, idAccount, buildAppProjection(app))?})
+  let rev = integrationsSave(masterCt, projections) else err => -1
+  intBusy = ""
+  if rev < 0
+    intSaid = "Couldn't save encrypted keys. Try again."
+    return
+  intRev = rev
+  intSaved = "Encrypted and synced across your authorized OS apps."
+
+action testOpenRouterKey
+  let k = orKey.trim()
+  if k == ""
+    orTestSaid = "Paste an OpenRouter key first."
+    return
+  orTestSaid = "Checking…"
+  let r = net.send("GET", "https://openrouter.ai/api/v1/auth/key", {headers: {authorization: `Bearer ${k}`}, timeout: 10000}) else err => none
+  if r == none
+    orTestSaid = "Couldn't reach OpenRouter."
+    return
+  if !r.ok
+    orTestSaid = `OpenRouter rejected that key (${r.status}).`
+    return
+  let d = r.json?.data ?? {}
+  let label = `${d.label ?? "Valid key"}`
+  let lim = d.limit == none ? "no cap" : `$${Number(d.limit).toFixed(2)} limit`
+  let used = d.usage == none ? "" : ` · $${Number(d.usage).toFixed(2)} used`
+  orTestSaid = `Verified (${label} · ${lim}${used})`
+
+action addCustomSecret
+  let n = newCustomName.trim()
+  let v = newCustomVal.trim()
+  if n == "" || v == "" return
+  customSecrets = [...customSecrets, {id: b32(crypto.randomBytes(6)), name: n, value: v, apps: [...newCustomApps]}]
+  newCustomName = ""
+  newCustomVal = ""
+
+action removeCustomSecret(id: string)
+  customSecrets = customSecrets.filter(c => c.id != id)
+
+action onOrSelectDefault(modelId: string)
+  orConfig = {...(orConfig ?? {}), defaultChatModel: modelId}
+  saveIntegrations()
+
+action onOrSaveConfig(nextCfg: json)
+  orConfig = nextCfg
+  saveIntegrations()
+
+watch idMk
+  if idMk != none
+    loadIntegrations()
+
+component AppScopeRow(selected: string[], choices: string[], change: (app: string) => none)
+  row gap=6 flex-wrap=wrap align-items=center
+    text "Shared with:" font-size=12 color=dim
+    for app in choices key=app
+      Button app press={change(app)} variant=(selected.includes(app) ? "default" : "outline") size="xs"
+
+component IntegrationsView
+  row height=100dvh min-height=0 background=bg color=fg
+    OsRail active="id"
+    column flex=1 min-width=0 min-height=0
+      PaneHead title="AI & Keys"
+        row gap=6 align-items=center
+          link "Account" href="/account" color=dim font-size=13.5 text-decoration=none padding="4px 8px" border-radius=6
+            hover color=fg background=card
+          Button "Lock" press=lockHere variant="ghost" size="sm"
+      Page width=660
+        column gap=6
+          text "Global API keys & model routing" font-size=17 font-weight=600 letter-spacing="-0.01em"
+          text "Set your keys once here. They are encrypted in your browser with per-app keys derived from your OSID—OS servers never see them in plaintext." font-size=13 color=dim line-height=1.5
+        Section title="OpenRouter" note="Powers AI Chat, Mail rules compilation, Code agents, and Climb workers using your own OpenRouter billing."
+          column gap=12 padding="14px 0"
+            row gap=8 align-items=center
+              view flex=1
+                OsField value=orKey type="password" placeholder="sk-or-v1-…" code=true
+              Button "Test key" press=testOpenRouterKey variant="outline" size="sm"
+            if orTestSaid != ""
+              text orTestSaid font-size=12.5 color=(orTestSaid.startsWith("Verified") ? "ok" : "dim")
+            AppScopeRow selected=orApps choices=["chat", "mail", "code", "climb"] change={orApps = toggleIn(orApps, it)}
+            row gap=10 align-items=center padding="10px 12px" background=card border-radius=8 flex-wrap=wrap
+              column flex=1 min-width=180 gap=2
+                text `Default model: ${orConfig?.defaultChatModel ?? "None"}` font-size=13.5 font-weight=500
+                text `${(orConfig?.favorites ?? []).length} favorites · ${Object.keys(orConfig?.providerRules ?? {}).length} provider whitelist rules` font-size=12 color=dim
+              Button "Explore Models & Providers" press={orExplorerOpen = true} variant="outline" size="sm"
+            Checkbox "Prefer Zero Data Retention (ZDR) providers globally" value=(orConfig?.globalZdrOnly == true) change={orConfig = {...(orConfig ?? {}), globalZdrOnly: it}}
+        Section title="Firecrawl" note="Clean web scraping and search extraction for Chat web search, Code docs lookup, and Climb researchers."
+          column gap=10 padding="14px 0"
+            OsField value=fcKey type="password" placeholder="fc-…" code=true
+            AppScopeRow selected=fcApps choices=["chat", "code", "climb"] change={fcApps = toggleIn(fcApps, it)}
+        Section title="Exa.ai" note="Neural & code search API for deep research, literature/prior-art sweeps, and technical lookups."
+          column gap=10 padding="14px 0"
+            OsField value=exaKey type="password" placeholder="exa-…" code=true
+            AppScopeRow selected=exaApps choices=["chat", "code", "climb"] change={exaApps = toggleIn(exaApps, it)}
+        Section title="Custom secrets (Cloud & MCP)" note="Named credentials synced end-to-end encrypted to your Code and Climb daemons (never exposed to LLMs or OS servers)."
+          column gap=10 padding="14px 0"
+            for c in customSecrets key=c.id
+              row gap=10 align-items=center padding="8px 10px" border="1px solid" border-color=line border-radius=7
+                column flex=1 min-width=0 gap=2
+                  text `${c.name}` font-family=mono() font-size=13 font-weight=500
+                  text `Shared with: ${(c.apps ?? []).join(", ")}` font-size=12 color=dim
+                Button "Remove" press={removeCustomSecret(`${c.id}`)} variant="ghost" size="xs"
+            row gap=8 flex-wrap=wrap align-items=center
+              view flex=1 min-width=150
+                OsField value=newCustomName placeholder="SECRET_NAME (e.g. MODAL_TOKEN)" code=true
+              view flex=1 min-width=150
+                OsField value=newCustomVal type="password" placeholder="Secret value" code=true
+              Button "Add" press=addCustomSecret variant="outline" size="sm" disabled=(newCustomName.trim() == "" || newCustomVal.trim() == "")
+            AppScopeRow selected=newCustomApps choices=["code", "climb"] change={newCustomApps = toggleIn(newCustomApps, it)}
+        row gap=12 align-items=center
+          Button "Save encrypted keys" press=saveIntegrations disabled=(intBusy != "")
+          if intBusy != ""
+            text intBusy font-size=13 color=dim
+          if intSaved != ""
+            text intSaved font-size=13 color=ok
+          if intSaid != ""
+            text intSaid font-size=13 color=danger
+  OpenRouterExplorer open=orExplorerOpen apiBase="https://openrouter.ai/api/v1" aaUrl="/v1/aa-index" value=`${orConfig?.defaultChatModel ?? ""}` config=orConfig title="Global OpenRouter Models & Providers" select=onOrSelectDefault saveConfig=onOrSaveConfig

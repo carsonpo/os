@@ -1,0 +1,27 @@
+// For tests only: a person's handle as the identity back end serves it (PROTOCOL §6.1), every
+// layer signed: the operator over the handle, the identity key over the four `appkeys` records and
+// the personal `mailbox` record. Seeds are given so a test can open what is sealed to the keys.
+
+shape TestHandle
+  wire: json
+  mailbox: string
+  identitySeed: bytes
+
+shape TestSeeds
+  // The personal mailbox's X25519 private key, ML-KEM seed (64) and signing seed.
+  boxX: bytes
+  boxKem: bytes
+  boxSign: bytes
+  // The account's own mail signing seed (its app sign-in, PROTOCOL §3.3).
+  mailSign: bytes
+
+fn testHandle(opSeed: bytes, addr: string, account: string, seeds: TestSeeds): TestHandle
+  let identitySeed = crypto.randomBytes(32)
+  let appkeys: OsRecord[] = []
+  for app in osidKeyedApps()
+    let sign = app == "mail" ? seeds.mailSign : crypto.randomBytes(32)
+    appkeys.push(osAppKeysMake(identitySeed, account, app, crypto.x25519.keyPair(crypto.randomBytes(32))?.public, crypto.mlkem768.keyPair(crypto.randomBytes(64))?.encaps, crypto.ed25519.keyPair(sign)?.public)?)
+  let mailbox = b32(sha([bytes("test mailbox "), bytes(addr)])?.slice(0, 16))
+  let box = osMailboxMake(identitySeed, mailbox, addr, "personal", crypto.x25519.keyPair(seeds.boxX)?.public, crypto.mlkem768.keyPair(seeds.boxKem)?.encaps, crypto.ed25519.keyPair(seeds.boxSign)?.public)?
+  let h = osRecordMake(opSeed, "handle", osHandleValue(addr, account, crypto.ed25519.keyPair(identitySeed)?.public, appkeys, box, false))?
+  return crypto.reveal({wire: osRecordWire(h), mailbox, identitySeed})

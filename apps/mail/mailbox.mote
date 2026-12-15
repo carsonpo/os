@@ -1,0 +1,307 @@
+// The mail back end (PLAN.md §7, §13, §24.5.5; docs/PROTOCOL.md §7): mailboxes and who is a member
+// of each; the sealed arrivals apps/carrier hands over; each mailbox's journal (entries made once,
+// in order); the sealed objects; and the first sign-in, through the identity app's token. It never
+// sees mail in the clear: apps/carrier does that, both ways. Everything is kept by mailbox, and
+// every call checks that whoever is signed in is a member of the mailbox it touches. Today each
+// account has one mailbox, its personal one; organizations' mailboxes are more rows (§24.5.9).
+//
+// Settings: ID_BACKEND (the identity back end, for tokens), MOTE_PEER_SECRET (shared with id and
+// carrier).
+
+model Member
+  account: string key
+  user: string
+  address: string
+  // The mail app's keyring, sealed under AK_mail: what the identity app handed over at sign-in.
+  keyring: bytes?
+  made: time = now
+  index user
+
+// A mailbox (PROTOCOL §7.2): mail for `addr` goes here. Known from the owner's handle at their
+// first sign-in, or from the carrier's first arrival for it.
+model Mailbox
+  id: string key
+  addr: string
+  kind: string = "personal"
+  made: time = now
+  unique addr
+
+// Who holds a mailbox's keys, and so may read and write it.
+model MailboxMember
+  key: string key
+  mailbox: string
+  account: string
+  role: string = "owner"
+  index account
+  index mailbox
+
+// A sealed object: an envelope (`env`) or a message (`msg`). (A bucket with presigned addresses
+// takes these over for large attachments; nothing above `objGet` changes.)
+model Obj
+  id: string key
+  mailbox: string = ""
+  kind: string
+  data: bytes
+  made: time = now
+  index mailbox
+
+// Mail that has arrived and that no device has written into the journal yet.
+model Waiting
+  msgId: string key
+  mailbox: string = ""
+  envId: string
+  size: number
+  at: time
+  taken: bool = false
+  index mailbox
+
+shape Redeemed
+  account: string
+  address: string
+  keyring: bytes?
+
+shape ArrivalSeen
+  msgId: string
+  envId: string
+  size: number
+  at: time
+
+extern server fn redeem(token: bytes, app: string, appPk: bytes): Redeemed at env("ID_BACKEND")
+
+fn mailDomain(): string = env("MAIL_DOMAIN") == "" ? "os.email" : env("MAIL_DOMAIN")
+
+fn operatorPk(): bytes
+  let k = unb64u(env("OPERATOR_PK")) else bytes.new(0)
+  if k.length != 32 fail("OPERATOR_PK is not set", {kind: "config"})?
+  return k
+
+// ---- Mail in: what apps/carrier hands over, sealed (it alone touches plaintext mail)
+
+shape Arrival
+  mailbox: string
+  addr: string
+  account: string
+  envId: string
+  env: bytes
+  msgId: string
+  msg: bytes
+  size: number
+  at: number
+  // H(account ‖ sender's address): who it came from, by hash only (send.mote, `Known`).
+  from: string
+  // Previews sealed to the members' devices: {device, sealed} (PROTOCOL §7.5).
+  previews: json[]
+
+shape PreviewKey
+  device: string
+  pk: bytes
+
+// A device's preview key (PROTOCOL §7.5), by Mote's push device id.
+model NotifyKey
+  key: string key
+  account: string
+  device: string
+  pk: bytes
+  index account
+
+server fn registerNotify(device: string, pk: bytes): bool requires signedIn limit 30 per hour
+  let m = me()?
+  if pk.length != 32 fail("That is not well formed.", {kind: "invalid"})?
+  if !notify.devices(m.user)?.some(d => d.id == device) fail("That device isn't signed up for notifications.", {kind: "invalid"})?
+  NotifyKey.del({key: `${m.account}/${device}`}) else 0
+  NotifyKey.add({key: `${m.account}/${device}`, account: m.account, device, pk})?
+  return true
+
+// The preview keys of every device of every member of a mailbox.
+server fn notifyKeysOf(mailbox: string): PreviewKey[] requires peer
+  let out: PreviewKey[] = []
+  for mm in MailboxMember.find({mailbox})?
+    for k in NotifyKey.find({account: mm.account})?
+      out.push({device: k.device, pk: k.pk})
+  return out
+
+// Tells a mailbox's members' devices: each its own sealed preview where there is one, else
+// nothing of it.
+fn tellArrival(mailbox: string, previews: json[]): bool
+  for mm in MailboxMember.find({mailbox})?
+    let m = Member.get(mm.account)?
+    if m != none
+      let theirs: json[] = []
+      for p in previews
+        if NotifyKey.get(`${mm.account}/${p.device}`)? != none
+          theirs.push(p)
+      if theirs.length == 0
+        notify.send(m?.user ?? "", {title: "New mail", body: "", url: "/"}, {tag: "mail", data: {sealed: ""}}) else 0
+      for p in theirs
+        notify.send(m?.user ?? "", {title: "New mail", body: "", url: "/"}, {tag: "mail", only: [`${p.device}`], data: {sealed: `${p.sealed}`}}) else 0
+  return true
+
+// The mailbox row for an address's mailbox, made if this is the first that is heard of it.
+fn mailboxRow(id: string, addr: string): Mailbox
+  let found = Mailbox.get(id)?
+  if found != none return found ?? {id, addr, kind: "personal", made: now()}
+  Mailbox.add({id, addr}) else false
+  return Mailbox.get(id)? ?? {id, addr, kind: "personal", made: now()}
+
+// A sealed arrival from apps/carrier (signed with MOTE_PEER_SECRET): the two objects and a waiting
+// row, together. The carrier has just checked the mailbox's record in its owner's handle.
+server fn keepArrival(a: Arrival): bool requires peer
+  if a.mailbox.length != 26 fail("That is not well formed.", {kind: "invalid"})?
+  mailboxRow(a.mailbox, a.addr)?
+  if MailboxMember.find({mailbox: a.mailbox})?.length == 0 && a.account != ""
+    MailboxMember.add({key: `${a.mailbox}/${a.account}`, mailbox: a.mailbox, account: a.account}) else false
+  atomic
+    Obj.add({id: a.envId, mailbox: a.mailbox, kind: "env", data: a.env})?
+    Obj.add({id: a.msgId, mailbox: a.mailbox, kind: "msg", data: a.msg})?
+    Waiting.add({msgId: a.msgId, mailbox: a.mailbox, envId: a.envId, size: a.size, at: a.at})?
+    if a.from != ""
+      Known.add({hash: a.from}) else false
+  changed("arrivals", a.mailbox)
+  tellArrival(a.mailbox, a.previews) else false
+  return true
+
+// ---- Signing in (the first time on a device: the identity app's token)
+
+shape SignedIn
+  account: string
+  address: string
+  keyring: bytes
+
+// The handle of an address, checked under the operator's key (PROTOCOL §6.1).
+fn handleChecked(address: string): OsHandle
+  let hw: json = net.get(`${env("ID_BACKEND")}/v1/h/${osHandlePath(address)?.slice(2)}`) else err => none
+  if hw == none fail("That account's keys couldn't be found.", {kind: "invalid"})?
+  return osHandleCheck(osRecordFromWire(hw)?, [operatorPk()?])?
+
+server fn signInWith(token: bytes, appPk: bytes): SignedIn requires anyone limit 20 per minute by ip
+  let r = redeem(token, "mail", appPk)?
+  let h = handleChecked(r.address)?
+  if h.account != r.account fail("That account's keys couldn't be found.", {kind: "invalid"})?
+  let found = Member.get(r.account)?
+  let user = found?.user ?? ""
+  if found == none
+    user = auth.create()?.id
+    Member.add({account: r.account, user, address: r.address, keyring: r.keyring})?
+  else if r.keyring != none
+    Member.set(r.account, {keyring: r.keyring})?
+  // The personal mailbox, from the handle: its row and this account's membership.
+  mailboxRow(h.mailbox.id, h.mailbox.addr)?
+  if MailboxMember.get(`${h.mailbox.id}/${r.account}`)? == none
+    MailboxMember.add({key: `${h.mailbox.id}/${r.account}`, mailbox: h.mailbox.id, account: r.account}) else false
+  auth.signInAs(user, {second: true})?
+  return {account: r.account, address: r.address, keyring: r.keyring ?? bytes.new(0)}
+
+shape MailboxSeen
+  id: string
+  addr: string
+  kind: string
+  role: string
+
+// The mailboxes whoever is signed in is a member of.
+server fn myMailboxes(): MailboxSeen[] requires signedIn
+  let m = me()?
+  let out: MailboxSeen[] = []
+  for mm in MailboxMember.find({account: m.account})?
+    let b = Mailbox.get(mm.mailbox)?
+    if b != none
+      out.push({id: b?.id ?? "", addr: b?.addr ?? "", kind: b?.kind ?? "personal", role: mm.role})
+  return out
+
+fn me(): Member
+  let u = auth.me()?
+  let found = Member.find({user: u?.id ?? ""})?
+  if found.length != 1 fail("Sign in first.", {kind: "signin"})?
+  return found[0]
+
+// The signed-in account's membership of a mailbox, or a refusal.
+fn memberOf(mailbox: string): MailboxMember
+  let m = me()?
+  let mm = MailboxMember.get(`${mailbox}/${m.account}`)?
+  if mm == none fail("Not your mailbox.", {kind: "refused"})?
+  return mm ?? {key: "", mailbox, account: m.account, role: "owner"}
+
+// A mailbox's journal, by its id (PROTOCOL §7.2): only for a member of that mailbox.
+fn ownJournal(journal: string): MailboxMember
+  let m = me()?
+  for mm in MailboxMember.find({account: m.account})?
+    if b32(osMailboxJournalId(unb32(mm.mailbox)?)?) == journal return mm
+  fail("Not your journal.", {kind: "refused"})?
+  return {key: "", mailbox: "", account: m.account, role: ""}
+
+// ---- The journal (packages/journal/store.mote: head, entries, append)
+
+// Whose a journal is: a mailbox's, for its members.
+fn journalOwner(journal: string): bool
+  ownJournal(journal)?
+  return true
+
+// ---- Arrivals and objects
+
+// (Asked for one mailbox by id, so that `changed("arrivals", mailbox)` reaches its pages.)
+server live fn arrivals(mailbox: string): ArrivalSeen[] requires signedIn
+  memberOf(mailbox)?
+  return Waiting.find({mailbox, taken: false}, {order: "at", limit: 500})?.map(a => ({msgId: a.msgId, envId: a.envId, size: a.size, at: a.at}))
+
+// A device has written these into the mailbox's journal.
+server fn arrivalsTaken(mailbox: string, ids: string[]): number requires signedIn
+  memberOf(mailbox)?
+  let n = 0
+  for id in ids
+    n += Waiting.setAll({msgId: id, mailbox}, {taken: true})?
+  changed("arrivals", mailbox)
+  return n
+
+// An object of a mailbox the signed-in account is a member of.
+server fn objGet(id: string): bytes requires signedIn limit 600 per minute
+  let o = Obj.get(id)?
+  if o == none fail("No such object.", {kind: "invalid"})?
+  memberOf(o?.mailbox ?? "") else err => fail("No such object.", {kind: "invalid"})?
+  return o?.data ?? bytes.new(0)
+
+// ---- Pictures in letters (PLAN.md §7.5): fetched here, so the sender never learns the reader's
+// address. Only for someone signed in (not an open proxy), only from the open internet (`public`
+// refuses private and local addresses at every step), only pictures, 8 MB at most.
+server route GET "/img"(req) requires signedIn limit 600 per minute
+  let u = req.query("u") ?? ""
+  if !(u.startsWith("https://") || u.startsWith("http://")) return {status: 400}
+  let a = net.send("GET", u, {public: true, timeout: 8000, max: 8000000, bytes: true, headers: {accept: "image/*"}}) else err => none
+  if a == none || a?.status != 200 return {status: 502}
+  let type = `${a?.headers["content-type"] ?? ""}`.split(";")[0].trim().toLowerCase()
+  if !type.startsWith("image/") || type.includes("svg") return {status: 415}
+  return {status: 200, bytes: a?.bytes ?? bytes.new(0), headers: {"content-type": type, "cache-control": "private, max-age=86400", "x-content-type-options": "nosniff"}}
+
+// ---- This app's own sign-in after the first (PLAN.md §4.5): the page signs a challenge with
+// the account's own mail signing key (not a mailbox's), checked under the key in its handle. And what a device record
+// of this app needs: the account's passkeys' ids.
+
+extern server fn passkeyIdsOf(account: string): string[] at env("ID_BACKEND")
+
+model AppChallenge
+  hash: string key
+  account: string
+  until: time
+  used: bool = false
+  index until
+
+server fn appChallenge(account: string): bytes requires anyone limit 30 per minute by ip
+  let c = crypto.randomBytes(32)
+  AppChallenge.add({hash: crypto.hash(c.base64url())?, account, until: now() + 300000})?
+  return c
+
+server fn signInSigned(account: string, challenge: bytes, sig: bytes): string requires anyone limit 20 per minute by ip
+  let key = crypto.hash(challenge.base64url())?
+  let fresh = AppChallenge.setAll({hash: key, account, used: false, until: after(now())}, {used: true})? == 1
+  let m = Member.get(account)?
+  if !fresh || m == none fail("Couldn't sign in. Sign in with OS again.", {kind: "signin"})?
+  let h = handleChecked(m?.address ?? "") else err => none
+  let mail = (h?.apps ?? []).find(a => a.app == "mail")
+  if h == none || mail == none || h?.account != account || !crypto.ed25519.verify(mail?.sign ?? bytes.new(0), osidAppLoginMessage("mail", challenge)?, sig)? fail("Couldn't sign in. Sign in with OS again.", {kind: "signin"})?
+  auth.signInAs(m?.user ?? "", {second: true})?
+  return account
+
+server fn myPasskeys(): string[] requires signedIn
+  let m = me()?
+  return passkeyIdsOf(m.account)?
+
+server fn whoAmI(): string requires signedIn
+  return me()?.account

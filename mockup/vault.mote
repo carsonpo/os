@@ -1,0 +1,107 @@
+// vault.os.software: the RSPM vault. Its own sign-in and keys, separate from
+// the account.
+
+state items: Item[] = seedItems()
+state vq = ""
+state kind = "All"
+state reveal = false
+state tick = now()
+
+every 1000
+  tick = now()
+
+fn kindOf(k: string): string = k == "login" ? "Logins" : (k == "totp" ? "Codes" : (k == "env" ? "Env" : "Notes"))
+fn kindWord(k: string): string = k == "login" ? "Login" : (k == "totp" ? "Two-factor code" : (k == "env" ? "Environment" : "Note"))
+
+// A stand-in code that changes every 30 seconds; not real TOTP.
+fn code(secret: string, t: number): string
+  let w = Math.floor(t / 30000)
+  let n = secret.split("").reduce((a, c) => (a * 31 + c.charCodeAt(0) + w) % 1000000, 7)
+  let s = `${n}`.padStart(6, "0")
+  return `${s.slice(0, 3)} ${s.slice(3)}`
+
+component VaultView(open: string)
+  let it = items.find(x => x.id == open)
+  let list = items.filter(x => (kind == "All" || kindOf(x.kind) == kind) && (vq == "" || x.name.toLowerCase().includes(vq.toLowerCase())))
+  row flex=1 min-height=0
+    if !screen.phone || it == none
+      column width=(screen.phone ? "100%" : "320px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
+        tablet width=280
+        row flex-shrink=0 gap=6 align-items=center height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+          Search value=vq placeholder="Search vault"
+          Tool glyph="plus" label="New item" press={toast("New item")}
+          Tool glyph="lock" label="Lock" press={go("/unlock")}
+        row gap=14 padding="12px 16px 6px" overflow-x=auto
+          for k in ["All", "Logins", "Codes", "Notes", "Env"] key=k
+            button k type=button press={kind = k} padding=0 border=none background=transparent color=(kind == k ? "fg" : "dim") font=inherit font-size=13 font-weight=(kind == k ? 500 : 400) cursor=pointer white-space=nowrap
+        column flex=1 overflow-y=auto padding="6px 0"
+          for x in list key=x.id
+            VaultRow x=x
+        text "Separate from your OS account" font-size=12.5 color=dim padding="10px 16px 12px"
+    if !screen.phone || it != none
+      column flex=1 min-width=0 min-height=0
+        if it != none
+          ItemView x=it
+        else
+          Empty words="No item selected"
+
+component VaultRow(x: Item)
+  let on = route.path == `/vault/${x.id}`
+  link href=`/vault/${x.id}` text-decoration=none color=fg display=flex gap=10 align-items=center padding="9px 10px" margin="0 6px" border-radius=8 background=(on ? "card" : "transparent")
+    hover background=card
+    column flex=1 min-width=0 gap=1
+      text x.name font-size=14 white-space=nowrap overflow=hidden text-overflow=ellipsis
+      text (x.kind == "totp" ? code(x.secret, tick) : (x.user != "" ? x.user : kindWord(x.kind))) font-size=12.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis font-family=(x.kind == "totp" ? mono() : "inherit")
+
+component ItemView(x: Item)
+  let left = 30 - Math.floor(tick / 1000) % 30
+  column flex=1 min-height=0
+    row flex-shrink=0 align-items=center gap=2 height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+      if screen.phone
+        link href="/vault" aria-label="Back" color=fg display=flex padding=5 border-radius=7
+          icon "chevron-left" size=20 stroke-width=1.75
+      view flex=1
+      Tool glyph="share-2" label="Share" press={toast("Share link copied. It expires in 24 hours.")}
+      Tool glyph="pencil" label="Edit" press={toast("Edit")}
+      Tool glyph="trash-2" label="Delete" press={toast("Deleted")}
+    column flex=1 overflow-y=auto
+      column max-width=520 width=100% box-sizing=border-box margin="0 auto" padding="40px 28px 64px" gap=28
+        phone padding="24px 16px 40px"
+        column gap=4
+          text x.name font-size=22 font-weight=600 letter-spacing="-0.015em"
+          text `${kindWord(x.kind)} · changed ${x.updated}` font-size=13 color=dim
+        if x.kind == "totp"
+          column gap=12
+            row gap=14 align-items=baseline
+              text code(x.secret, tick) font-family=mono() font-size=34 font-weight=500 letter-spacing="0.04em" font-variant-numeric=tabular-nums line-height=1
+              text `${left}s` font-size=13 color=(left <= 5 ? "danger" : "dim") font-variant-numeric=tabular-nums
+              view flex=1
+              Button "Copy" press={toast("Copied")} variant="outline" size="sm"
+            view height=2 background=card
+              view height=2 background=(left <= 5 ? "danger" : "fg") width=`${left / 30 * 100}%` transition="width 1s linear"
+        column border-top="1px solid" border-color=line
+          if x.url != ""
+            VField label="Website" value=x.url secret=false
+          if x.user != ""
+            VField label=(x.kind == "totp" ? "Account" : "Username") value=x.user secret=false
+          if x.kind == "login"
+            VField label="Password" value=x.secret secret=true
+          for v in x.vars key=v[0]
+            VField label=v[0] value=v[1] secret=true
+          if x.note != ""
+            column gap=3 padding="12px 0" border-bottom="1px solid" border-color=line
+              text "Note" font-size=12.5 color=dim
+              text x.note font-size=14 line-height=1.55
+        if x.kind == "env"
+          text `rspm run --env ${x.name} -- npm start` font-family=mono() font-size=13 padding="10px 12px" border-radius=7 background=card
+        if x.kind == "totp"
+          text "Keeping this site's password in the same vault puts both factors behind one secret." font-size=13 color=dim line-height=1.5
+
+component VField(label: string, value: string, secret: bool)
+  row gap=6 align-items=center padding="10px 0" border-bottom="1px solid" border-color=line
+    column flex=1 min-width=0 gap=2
+      text label font-size=12.5 color=dim
+      text (secret && !reveal ? "••••••••••••" : value) font-family=(secret ? mono() : "inherit") font-size=14 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    if secret
+      Tool glyph=(reveal ? "eye-off" : "eye") label="Show" press={reveal = !reveal}
+    Tool glyph="copy" label="Copy" press={toast("Copied")}

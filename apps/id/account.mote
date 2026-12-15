@@ -1,0 +1,142 @@
+// The account page's back end (PLAN.md §4.6, PROTOCOL §6.5): the account's passkeys (up to five,
+// each named) and sessions; changing the password or the phrase (new kek, sign-in id and
+// sign-in key, and every slot's outer layer made again, with one passkey's touch); removing a
+// passkey (with another's touch); signing out everywhere.
+//
+// A cookie alone changes nothing here: each change carries passkey assertions over a fresh
+// challenge and the sign-in key's signatures of them (§3.4).
+
+shape PasskeyLine
+  id: bytes
+  name: string
+  salt: bytes
+  aaguid: string
+  backup: bool
+  made: time
+  last: time
+
+shape SessionLine
+  made: time
+  until: time
+  here: bool
+
+shape AccountSeen
+  address: string
+  account: string
+  passkeys: PasskeyLine[]
+  sessions: SessionLine[]
+  handle: json
+
+server fn myAccount(): AccountSeen requires signedIn
+  let a = mine()?
+  let me = auth.me()?
+  let s = auth.sessions(me?.id ?? "")?
+  return {address: a.address, account: a.id, passkeys: Passkey.find({account: a.id}, {order: "made"})?.map(p => ({id: bytes.base64url(p.cred)?, name: p.name, salt: p.prfSalt, aaguid: p.aaguid, backup: p.backup, made: p.made, last: p.last})), sessions: s.sessions.map(x => ({made: x.made, until: x.until, here: x.here})), handle: wireAt(osHandlePath(a.address)?)?}
+
+// Live revision string for the signed-in account: updates across tabs and devices without a
+// refresh (no bytes on the open line), and flips to "" when the server session has ended.
+server live fn myAccountTick(): string requires anyone
+  let u = auth.me() else none
+  if u == none return ""
+  let found = Account.find({user: u?.id ?? ""})?
+  if found.length != 1 return ""
+  let a = found[0]
+  let ps = Passkey.find({account: a.id}, {order: "made"})?
+  let s = auth.sessions(u?.id ?? "")?
+  return `${a.id}:${a.login}:${ps.map(p => `${p.cred}=${p.name}@${p.last}`).join(",")}:${s.sessions.length}`
+
+// A challenge for passkeys to answer: good once, for five minutes, for this account.
+server fn touchBegin(): bytes requires signedIn limit 20 per minute
+  let a = mine()?
+  return newChallenge(a.id, "touch", bytes.new(0))?
+
+// One passkey's answer to the challenge, checked, and the sign-in key's signature of it: the
+// passkey (its counter moved on), or a failure.
+fn touchedBy(a: Account, challenge: bytes, got: PasskeyGot, sig: bytes): Passkey
+  let found = Passkey.find({cred: got.id, account: a.id})?
+  if found.length != 1 fail("That isn't one of this account's passkeys.", {kind: "touch"})?
+  let p = found[0]
+  let checked = waCheckGet(got, challenge, p.cred, p.key, p.alg, p.counter)?
+  if checked == none fail("That passkey's answer didn't check out.", {kind: "touch"})?
+  let msg = osidLoginMessageOf(challenge, checked?.authenticator ?? bytes.new(0), checked?.clientDataHash ?? bytes.new(32))?
+  if !crypto.ed25519.verify(a.authPk, msg, sig)? fail("That isn't signed by this account's sign-in key.", {kind: "touch"})?
+  Passkey.set(p.cred, {counter: checked?.counter ?? 0, last: now()})?
+  return p
+
+shape NewWrap
+  cred: bytes
+  nonce: bytes
+  ct: bytes
+
+// Every passkey's slot as it is now, for the page to rewrap their outer layers: after one
+// passkey's answer to a `touch` challenge, signed by the sign-in key.
+server fn slotsAll(got: PasskeyGot, sig: bytes): Wrap[] requires signedIn limit 10 per hour
+  let a = mine()?
+  let row = spend(got.clientData, a.id, "touch")?
+  if row == none fail("That took too long. Start again.", {kind: "expired"})?
+  touchedBy(a, bytes.base64url(waChallengeOf(got.clientData))?, got, sig)?
+  return Passkey.find({account: a.id}, {order: "made"})?.map(p => ({cred: bytes.base64url(p.cred)?, nonce: p.wrapNonce, ct: p.wrapCt}))
+
+shape CredChange
+  loginId: string
+  authPk: bytes
+  // A new slot for every passkey of the account: the inner layer as it was, a new outer one.
+  wraps: NewWrap[]
+  // One passkey's answer to one challenge, signed by the old sign-in key; and the same
+  // transcript signed by the new key.
+  got: PasskeyGot
+  sig: bytes
+  newSig: bytes
+
+server fn credChange(c: CredChange): bool requires signedIn limit 10 per hour
+  let a = mine()?
+  let all = Passkey.find({account: a.id})?
+  if !loginIdOk(c.loginId) || c.authPk.length != 32 fail("That is not well formed.", {kind: "invalid"})?
+  let creds = all.map(p => p.cred).sort()
+  let given = c.wraps.map(w => w.cred.base64url()).sort()
+  if JSON.stringify(creds) != JSON.stringify(given) fail("Every passkey needs a new slot, once.", {kind: "invalid"})?
+  if c.wraps.some(w => w.nonce.length != 12 || w.ct.length != 76) fail("That is not well formed.", {kind: "invalid"})?
+  let row = spend(c.got.clientData, a.id, "touch")?
+  if row == none fail("That took too long. Start again.", {kind: "expired"})?
+  let challenge = bytes.base64url(waChallengeOf(c.got.clientData))?
+  touchedBy(a, challenge, c.got, c.sig)?
+  let auth1 = bytes.base64url(c.got.authenticator)?
+  let client1 = bytes.base64url(c.got.clientData)?
+  if !crypto.ed25519.verify(c.authPk, osidLoginMessage(challenge, auth1, client1)?, c.newSig)? fail("The new sign-in key didn't sign.", {kind: "invalid"})?
+  atomic
+    if Account.find({login: c.loginId})?.some(x => x.id != a.id) fail("That is not well formed.", {kind: "invalid"})?
+    if Passkey.find({account: a.id})?.length != all.length fail("Your passkeys changed meanwhile. Try again.", {kind: "invalid"})?
+    Account.set(a.id, {login: c.loginId, authPk: c.authPk})?
+    for w in c.wraps
+      Passkey.set(w.cred.base64url(), {wrapNonce: w.nonce, wrapCt: w.ct})?
+  log.info("credentials changed", {account: a.id})
+  return true
+
+// A passkey's name.
+server fn passkeyRename(cred: bytes, name: string): bool requires signedIn limit 30 per hour
+  let a = mine()?
+  let id = cred.base64url()
+  if Passkey.find({account: a.id, cred: id})?.length != 1 fail("That isn't one of this account's passkeys.", {kind: "invalid"})?
+  Passkey.set(id, {name: passkeyNameOk(name, 1)})?
+  return true
+
+// Removing a passkey takes another's touch; the last one can't go.
+server fn passkeyRemove(cred: bytes, got: PasskeyGot, sig: bytes): bool requires signedIn limit 10 per hour
+  let a = mine()?
+  let all = Passkey.find({account: a.id})?
+  let id = cred.base64url()
+  if all.length < 2 fail("Your only passkey can't be removed: add another first.", {kind: "limited"})?
+  if !all.some(p => p.cred == id) fail("That isn't one of this account's passkeys.", {kind: "invalid"})?
+  if got.id == id fail("Use another of your passkeys to remove this one.", {kind: "touch"})?
+  let row = spend(got.clientData, a.id, "touch")?
+  if row == none fail("That took too long. Start again.", {kind: "expired"})?
+  touchedBy(a, bytes.base64url(waChallengeOf(got.clientData))?, got, sig)?
+  Passkey.del(id)?
+  return true
+
+// Every session of this account ends, this one too. (The other apps' sessions end with a signed
+// call to each, when there are apps: PLAN.md §4.5.)
+server fn signOutEverywhere(): bool requires signedIn
+  let me = auth.me()?
+  auth.signOutAll(me?.id ?? "")?
+  return true

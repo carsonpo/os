@@ -1,0 +1,54 @@
+// OS, the UI mockup: every screen with invented data and nothing behind it.
+// Run: mote dev mockup/app.mote
+app "OS" "Mail, chat and a vault, end-to-end encrypted" accent=#111111 edges=cover
+use "./data.mote"
+use "./ui.mote"
+use "./home.mote"
+use "./id.mote"
+use "./mail.mote"
+use "./chat.mote"
+use "./vault.mote"
+use "./org.mote"
+
+route "/signin"
+  SignIn
+route "/signup"
+  SignUp
+route "/unlock"
+  Unlock
+route "/invite"
+  AcceptInvite
+route "/soon"
+  Soon
+route "/call/:id"
+  CallView id=id
+route "/mail/import"
+  Frame
+    ImportView
+route "/mail"
+  Frame
+    MailView open=""
+route "/mail/:id"
+  Frame
+    MailView open=id
+route "/chat"
+  Frame
+    ChatView open=""
+route "/chat/:id"
+  Frame
+    ChatView open=id
+route "/vault"
+  Frame
+    VaultView open=""
+route "/vault/:id"
+  Frame
+    VaultView open=id
+route "/org"
+  Frame
+    OrgView
+route "/account"
+  Frame
+    AccountView
+route "*"
+  Frame
+    Home

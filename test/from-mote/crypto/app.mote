@@ -1,0 +1,125 @@
+// `crypto`'s own cryptography against its vectors, three times over: on the page, in a worker
+// (an `off fn`), and on the back end (a `server fn`); and once more as `test` blocks
+// (`mote test tests/crypto/app.mote`). The checks themselves are checks.mote; the page is driven
+// by tests/crypto.real.mjs (`tests/all.sh real_crypto`). The vectors are the requester's own, from
+// RSPM's test/vectors (README.md).
+app "Crypto vectors"
+
+use "./checks.mote"
+
+data rspm: json from "./vectors/rspm.json"
+data argon: json from "./vectors/argon2id.json"
+data blake: json from "./vectors/blake2b.json"
+data sha3: json from "./vectors/sha3.json"
+data acvp: json from "./vectors/mlkem768-acvp.json"
+data go: json from "./vectors/mlkem768.json"
+
+// One check, by its number; `v` is the vectors it takes (none for the RFCs' own).
+fn check(which: number, v: json): string
+  if which == 0 return rfc7748()?
+  if which == 1 return rfc8032()?
+  if which == 2 return rfc9106()?
+  if which == 3 return aesGcm()?
+  if which == 4 return argonAll(v)?
+  if which == 5 return blakeAll(v)?
+  if which == 6 return sha3All(v)?
+  if which == 7 return mlkemAcvp(v)?
+  if which == 8 return mlkemGo(v)?
+  if which == 9 return rspmAll(v)?
+  if which == 10 return rspmWhole()?
+  return others()?
+
+// The same, in a worker.
+off fn checkAway(which: number, v: json): string = check(which, v)?
+
+// The same, on the back end, with the back end's own copy of the vectors.
+server fn checkBack(which: number): string requires anyone
+  return check(which, [none, none, none, none, argon, blake, sha3, acvp, go, rspm, none, none][which])?
+
+state lines: string[] = []
+state where = ""
+state took = 0
+
+// How long a proof of work of 18 bits takes here, eight of them: the longest, in ms.
+state powLongest = 0
+
+action run(place: string)
+  where = ""
+  lines = []
+  let began = now()
+  let vectors = [none, none, none, none, argon, blake, sha3, acvp, go, rspm, none, none]
+  for which in [...Array(12).keys()]
+    let said = ""
+    if place == "page"
+      said = check(which, vectors[which]) else err => `FAILED ${err}`
+    else if place == "worker"
+      said = checkAway(which, vectors[which]) else err => `FAILED ${err}`
+    else
+      said = checkBack(which) else err => `FAILED ${err}`
+    lines.push(said)
+  took = now() - began
+  where = place
+
+// A key the browser keeps (`crypto.aes.key`): kept with `db.set`, read back, and still the key;
+// what a `persist` state or a call to the back end would write of it.
+state heldSays = ""
+state keptKey: json = none persist
+
+action held
+  heldSays = ""
+  let raw = bytes.hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+  let nonce = bytes.hex("cafebabefacedbaddecaf888")?
+  let key = crypto.aes.key(raw)?
+  db.set("vault-key", key)?
+  let back = db.get("vault-key")?
+  let same = crypto.aes.seal(back, nonce, "x")?.hex() == crypto.aes.seal(raw, nonce, "x")?.hex()
+  keptKey = key
+  heldSays = `read back from db and seals the same: ${same}; as JSON: ${JSON.stringify(back)}`
+
+action timePow
+  powLongest = 0
+  let longest = 0
+  for n in [...Array(8).keys()]
+    let began = now()
+    crypto.pow(`a request ${n}`, {bits: 18})?
+    longest = Math.max(longest, now() - began)
+  powLongest = longest
+
+column gap=8 padding=16
+  row gap=8
+    button "Page" press={run("page")}
+    button "Worker" press={run("worker")}
+    button "Back end" press={run("back")}
+    button "Pow" press=timePow
+    button "Held" press=held
+  text `done: ${where}` id="done"
+  text `${took} ms` id="took"
+  text `${powLongest}` id="pow"
+  text heldSays id="held"
+  for line, i in lines key=i
+    text line class="line"
+  text `${failure(run) ?? ""}${failure(timePow) ?? ""}${failure(held) ?? ""}` id="failure"
+
+test "the RFCs' own vectors, on the back end"
+  trusted
+    expect rfc7748()?.startsWith("RFC 7748")
+    expect rfc8032()?.startsWith("RFC 8032")
+    expect rfc9106()? == "RFC 9106: 5.3"
+    expect aesGcm()?.startsWith("AES-256-GCM")
+
+test "argon2id.json, blake2b.json and sha3.json"
+  trusted
+    expect argonAll(argon)? == "argon2id.json: 368 cases, 1 at m = 65536, t = 3, p = 1"
+    expect blakeAll(blake)? == "blake2b.json: 434 cases, 218 with a key"
+    expect sha3All(sha3)? == "sha3.json: 401 lengths of each of the four, 78 SHAKE lengths"
+
+test "mlkem768-acvp.json and mlkem768.json"
+  trusted
+    expect mlkemAcvp(acvp)? == "mlkem768-acvp.json: 25 keyGen, 25 encapsulation, 10 decapsulation, 20 key checks (10 refused)"
+    expect mlkemGo(go)? == "mlkem768.json: 2000 keygen, 1000 honest (2000 tampered), 150 random ciphertexts, 200 keys out of range refused"
+
+test "rspm.json, and RSPM's blocks, shares and proof of work"
+  trusted
+    expect rspmAll(rspm)?.startsWith("rspm.json: 4 Account Keys, 5 salts, 3 subkeys")
+    expect rspmWhole()?.startsWith("RSPM v1: a block sealed")
+    expect others()?.startsWith("and: random bytes")

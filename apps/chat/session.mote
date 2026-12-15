@@ -1,0 +1,188 @@
+// Chat's session (PLAN.md §24.5.7; PROTOCOL §4, §7.1): chat opens with the account, through the
+// identity app's hand-off of AK_chat, one touch from this device's record, or a kept session
+// (packages/session/appsignin.mote). Its conversations are one journal of the account's, sealed
+// under AK_chat (packages/journal/follow.mote). The OpenRouter key is typed once and kept on this
+// device sealed under a key of this device's, so it survives a lock and opens with the app.
+// Keys live in plain state while unlocked and go on lock; never in `persist`, `store`, a log or
+// a URL.
+
+data idOrigins: json from "./id-origins.json"
+data apiOrigins: json from "./openrouter-origins.json"
+
+fn local(): bool = route.url.startsWith("http://localhost:")
+
+// For packages/session/appsignin.mote.
+fn appName(): string = "chat"
+fn appIdOrigin(): string = local() ? `${idOrigins.development}` : `${idOrigins.production}`
+fn appRpId(): string = local() ? "localhost" : "os.software"
+
+// The model API: OpenRouter, or its stand-in in development.
+fn apiBase(): string = local() ? `${apiOrigins.development}` : `${apiOrigins.production}`
+
+// ---- What is open now. All of it goes on lock.
+state cAk: bytes? = none
+state cAccount = ""
+state cAddress = ""
+// The OpenRouter key, opened (or "" when there is none).
+state apiKey = ""
+state cSaid = ""
+state lastActive = now()
+
+fn unlocked(): bool = cAk != none
+
+// ---- The journal (packages/journal/follow.mote)
+
+fn journalId(): bytes = osNamedJournalId("chat", unb32(cAccount)?, "chat")?
+fn journalSealKey(): bytes = osJournalKey(cAk ?? bytes.new(32), journalId()?)?
+fn journalOn(): bool = cAk != none
+fn cachePath(): string = `chat/${cAccount}.chat`
+fn cacheKey(): bytes = osCacheKey(cAk ?? bytes.new(32), unb32(journalDeviceId()?)?)?
+
+watch journalHead
+  if unlocked()
+    syncChat()
+
+// The journal read, then the cache rewritten.
+action syncChat
+  if !unlocked() || journalSyncing return
+  journalSync()
+  if journalNeedAuth
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      journalSync()
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+
+watch journalTrouble
+  if journalTrouble != ""
+    cSaid = journalTrouble
+
+watch screen.visible
+  if screen.visible && unlocked()
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      syncChat()
+
+watch net.online
+  if net.online && unlocked()
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      syncChat()
+
+// ---- Opening, however the key came
+
+watch appArrived
+  if appArrived != none && !unlocked()
+    openChat(appArrived?.ak ?? bytes.new(32), appArrived?.account ?? "", appArrived?.address ?? "")
+
+// Effective OpenRouter key: ID OS global encrypted key takes priority, falling back to local override.
+fn effectiveOrKey(): string = sharedOpenRouterKey != "" ? sharedOpenRouterKey : apiKey
+fn hasWebSearchKey(): bool = sharedExaKey != "" || sharedFirecrawlKey != ""
+fn aaIndexUrl(): string = `${appIdOrigin()}/v1/aa-index`
+
+action openChat(ak: bytes, account: string, address: string)
+  cAk = ak
+  cAccount = account
+  cAddress = address
+  lastActive = now()
+  appKeep(ak, account, address)
+  appEnsureSession(none)
+  loadSharedSecrets(ak, account)
+  apiKey = keyHere() else ""
+  let synced = syncedKey() else none
+  if apiKey == "" && synced != none
+    apiKey = keySynced() else ""
+  keySyncOn = synced != none
+  let c = journalCacheLoad(cachePath(), cacheKey()?) else none
+  journalBegin(journalId()?, c)
+  syncChat()
+  loadModels()
+  if route.path == "/"
+    go("/c")
+
+// (One task takes the identity app's answer out of the address, whatever else is there.)
+task readFragment
+  let f = route.takeFragment()
+  if f.startsWith("take1.")
+    appArrive(f)
+
+every 15000
+  if unlocked()
+    keepTouch("chat")
+
+action lock
+  appLocked()
+  clearSharedSecrets()
+  journalEnd()
+  cAk = none
+  cAccount = ""
+  cAddress = ""
+  apiKey = ""
+  keySyncOn = false
+  go("/")
+
+// ---- The OpenRouter key
+
+// This device's key for its own secrets (PROTOCOL §5: HKDF(AK_chat, "device-secret/" ‖ device)).
+fn deviceSecretKey(): bytes = osUnder(cAk ?? bytes.new(32), "device-secret", unb32(journalDeviceId()?)?)?
+fn keyAad(): bytes = bytes("os/v1/chat/api-key")
+
+fn keyHere(): string
+  let kept: json = db.get("chat-api-key") else none
+  if kept == none return ""
+  let plain = crypto.aes.open(deviceSecretKey()?, bytes.base64url(`${kept.nonce}`)?, bytes.base64url(`${kept.ct}`)?, {aad: keyAad()}) else none
+  return plain == none ? "" : plain?.text() ?? ""
+
+// The key kept for the account's other devices, if it is: sealed under osUnder(AK_chat, "secret",
+// account), the back end holding only the bytes.
+fn syncedSealKey(): bytes = osUnder(cAk ?? bytes.new(32), "secret", unb32(cAccount)?)?
+
+fn keySynced(): string
+  let sealed = syncedKey() else none
+  if sealed == none return ""
+  let s = sealed ?? bytes.new(0)
+  let plain = crypto.aes.open(syncedSealKey()?, s.slice(0, 12), s.slice(12), {aad: keyAad()}) else none
+  if plain == none return ""
+  let text = plain?.text() ?? ""
+  keyKeepHere(text)?
+  return text
+
+fn keyKeepHere(key: string): bool
+  let nonce = crypto.randomBytes(12)
+  let ct = crypto.aes.seal(deviceSecretKey()?, nonce, bytes(key), {aad: keyAad()})?
+  // (A ciphertext under this device's key: said so to Mote's key-bytes check, H460.)
+  db.set("chat-api-key", crypto.reveal({nonce: nonce.base64url(), ct: ct.base64url()}))?
+  return true
+
+state keyTyped = ""
+state keySyncOn = false
+
+action saveKey
+  let k = keyTyped.trim()
+  if k == "" fail("Paste your OpenRouter key.")?
+  keyKeepHere(k)?
+  apiKey = k
+  keyTyped = ""
+  if keySyncOn
+    syncKeyUp()
+
+// "Use this key on my other devices", turned on or off.
+watch keySyncOn
+  if unlocked() && apiKey != ""
+    if keySyncOn
+      syncKeyUp()
+    else
+      syncedKeyDrop() else false
+
+action syncKeyUp
+  if apiKey == "" return
+  let nonce = crypto.randomBytes(12)
+  let ct = crypto.aes.seal(syncedSealKey()?, nonce, bytes(apiKey), {aad: keyAad()})?
+  syncedKeyPut(crypto.reveal(bytes.join([nonce, ct])))?
+
+action forgetKey
+  db.del("chat-api-key") else false
+  syncedKeyDrop() else false
+  apiKey = ""
+  keySyncOn = false
+
+fn keyShown(): string = apiKey == "" ? "None" : `…${apiKey.slice(-4)}`

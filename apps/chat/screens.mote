@@ -1,0 +1,359 @@
+// Chat's screens (PLAN.md §24.5.7 + NEXT_UP_PLAN §9.2): built on Mote's AI/Chat kit, the
+// shared OsRail, global ID OS keys, and the shared OpenRouter Explorer & Provider Switcher.
+
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("settings"), icon("copy"), icon("refresh-cw"), icon("pencil"), icon("pin"), icon("pin-off"), icon("trash-2"), icon("square"), icon("arrow-up"), icon("chevron-left"), icon("chevron-right"), icon("star"), icon("key-round"), icon("globe"), icon("folder"), icon("sliders-horizontal"), icon("sparkles"), icon("paperclip"), icon("x")]
+state glyphsNamed: string[] = glyphs()
+
+fn openConvId(): string = route.path.startsWith("/c/") ? route.path.slice(3) : ""
+
+// ---- The door
+
+component Door
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box
+    phone justify-content=flex-start padding="56px 20px 24px"
+    column width=340 max-width=100% gap=22
+      text "Chat" font-weight=600 font-size=20 letter-spacing="-0.02em"
+      if !appDeviceRead
+        text ""
+      else if appDevice != none
+        column gap=6
+          text "Locked" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          text `${appDevice?.address ?? ""}. This device opens chat with a passkey.` font-size=14 color=dim line-height=1.5
+        Button "Unlock with passkey" press=appUnlock width=100% size="lg"
+        row gap=8
+          Button "Sign in with OS instead" press=appSignInWithOs variant="ghost" size="sm"
+          Button "Forget this device" press=appForget variant="ghost" size="sm"
+      else
+        column gap=6
+          text "Chat with any model" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          text "Opens with your OS account. Your conversations are encrypted so only your devices can read them; your OpenRouter key stays on your devices." font-size=14 color=dim line-height=1.5
+        Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      text `${cSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13.5 color=danger line-height=1.5 id="said"
+
+// ---- The list beside the conversation
+
+state cq = ""
+state activeFolder = ""
+state orExplorerOpen = false
+state folderInput = ""
+state folderEditing = false
+
+component Chats
+  let open = openConvId()
+  let conv = convOf(open)
+  let currentModel = conv == none ? defaultModel() : `${conv.model}`
+  row height=100dvh min-height=0
+    OsRail active="chat"
+    ChatKeys
+    if !screen.phone || open == ""
+      column width=(screen.phone ? "100%" : "300px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
+        row flex-shrink=0 gap=6 align-items=center height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+          Search value=cq placeholder="Search chats" fieldId="search"
+          IconBtn glyph="plus" label="New chat" press={go("/c")}
+          IconBtn glyph="settings" label="Settings" press={go("/settings")}
+          IconBtn glyph="lock" label="Lock" press=lock
+        if appSessionStatus == "expired"
+          row gap=8 align-items=center padding="8px 12px" background=card border-bottom="1px solid" border-color=line font-size=12.5
+            text "Session timed out." color=warn flex=1
+            Button "Reconnect" press=appSignInWithOs variant="outline" size="xs"
+        else if appSessionStatus == "offline" || journalStatus == "offline"
+          row gap=8 align-items=center padding="8px 12px" background=card border-bottom="1px solid" border-color=line font-size=12.5
+            text "Offline · showing cached chats" color=dim flex=1
+        if foldersAll().length > 0
+          row gap=6 padding="8px 12px 4px" overflow-x=auto flex-shrink=0
+            Button "All" press={activeFolder = ""} variant=(activeFolder == "" ? "default" : "ghost") size="xs"
+            for f in foldersAll() key=f
+              Button f press={activeFolder = f} variant=(activeFolder == f ? "default" : "ghost") size="xs"
+        column flex=1 overflow-y=auto padding="6px 0" id="convs"
+          if convsAll().length == 0
+            text (journalSyncing || (!journalSyncedOnce && appSessionStatus != "offline") ? "Loading chats…" : "No conversations yet.") color=dim font-size=13.5 padding="24px 16px"
+          for c in convsInFolder(cq, activeFolder) key=c.id
+            ConvRow c=c here=(c.id == open)
+        row gap=8 align-items=center padding="10px 16px 12px" border-top="1px solid" border-color=line
+          text cAddress font-size=12.5 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+          if sharedOpenRouterKey != ""
+            Badge "ID Key" variant="outline"
+    if !screen.phone || open != ""
+      column flex=1 min-width=0 min-height=0
+        if open != "" && conv == none
+          OsEmpty words="That conversation isn't here."
+        else
+          Conversation conv=conv
+    OpenRouterExplorer open=orExplorerOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=currentModel config=effectiveOrConfig() title="Choose Model & Providers" select=modelPicked saveConfig=saveLocalOrConfig
+
+component ConvRow(c: json, here: bool)
+  a href=`/c/${c.id}` display=flex gap=8 align-items=center padding="9px 16px" text-decoration=none color=fg background=(here ? "card" : "transparent") font-size=14
+    hover background=card
+    if c.pinned
+      icon "pin" size=12 color=dim flex-shrink=0
+    column flex=1 min-width=0 gap=1
+      text `${c.title}` white-space=nowrap overflow=hidden text-overflow=ellipsis
+      if `${c.folder ?? ""}` != ""
+        text `${c.folder}` font-size=11.5 color=dim
+
+// ---- One conversation (Mote kit chat & AI components)
+
+state renamingTitle = ""
+state renaming = false
+state atEnd = true
+
+fn starterPrompts(): string[] = [
+  "Compare two architectures and trade-offs for a system I'm designing",
+  "Debug a tricky race condition or performance bottleneck",
+  "Summarize the latest research on a topic with sources",
+  "Review a piece of code for subtle edge cases"
+]
+
+action useStarter(p: string)
+  draft = p
+
+component Conversation(conv: json)
+  let cid = conv == none ? "" : `${conv.id}`
+  let path = pathOf(conv, picked)
+  let lastU = latestUsageOf(conv, path)
+  column flex=1 min-height=0
+    row flex-shrink=0 gap=8 align-items=center height=52 box-sizing=border-box padding="0 12px" border-bottom="1px solid" border-color=line
+      if screen.phone
+        IconBtn glyph="chevron-left" label="Back" press={go("/c")}
+      if conv == none
+        text "New conversation" font-weight=600 font-size=14.5 flex=1
+      else if renaming
+        view flex=1
+          OsField value=renamingTitle placeholder="Title"
+        Button "Save" press={renameConv(cid, renamingTitle); renaming = false} variant="outline" size="sm"
+      else
+        text `${conv.title}` font-weight=600 font-size=14.5 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis id="title" press={renamingTitle = `${conv.title}`; renaming = true}
+      if conv != none
+        if lastU != none
+          text `${Math.round((Number(lastU.prompt ?? 0) + Number(lastU.completion ?? 0)) / 1000)}k tok${Number(lastU.cached ?? 0) > 0 ? ` · ${Math.round(Number(lastU.cached) * 100 / Math.max(1, Number(lastU.prompt)))}% cached` : ""}` font-size=12 color=dim font-variant-numeric=tabular-nums
+        text costWords(costOf(conv)) font-size=12.5 color=dim font-variant-numeric=tabular-nums id="cost"
+        IconBtn glyph="folder" label="Set folder" press={folderInput = `${conv.folder ?? ""}`; folderEditing = !folderEditing}
+        IconBtn glyph=(conv.pinned ? "pin-off" : "pin") label=(conv.pinned ? "Unpin" : "Pin") press={pinConv(cid, !conv.pinned)}
+        IconBtn glyph="trash-2" label="Delete" press={deleteConv(cid)}
+    if folderEditing && conv != none
+      row gap=8 align-items=center padding="8px 14px" background=card border-bottom="1px solid" border-color=line
+        text "Folder:" font-size=12.5 color=dim
+        view width=200
+          OsField value=folderInput placeholder="e.g. Research"
+        Button "Save" press={setConvFolder(cid, folderInput); folderEditing = false} variant="outline" size="xs"
+        Button "Cancel" press={folderEditing = false} variant="ghost" size="xs"
+    view flex=1 min-height=0 id="messages"
+      Chat stuck=atEnd
+        column width="min(760px, 100%)" margin="0 auto" gap=24
+          if conv == none
+            column gap=18 padding="44px 0 12px" align-items=center
+              if effectiveOrKey() == ""
+                column gap=10 align-items=center max-width=420 text-align=center
+                  text "Connect OpenRouter to start chatting" font-size=16 font-weight=600
+                  text "Set your global OpenRouter key once in ID OS (AI & Keys) so Chat, Code, Climb, and Mail share it end-to-end encrypted." font-size=13.5 color=dim line-height=1.5
+                  row gap=8
+                    a "Open ID OS · AI & Keys" href=`${appIdOrigin()}/integrations` padding="7px 14px" border-radius=7 background=fg color=bg text-decoration=none font-size=13.5 font-weight=500
+                    Button "Local Settings" press={go("/settings")} variant="outline" size="sm"
+              else
+                column gap=6 align-items=center
+                  text "Ask anything." font-size=18 font-weight=600 letter-spacing="-0.015em"
+                  text `Using ${defaultModel()} · click model below to compare IQ, providers & workload cost` font-size=12.5 color=dim
+                Suggestions
+                  for s in starterPrompts() key=s
+                    Suggestion suggestion=s press=useStarter
+          for m in path key=m.id
+            MessageScrollerItem messageId=`${m.id}` scrollAnchor=(m.role == "user")
+              Turn conv=conv m=m
+          if streaming && streamConv == cid && (path.length == 0 || path[path.length - 1].id == streamParent)
+            MessageScrollerItem messageId="streaming"
+              Message from="assistant"
+                MessageContent
+                  MessageHeader
+                    text streamModel
+                  if searchingWeb
+                    text "Searching the web…" font-size=12.5 color=dim
+                  if streamReasoning != ""
+                    Reasoning isStreaming=(streamText == "") defaultOpen=true
+                      ReasoningTrigger isStreaming=(streamText == "") duration=streamReasonSec
+                      ReasoningContent text=streamReasoning streaming=(streamText == "")
+                  if streamSources.length > 0
+                    Sources defaultOpen=false
+                      SourcesTrigger count=streamSources.length
+                      SourcesContent
+                        for src in streamSources key=src.url
+                          Source href=`${src.url}` title=`${src.title}`
+                  view id="streaming"
+                    MessageResponse text=streamText streaming=true
+    Composer conv=conv
+    text `${cSaid}${failure(send) ?? ""}${failure(retry) ?? ""}${failure(editSave) ?? ""}` font-size=13 color=danger padding="0 20px 10px" text-align=center id="said"
+
+component Turn(conv: json, m: json)
+  let cid = `${conv.id}`
+  let sibs = kidsOf(conv, `${m.parent}`)
+  let i = sibs.findIndex(x => x.id == m.id)
+  let sources: json[] = m.sources ?? []
+  let files: json[] = m.files ?? []
+  view class=`msg ${m.role}`
+    Message from=(m.role == "user" ? "user" : "assistant")
+      MessageContent
+        if m.role == "assistant"
+          MessageHeader
+            row gap=8 align-items=center
+              text `${m.model}`
+              if m.usage != none && Number(m.usage.cost ?? 0) > 0
+                text costWords(Number(m.usage.cost)) font-size=11.5 color=dim
+        if editingId == m.id
+          column gap=8 width=100%
+            textarea value=editText rows=4 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=transparent color=fg font=inherit font-size=14 resize=vertical
+            row gap=8 justify-content=flex-end
+              Button "Cancel" press={editingId = ""} variant="ghost" size="sm"
+              Button "Send" press={editSave(cid, m)} size="sm"
+        else if m.role == "user"
+          column gap=6 align-items=flex-end
+            if files.length > 0
+              Attachments variant="inline"
+                for f in files key=f.id
+                  Attachment data=f variant="inline"
+            Bubble align="end" variant="muted"
+              BubbleContent
+                text `${m.text}` white-space=pre-wrap
+        else
+          if `${m.reasoning ?? ""}` != ""
+            Reasoning isStreaming=false defaultOpen=false
+              ReasoningTrigger isStreaming=false
+              ReasoningContent text=`${m.reasoning}`
+          if sources.length > 0
+            Sources defaultOpen=false
+              SourcesTrigger count=sources.length
+              SourcesContent
+                for src in sources key=src.url
+                  Source href=`${src.url}` title=`${src.title}`
+          MessageResponse text=`${m.text}`
+        MessageToolbar
+          row align-items=center gap=0 role=group aria-label="Versions"
+            if sibs.length > 1
+              ChatIconButton label="Previous" press={pickAt(`${m.parent}`, Math.max(0, i - 1))}
+                icon "chevron-left" size=14
+              view class="branch"
+                MessageBranchPage branch=i count=sibs.length
+              ChatIconButton label="Next" press={pickAt(`${m.parent}`, Math.min(sibs.length - 1, i + 1))}
+                icon "chevron-right" size=14
+          MessageActions
+            MessageAction tooltip="Copy" press={copyText(`${m.text}`)}
+              icon "copy" size=14
+            if m.role == "assistant"
+              MessageAction tooltip="Retry" label="Retry" press={retry(cid, m)}
+                icon "refresh-cw" size=14
+            else
+              MessageAction tooltip="Edit" label="Edit" press={editText = `${m.text}`; editingId = `${m.id}`}
+                icon "pencil" size=14
+
+action modelPicked(id: string)
+  let c = convOf(openConvId())
+  if c == none
+    setDefaults(id, defaultSystem())
+  else
+    setConvModel(`${c.id}`, id)
+
+action prompted(p: {text: string, files: {id: string, name: string, type: string, url: string?, size: number?}[]})
+  pendingFiles = p.files
+  draft = p.text
+  send()
+
+component Composer(conv: json)
+  let current = conv == none ? defaultModel() : `${conv.model}`
+  let hasPinned = ((effectiveOrConfig().providerRules ?? {})[current]?.only ?? []).length > 0
+  column flex-shrink=0 padding="8px 20px 14px"
+    view width="min(760px, 100%)" margin="0 auto" id="composer"
+      PromptInput value=draft status=(streaming ? "streaming" : "ready") placeholder="Message (attach images, or toggle web search)…" submit=prompted
+        PromptInputFooter
+          PromptInputTools
+            Button (current.includes("/") ? current.split("/")[1] : current) press={orExplorerOpen = true} variant="outline" size="xs" title=`${current} — open model & provider explorer`
+              icon "sparkles" size=13
+              if hasPinned
+                text "· pinned" font-size=11 color=ok
+            select value=effortMode height=26 padding="0 6px" border="1px solid" border-color=line border-radius=6 background=transparent color=dim font=inherit font-size=12 title="Reasoning effort"
+              option "Think: Auto" value="auto"
+              option "Think: Low" value="low"
+              option "Think: Med" value="medium"
+              option "Think: High" value="high"
+            if hasWebSearchKey()
+              Button "Web" press={webSearchOn = !webSearchOn} variant=(webSearchOn ? "default" : "ghost") size="xs" title="Ground answer with Firecrawl / Exa.ai search"
+                icon "globe" size=13
+          PromptInputSubmit status=(streaming ? "streaming" : "ready") press=stop
+
+// ---- The keys (only while no field has them)
+
+state helpOpen = false
+
+component ChatKeys
+  if unlocked()
+    shortcut "c" go("/c")
+    shortcut "/" focusSearch
+    shortcut "j" stepConv(1)
+    shortcut "k" stepConv(-1)
+    shortcut "escape" stop
+    shortcut "shift+?" {helpOpen = !helpOpen}
+  dialog open=helpOpen padding=20 border="1px solid" border-color=line border-radius=10 background=bg color=fg
+    column gap=8 font-size=13.5
+      text "Keys" font-weight=600
+      text "c  new conversation"
+      text "/  search"
+      text "j / k  next and previous conversation"
+      text "⌘↵  send"
+      text "Esc  stop the answer"
+      Button "Close" press={helpOpen = false} variant="ghost" size="sm"
+
+action focusSearch
+  focus("search")
+
+action copyText(t: string)
+  clipboard.put(t)?
+
+action stepConv(d: number)
+  let list = convsInFolder(cq, activeFolder)
+  if list.length == 0 return
+  let i = list.findIndex(c => c.id == openConvId())
+  let next = Math.max(0, Math.min(list.length - 1, i < 0 ? 0 : i + d))
+  go(`/c/${list[next].id}`)
+
+// ---- Settings
+
+state sysDraft = ""
+state settingsExplorerOpen = false
+
+action pickDefaultModel(id: string)
+  setDefaults(id, defaultSystem())
+
+component Settings
+  row height=100dvh min-height=0 background=bg color=fg
+    OsRail active="chat"
+    column flex=1 min-width=0 min-height=0
+      PaneHead title="Settings" back="/c"
+      Page width=620
+        Section title="Global AI Keys (ID OS)" note="Set OpenRouter, Firecrawl, and Exa.ai keys once in ID OS so every OS app uses them end-to-end encrypted."
+          SetRow glyph="key-round"
+            Two title=(sharedOpenRouterKey != "" ? "OpenRouter connected via ID OS" : "No global OpenRouter key in ID OS yet") sub=(hasWebSearchKey() ? "Web search enabled (Firecrawl / Exa.ai)" : "Add Firecrawl or Exa.ai in ID OS to enable web search")
+            a "Manage in ID OS" href=`${appIdOrigin()}/integrations` color=fg font-size=13 font-weight=500 text-decoration=none padding="6px 10px" border="1px solid" border-color=line border-radius=7
+        Section title="Local OpenRouter key override" note="Optional: override the ID OS key on this device only. OS servers never see keys, prompts, or answers."
+          SetRow glyph="key-round"
+            Two title=`Local key: ${keyShown()}` sub="Kept on this device, encrypted with your chat key"
+            if apiKey != ""
+              Button "Forget" press=forgetKey variant="ghost" size="sm"
+          column gap=10 padding="12px 0"
+            OsField value=keyTyped type="password" placeholder="sk-or-…"
+            Checkbox "Use this key on my other devices" checked=keySyncOn
+            row
+              Button "Save key" press=saveKey variant="outline" size="sm" id="save-key"
+            text (failure(saveKey) ?? failure(syncKeyUp) ?? "") font-size=13 color=danger
+        Section title="New conversations" note="The default model, provider rules, and instructions for new conversations."
+          column gap=10 padding="12px 0"
+            row gap=10 align-items=center
+              text defaultModel() font-family=mono() font-size=13 flex=1
+              Button "Explore Models & Providers" press={settingsExplorerOpen = true} variant="outline" size="sm"
+            textarea value=sysDraft placeholder=(defaultSystem() == "" ? "Instructions for every new conversation (optional)" : defaultSystem()) rows=4 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=transparent color=fg font=inherit font-size=14 resize=vertical
+            row
+              Button "Save" press={setDefaults(defaultModel(), sysDraft)} variant="outline" size="sm"
+        Section title="This device"
+          SetRow glyph="lock"
+            Two title=(appDevice != none ? "Opens with a passkey" : "Unlock with a passkey here") sub="One touch instead of signing in with OS"
+            if appDevice == none
+              Button "Turn on" press=appTrust variant="outline" size="sm"
+            else
+              Button "Forget" press=appForget variant="ghost" size="sm"
+  OpenRouterExplorer open=settingsExplorerOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=defaultModel() config=effectiveOrConfig() title="Default Chat Model & Providers" select=pickDefaultModel saveConfig=saveLocalOrConfig

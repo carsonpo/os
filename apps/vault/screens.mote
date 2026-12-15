@@ -1,0 +1,361 @@
+// The vault's screens: the door (unlock, open with credentials, create), the list, an item, the
+// editor, and settings. The look is packages/ui (PLAN.md §12); the layout follows
+// mockup/vault.mote.
+
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("settings"), icon("share-2"), icon("pencil"), icon("trash-2"), icon("eye"), icon("eye-off"), icon("copy"), icon("chevron-left"), icon("fingerprint"), icon("usb"), icon("key-round"), icon("download"), icon("log-out"), icon("timer"), icon("shield-alert"), icon("upload"), icon("scan-line")]
+// (Called so that the build keeps it: an `icon` drawn from a value can draw only the names
+// written with `icon("…")` in code the page has. MOTE_PROMPT item 25.)
+state glyphsNamed: string[] = glyphs()
+
+fn kindOf(k: string): string = k == "login" ? "Logins" : (k == "totp" ? "Codes" : (k == "env" ? "Env" : "Notes"))
+fn kindWord(k: string): string = k == "login" ? "Login" : (k == "totp" ? "Two-factor code" : (k == "env" ? "Environment" : "Note"))
+
+// ---- Two-factor codes, worked out every second for the items that have them. (Codes need an
+// HMAC, which waits, so they are computed in a timer, not in the markup.)
+state codes: json = {}
+state tick = now()
+
+every 1000
+  refreshCodes()
+
+// The vault changed (opened, saved): codes at once, not at the next tick.
+watch vState
+  refreshCodes()
+
+action refreshCodes
+  tick = now()
+  if unlocked()
+    let next: json = {}
+    for it in vaultItems().filter(i => i.type == "totp")
+      let spec = totpRead(`${it.otpauth ?? ""}`) else none
+      if spec != none
+        let c = totpAt(spec, tick) else ""
+        next[it.id] = {code: c.length == 6 ? `${c.slice(0, 3)} ${c.slice(3)}` : c, left: totpLeft(spec, tick), period: spec?.period ?? 30}
+    codes = next
+
+fn codeOf(id: string): string = codes[id]?.code ?? "······"
+fn leftOf(id: string): number = codes[id]?.left ?? 0
+fn periodOf(id: string): number = codes[id]?.period ?? 30
+
+// ---- The door
+
+state doorMode = "unlock"
+component Door
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box
+    phone justify-content=flex-start padding="56px 20px 24px"
+    column width=340 max-width=100% gap=22
+      text "Vault" font-weight=600 font-size=20 letter-spacing="-0.02em"
+      if !appDeviceRead
+        text ""
+      else if appDevice != none
+        column gap=6
+          text "Locked" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          text `${appDevice?.address ?? ""}. This device opens your vault with a passkey.` font-size=14 color=dim line-height=1.5
+        Button "Unlock with passkey" press=appUnlock width=100% size="lg" disabled=(vBusy != "")
+        row gap=8
+          Button "Sign in with OS instead" press=appSignInWithOs variant="ghost" size="sm"
+          Button "Forget this device" press=appForget variant="ghost" size="sm"
+      else
+        column gap=6
+          text "Your vault" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          text "Your vault opens with your OS account. Its contents are stored so that not even OS can tell they are yours." font-size=14 color=dim line-height=1.5
+        Button "Sign in with OS" press=appSignInWithOs width=100% size="lg" disabled=(vBusy != "")
+      if vBusy != ""
+        text vBusy font-size=13 color=dim
+      text `${vSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(openVault) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13.5 color=danger line-height=1.5 id="said"
+
+component Labeled(label: string, hint: string?)
+  column gap=6
+    text label font-size=13 font-weight=500
+    slot
+    if hint
+      text hint font-size=12.5 color=dim line-height=1.45
+
+// ---- The list and an item
+
+state vq = ""
+state kind = "All"
+state reveal = false
+state editing: json = none
+
+action newItem(type: string)
+  editing = type == "login" ? {type, name: "", url: "", username: "", password: "", notes: ""} : (type == "totp" ? {type, name: "", otpauth: ""} : (type == "env" ? {type, name: "", vars: {}} : {type, name: "", body: ""}))
+
+action saveItem(item: json)
+  if `${item.name ?? ""}`.trim() == "" fail("Give it a name.")?
+  if item.type == "totp"
+    let ok = totpRead(`${item.otpauth ?? ""}`) else none
+    if ok == none fail("That isn't a two-factor secret or an otpauth:// address.")?
+  vBusy = "Saving…"
+  let st = saveNow(vaultPut(vaultDoc(), item)) else err => none
+  vBusy = ""
+  if st == none fail("Couldn't save. Your change is still here: try again.")?
+  vState = st
+  editing = none
+
+action deleteItem(id: string)
+  vBusy = "Saving…"
+  let st = saveNow(vaultRemove(vaultDoc(), id)) else err => none
+  vBusy = ""
+  if st == none fail("Couldn't delete it. Try again.")?
+  vState = st
+  go("/items")
+
+component Items(open: string)
+  let it = vaultItems().find(x => x.id == open)
+  let list = vaultItems().filter(x => (kind == "All" || kindOf(x.type) == kind) && (vq == "" || `${x.name}`.toLowerCase().includes(vq.toLowerCase()))).toSorted((a, b) => `${a.name}`.localeCompare(`${b.name}`))
+  row height=100dvh min-height=0
+    OsRail active="vault"
+    if !screen.phone || (it == none && editing == none)
+      column width=(screen.phone ? "100%" : "320px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
+        tablet width=280
+        row flex-shrink=0 gap=6 align-items=center height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+          Search value=vq placeholder="Search vault"
+          IconBtn glyph="plus" label="New item" press={newItem("login")}
+          IconBtn glyph="settings" label="Settings" press={go("/settings")}
+          IconBtn glyph="lock" label="Lock" press=lock
+        row gap=14 padding="12px 16px 6px" overflow-x=auto
+          for k in ["All", "Logins", "Codes", "Notes", "Env"] key=k
+            button k type=button press={kind = k} padding=0 border=none background=transparent color=(kind == k ? "fg" : "dim") font=inherit font-size=13 font-weight=(kind == k ? 500 : 400) cursor=pointer white-space=nowrap
+        if vRollback != ""
+          row gap=8 align-items=flex-start padding="10px 16px" font-size=12.5 color=warn line-height=1.45
+            icon "shield-alert" size=14 flex-shrink=0 margin-top=2
+            text `${vRollback}. Read-only until it catches up.`
+        column flex=1 overflow-y=auto padding="6px 0"
+          if list.length == 0
+            text (vaultItems().length == 0 ? "Nothing here yet. Add a login, a two-factor code or a note." : "Nothing matches.") color=dim font-size=13.5 padding="24px 16px" line-height=1.5
+          for x in list key=x.id
+            ItemRow x=x
+        row gap=8 align-items=center padding="10px 16px 12px"
+          text vAddress font-size=12.5 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+          if vBusy != ""
+            text vBusy font-size=12.5 color=dim
+    if !screen.phone || it != none || editing != none
+      column flex=1 min-width=0 min-height=0
+        if editing != none
+          ItemEditor
+        else if it != none
+          ItemView x=it
+        else
+          OsEmpty words="No item selected"
+  ShareDialog
+
+component ItemRow(x: json)
+  let on = route.path == `/items/${x.id}`
+  link href=`/items/${x.id}` text-decoration=none color=fg display=flex gap=10 align-items=center padding="9px 10px" margin="0 6px" border-radius=8 background=(on ? "card" : "transparent")
+    hover background=card
+    column flex=1 min-width=0 gap=1
+      text `${x.name}` font-size=14 white-space=nowrap overflow=hidden text-overflow=ellipsis
+      text (x.type == "totp" ? codeOf(x.id) : (`${x.username ?? ""}` != "" ? `${x.username}` : kindWord(x.type))) font-size=12.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis font-family=(x.type == "totp" ? mono() : "inherit")
+
+component ItemView(x: json)
+  column flex=1 min-height=0
+    row flex-shrink=0 align-items=center gap=2 height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+      if screen.phone
+        link href="/items" aria-label="Back" color=fg display=flex padding=5 border-radius=7
+          icon "chevron-left" size=20 stroke-width=1.75
+      view flex=1
+      IconBtn glyph="share-2" label="Share" press={sharing = x; shareUrl = ""}
+      if screen.phone
+        IconBtn glyph="lock" label="Lock" press=lock
+      IconBtn glyph="pencil" label="Edit" press={editing = x}
+      IconBtn glyph="trash-2" label="Delete" press={deleteItem(`${x.id}`)}
+    column flex=1 overflow-y=auto
+      column max-width=520 width=100% box-sizing=border-box margin="0 auto" padding="40px 28px 64px" gap=28
+        phone padding="24px 16px 40px"
+        column gap=4
+          text `${x.name}` font-size=22 font-weight=600 letter-spacing="-0.015em"
+          text `${kindWord(x.type)} · changed ${time.words(Number(x.updated ?? 0) * 1000, {from: tick})}` font-size=13 color=dim
+        if x.type == "totp"
+          column gap=12
+            row gap=14 align-items=baseline
+              text codeOf(x.id) font-family=mono() font-size=34 font-weight=500 letter-spacing="0.04em" font-variant-numeric=tabular-nums line-height=1
+              text `${leftOf(x.id)}s` font-size=13 color=(leftOf(x.id) <= 5 ? "danger" : "dim") font-variant-numeric=tabular-nums
+              view flex=1
+              Button "Copy" press={copy(codeOf(x.id).replaceAll(" ", ""))} variant="outline" size="sm"
+            view height=2 background=card
+              view height=2 background=(leftOf(x.id) <= 5 ? "danger" : "fg") width=`${leftOf(x.id) / periodOf(x.id) * 100}%` transition="width 1s linear"
+        column border-top="1px solid" border-color=line
+          if `${x.url ?? ""}` != ""
+            VField label="Website" value=`${x.url}` secret=false
+          if `${x.username ?? ""}` != ""
+            VField label="Username" value=`${x.username}` secret=false
+          if x.type == "login"
+            VField label="Password" value=`${x.password ?? ""}` secret=true
+          if x.type == "env"
+            for v in Object.entries(x.vars ?? {}) key=v[0]
+              VField label=`${v[0]}` value=`${v[1]}` secret=true
+          if `${x.notes ?? x.body ?? ""}` != ""
+            column gap=3 padding="12px 0" border-bottom="1px solid" border-color=line
+              text "Note" font-size=12.5 color=dim
+              text `${x.notes ?? x.body}` font-size=14 line-height=1.55 white-space=pre-wrap
+        let links = (vaultDoc().shares ?? []).filter(sh => sh.item == x.id && Number(sh.hour) > nowHour())
+        if links.length > 0
+          column gap=4
+            text "Shared links" font-size=13 font-weight=500
+            for sh in links key=sh.s
+              row gap=10 align-items=center padding="8px 0" border-bottom="1px solid" border-color=line
+                Two title=(sh.burn == true ? "Opens once" : "Link") sub=`Expires ${time.words(Number(sh.hour) * 3600000, {from: tick})}`
+                Button "Revoke" press={revokeShare(`${sh.s}`)} variant="ghost" size="sm"
+            text (failure(revokeShare) ?? "") color=danger font-size=13
+        if x.type == "env"
+          text `osid run --env ${x.name} -- npm start` font-family=mono() font-size=13 padding="10px 12px" border-radius=7 background=card
+        if x.type == "totp"
+          text "Keeping this site's password in the same vault puts both factors behind one secret." font-size=13 color=dim line-height=1.5
+
+component VField(label: string, value: string, secret: bool)
+  row gap=6 align-items=center padding="10px 0" border-bottom="1px solid" border-color=line
+    column flex=1 min-width=0 gap=2
+      text label font-size=12.5 color=dim
+      text (secret && !reveal ? "••••••••••••" : value) font-family=(secret ? mono() : "inherit") font-size=14 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    if secret
+      IconBtn glyph=(reveal ? "eye-off" : "eye") label="Show" press={reveal = !reveal}
+    IconBtn glyph="copy" label="Copy" press={copy(value)}
+
+// ---- The editor
+
+state envText = ""
+
+component ItemEditor
+  column flex=1 min-height=0
+    PaneHead title=(editing?.id == none ? "New item" : "Edit item")
+      IconBtn glyph="x" label="Close" press={editing = none}
+    column flex=1 overflow-y=auto
+      column max-width=520 width=100% box-sizing=border-box margin="0 auto" padding="28px 28px 48px" gap=14
+        phone padding="20px 16px 32px"
+        if editing?.id == none
+          row gap=14
+            for t in ["login", "totp", "note", "env"] key=t
+              button kindWord(t) type=button press={newItem(t)} padding=0 border=none background=transparent color=(editing?.type == t ? "fg" : "dim") font=inherit font-size=13.5 font-weight=(editing?.type == t ? 500 : 400) cursor=pointer
+        Labeled label="Name"
+          input value=editing.name height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
+        if editing?.type == "login"
+          Labeled label="Website"
+            input value=editing.url height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
+          Labeled label="Username"
+            input value=editing.username height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
+          Labeled label="Password"
+            input value=editing.password type="password" height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=14 outline=none
+          Labeled label="Notes"
+            textarea value=editing.notes rows=3 padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none resize=vertical
+        if editing?.type == "totp"
+          row gap=8
+            Button "Scan a QR code" press=scanQr variant="outline" size="sm" id="scan-qr"
+              icon "scan-line" size=15
+            text (failure(scanQr) ?? "") color=danger font-size=12.5
+          Labeled label="Secret" hint="The setup key, or the otpauth:// address. On a phone, Scan opens the camera; on a computer, pick a screenshot of the code."
+            input value=editing.otpauth height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=13.5 outline=none
+        if editing?.type == "note"
+          Labeled label="Note"
+            textarea value=editing.body rows=6 padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none resize=vertical
+        if editing?.type == "env"
+          Labeled label="Variables" hint="One per line: NAME=value"
+            textarea value=envText rows=6 input={editing.vars = envParse(it)} padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=13 outline=none resize=vertical
+        text (failure(saveItem) ?? "") color=danger font-size=13
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={editing = none} variant="ghost"
+          Button "Save" press={saveItem(editing)} disabled=(vBusy != "")
+
+// A two-factor QR code, from the camera on a phone or a screenshot on a computer.
+// (Like every file chooser, it opens only from a real press: a script's click is refused.)
+action scanQr
+  let f = fs.pick("image/*", {camera: "back"})?
+  if f == none return
+  let picture = img.decode(f.data, {fit: 1600})?
+  let codes = scan.read(picture)?
+  let found = codes.find(c => c.text.toLowerCase().startsWith("otpauth://totp/"))
+  if found == none fail("No two-factor QR code was found in that picture.")?
+  let spec = totpRead(found?.text ?? "")?
+  editing = {...editing, otpauth: found?.text ?? "", name: `${editing.name ?? ""}` == "" ? (spec.issuer != "" ? spec.issuer : spec.account) : editing.name}
+
+fn envParse(text: string): json
+  let vars: json = {}
+  for line in text.split("\n")
+    let eq = line.indexOf("=")
+    if eq > 0
+      vars[line.slice(0, eq).trim()] = line.slice(eq + 1)
+  return vars
+
+// ---- Settings
+
+component Settings
+  column height=100dvh min-height=0
+    PaneHead title="Settings" back="/items"
+      IconBtn glyph="lock" label="Lock" press=lock
+    Page width=560
+      Section title="Account" note="Your vault opens with your OS account: its password, phrase and passkeys are managed there."
+        SetRow glyph="key-round"
+          Two title=vAddress sub="Passkeys, password and phrase"
+          link "Open account" href=`${idOrigin()}/account` color=fg font-size=13.5
+      Section title="This device"
+        SetRow glyph="fingerprint"
+          Two title=(appDevice == none ? "Unlock with a passkey here" : "This device opens the vault with a passkey") sub=(appDevice == none ? "One touch, even when your account can't be reached" : "Touch ID, Face ID, Windows Hello or a security key")
+          if appDevice == none
+            Button "Turn on" press=appTrust variant="outline" size="sm" id="trust-vault"
+          else
+            Button "Forget" press=appForget variant="ghost" size="sm"
+        SetRow glyph="timer"
+          Two title="Also lock after 15 minutes unused" sub="Besides how long your account keeps this device unlocked"
+          Switch value=strictLock() change={store.set("vault-strict", it ? "on" : "off")}
+      Section title="Backup" note="An encrypted copy of everything in the vault. It restores only into this vault."
+        SetRow glyph="download"
+          Two title="Download a backup" sub="A .json file"
+          Button "Download" press=exportBackup variant="outline" size="sm" id="backup-download"
+        SetRow glyph="upload"
+          Two title="Restore from a backup" sub="Merged with what is here: newer copies win, and items deleted since stay deleted"
+          Button "Restore" press=restoreBackup variant="outline" size="sm" id="backup-restore"
+      text restoreSaid font-size=13 color=dim id="restore-said"
+      text `${failure(deleteItem) ?? ""}${failure(appTrust) ?? ""}${failure(exportBackup) ?? ""}${failure(restoreBackup) ?? ""}` color=danger font-size=13
+
+// ---- Sharing
+
+state shareHours = "24"
+state shareBurn = false
+
+component ShareDialog
+  Dialog open=(sharing != none) title="Share a copy" description="Anyone with the link can read this item until it expires. The link's secret never reaches the server." width=440
+    if sharing != none
+      column gap=14
+        if shareUrl == ""
+          Labeled label="Expires after"
+            Select value=shareHours items=[{value: "1", label: "1 hour"}, {value: "24", label: "1 day"}, {value: "168", label: "7 days"}, {value: "720", label: "30 days"}]
+          Checkbox "Delete it from the server once it's opened" checked=shareBurn
+          text (failure(shareItem) ?? "") color=danger font-size=13
+          row gap=8 justify-content=flex-end
+            Button "Cancel" press={sharing = none} variant="ghost"
+            Button "Make the link" press={shareItem(sharing, Number(shareHours), shareBurn)} disabled=(vBusy != "")
+        else
+          text shareUrl font-family=mono() font-size=12.5 padding="10px 12px" border-radius=8 background=card word-break=break-all line-height=1.5 id="share-url"
+          text "Send it by a channel you trust. Rotate the secret afterwards if it matters." font-size=13 color=dim line-height=1.5
+          row gap=8 justify-content=flex-end
+            Button "Copy" press={copy(shareUrl)} variant="outline"
+            Button "Done" press={sharing = none; shareUrl = ""}
+
+// What someone who opens a link sees. No vault, no sign-in.
+component SharedView
+  column min-height=100dvh align-items=center padding="56px 20px" box-sizing=border-box
+    column width=520 max-width=100% gap=24
+      text "Vault" font-weight=600 font-size=20 letter-spacing="-0.02em"
+      if sharedItem == none
+        text (failure(openSharedLink) ?? "Opening the shared item…") font-size=14 color=(failure(openSharedLink) == none ? "dim" : "danger")
+      else
+        column gap=4
+          text `${sharedItem.name ?? "Shared item"}` font-size=22 font-weight=600 letter-spacing="-0.015em"
+          text `${kindWord(`${sharedItem.type}`)} · shared with you` font-size=13 color=dim
+        column border-top="1px solid" border-color=line
+          if `${sharedItem.url ?? ""}` != ""
+            VField label="Website" value=`${sharedItem.url}` secret=false
+          if `${sharedItem.username ?? ""}` != ""
+            VField label="Username" value=`${sharedItem.username}` secret=false
+          if sharedItem.type == "login"
+            VField label="Password" value=`${sharedItem.password ?? ""}` secret=true
+          if sharedItem.type == "totp"
+            VField label="Two-factor secret" value=`${sharedItem.otpauth ?? ""}` secret=true
+          if sharedItem.type == "env"
+            for v in Object.entries(sharedItem.vars ?? {}) key=v[0]
+              VField label=`${v[0]}` value=`${v[1]}` secret=true
+          if `${sharedItem.notes ?? sharedItem.body ?? ""}` != ""
+            column gap=3 padding="12px 0" border-bottom="1px solid" border-color=line
+              text "Note" font-size=12.5 color=dim
+              text `${sharedItem.notes ?? sharedItem.body}` font-size=14 line-height=1.55 white-space=pre-wrap
+        text sharedNote font-size=13 color=dim line-height=1.5

@@ -1,0 +1,87 @@
+// apps/carrier: mail to and from the outside world (PLAN.md §7.1, §7.2). The one place plaintext
+// mail is touched, in a program of its own with no page. In: `POST /in` checks the carrier's
+// signature, `arrive` (packages/mail/carrier-in.mote) checks and seals the message to its
+// recipient's keys, and only the sealed objects go on, to the mail back end, over a call signed
+// with MOTE_PEER_SECRET. Out: the mail back end calls `sendOut` (signed the same way), and the
+// message goes to Cloudflare Email Service. Nothing of a message is kept here.
+// (Also why it is apart: Mote's mail library does not build into a program that has a page,
+// MOTE_PROMPT item 19.)
+//
+// Settings: ID_BACKEND (the identity back end, for handles), MAIL_BACKEND (the mail back end),
+// OPERATOR_PK (b64u of the os.email operator's signing key: os.email handles are checked under it),
+// MAIL_DOMAIN ("os.email" unset), MAIL_ARC_TRUSTED (whose ARC seal is believed for SPF),
+// MAIL_PROVIDER, MAIL_ACCOUNT (mail out). Secrets: IN_SECRET (what the carrier signs with),
+// MAIL_KEY (mail out), MOTE_PEER_SECRET.
+//   ID_BACKEND=… MAIL_BACKEND=… OPERATOR_PK=… IN_SECRET=… mote dev apps/carrier/app.mote --port 4885
+app "Mail carrier"
+
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/records.mote"
+use "pkg:crypto/handle_tests.mote"
+use "pkg:osmail/carrier-in.mote"
+use "pkg:osmail/carrier-out.mote"
+use "pkg:mail/mail.mote"
+use "./tests.mote"
+
+extern server fn keepArrival(a: Arrival): bool at env("MAIL_BACKEND")
+extern server fn notifyKeysOf(mailbox: string): PreviewKey[] at env("MAIL_BACKEND")
+
+// The devices of a mailbox's members that asked for previews, from the mail back end.
+fn mailPreviewKeys(mailbox: string): PreviewKey[] = notifyKeysOf(mailbox)?
+
+fn mailDomain(): string = env("MAIL_DOMAIN") == "" ? "os.email" : env("MAIL_DOMAIN")
+
+fn operatorPk(): bytes
+  let k = unb64u(env("OPERATOR_PK")) else bytes.new(0)
+  if k.length != 32 fail("OPERATOR_PK is not set", {kind: "config"})?
+  return k
+
+// An address's mailbox, from its handle at the identity back end: the handle checked under the
+// operator's key and its `mailbox` record under the handle's identity key (PROTOCOL §6.1).
+// `name+tag@` is `name@`. Only os.email addresses until organizations (PLAN.md §24.5.9).
+fn mailboxOf(address: string): MailboxKeys?
+  let at = address.lastIndexOf("@")
+  if at < 1 || address.slice(at + 1) != mailDomain() return none
+  let local = address.slice(0, at).split("+")[0]
+  let w: json = net.get(`${env("ID_BACKEND")}/v1/h/${osHandlePath(`${local}@${mailDomain()}`)?.slice(2)}`) else err => none
+  if w == none return none
+  let h = osHandleCheck(osRecordFromWire(w)?, [operatorPk()?]) else err => none
+  if h == none return none
+  let box = h?.mailbox
+  return {mailbox: box?.id ?? "", addr: box?.addr ?? "", account: h?.account ?? "", x: box?.x ?? bytes.new(0), ek: box?.ek ?? bytes.new(0)}
+
+// The sealed arrival, handed to the mail back end.
+fn mailKeep(a: Arrival): bool = keepArrival(a)?
+
+// What `POST /in` hands on, once its signature holds: the carrier's say on who it is from and to,
+// SPF, and the raw bytes. A fn of its own so tests can call it.
+fn inbound(raw: bytes, from: string, to: string, spf: string): Arrived = arrive(raw, from, to, spf)?
+
+// The carrier's post: HMAC-SHA256 under IN_SECRET of `{time}.{from}.{to}.{spf}.` and the raw bytes
+// (deploy/cloudflare/email-worker.js), within five minutes. 200 taken; 550 or 552 refused for
+// good (the carrier bounces it); 503 try again.
+server route POST "/in"(req) limit 600 per minute by ip
+  webhook.check(req, {hmac: "sha256", over: ["timestamp", ".", "header:x-os-from", ".", "header:x-os-to", ".", "header:x-os-spf", ".", "body"], encoding: "hex", header: "x-os-signature", timestamp: "x-os-time"}, secret("IN_SECRET"))?
+  let raw = req.bytes()?
+  let said = inbound(raw, req.header("x-os-from") ?? "", req.header("x-os-to") ?? "", req.header("x-os-spf") ?? "none") else err => {code: 451, why: "4.3.0 try again later", auth: none}
+  let checks: json = said.auth ?? {}
+  log.info("mail in", {code: said.code, spf: `${checks.spf ?? ""}`, dkim: `${checks.dkim ?? ""}`, dmarc: `${checks.dmarc ?? ""}`, carrierSpf: req.header("x-os-spf") ?? "", arc: `${checks.arc ?? ""}`, arcBy: `${checks.arcBy ?? ""}`, arcSpf: `${checks.arcSpf ?? ""}`})
+  return {status: said.code == 250 ? 200 : (said.code == 451 ? 503 : said.code), text: said.why}
+
+
+// ---- Mail out
+
+// Cloudflare Email Service through Mote's mail extension (MAIL_PROVIDER=cloudflare, MAIL_ACCOUNT,
+// MAIL_KEY): the only place the sending service is chosen, by settings.
+fn mailCarry(o: Outgoing): string
+  let headers: MailTag[] = o.inReplyTo == "" ? [] : [{name: "In-Reply-To", value: `<${o.inReplyTo}>`}]
+  let attachments: MailFile[] = o.files.map(f => ({name: f.name, data: f.data, type: f.type}))
+  return mailSend({to: o.to, subject: o.subject, text: o.text == "" ? none : o.text, html: o.html == "" ? none : o.html, from: o.from, headers, key: o.key, attachments})?.id
+
+// A message to outside, from the mail back end (signed with MOTE_PEER_SECRET), which has checked
+// the sender's `send` record and the limits (PLAN.md §7.2.1) before asking.
+server fn sendOut(o: Outgoing): string requires peer
+  return deliver(o)?

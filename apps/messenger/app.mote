@@ -1,0 +1,41 @@
+// messenger.os.software: people writing to each other by their OS address (PLAN.md §24.5.8b;
+// PROTOCOL §7.6). Run: sh test/dev/up.sh id messenger
+app "Messenger" "Messages between people" accent=#16a34a routes=paths policy=strict update=ask
+
+use "pkg:ui/ui.mote"
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/journal.mote"
+use "pkg:crypto/records.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/messenger.mote"
+use "pkg:session/keep.mote"
+use "pkg:session/relay.mote"
+use "pkg:session/member.mote"
+use "pkg:session/appsignin.mote"
+use "pkg:journal/store.mote"
+use "pkg:journal/follow.mote"
+use "./back.mote"
+use "./session.mote"
+use "./convs.mote"
+use "./screens.mote"
+use "./tests.mote"
+
+UpdateBar
+
+route "/m/:id"
+  if unlocked()
+    Conversations
+  else
+    Door
+route "/m"
+  if unlocked()
+    Conversations
+  else
+    Door
+route "*"
+  if unlocked()
+    Conversations
+  else
+    Door

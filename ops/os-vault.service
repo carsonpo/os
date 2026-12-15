@@ -1,0 +1,22 @@
+# vault.os.software: vault (vault). Installed as /etc/systemd/system/os-vault.service.
+# The vault: it opens with the OS account; its blocks are in os-store. Its secrets, in /etc/os/vault.env (root only): MOTE_PEER_SECRET (the same as id's), and MOTE_SQL when on Postgres.
+[Unit]
+Description=OS vault (vault.os.software)
+After=network.target
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/vault/current
+ExecStart=/usr/local/bin/bun server/main.js --port 4903
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/vault.env
+Environment=MOTE_DATA=/srv/os/vault/data
+Environment=MOTE_PROXY=1
+Environment=ID_BACKEND=http://127.0.0.1:4900
+
+[Install]
+WantedBy=multi-user.target

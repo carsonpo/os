@@ -1,0 +1,162 @@
+// Tests of the mail back end: `mote test apps/mail/app.mote`. The identity back end is stood in
+// for by `given net`: the handle it would serve, and its answer to `redeem`.
+
+fn opSeed(): bytes = bytes.hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f") else bytes.new(32)
+fn adaX(): bytes = bytes.hex("4444444444444444444444444444444444444444444444444444444444444444") else bytes.new(32)
+fn adaKem(): bytes = bytes.hex("55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555") else bytes.new(64)
+fn adaAccount(): string = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+// Ada's personal mailbox's signing seed (sends), and her account's own mail signing seed.
+fn adaBoxSign(): bytes = bytes.hex("7777777777777777777777777777777777777777777777777777777777777777") else bytes.new(32)
+fn adaMailSign(): bytes = bytes.hex("6666666666666666666666666666666666666666666666666666666666666666") else bytes.new(32)
+
+// Ada's handle, as the identity back end would serve it: her app keys and her personal mailbox,
+// each signed by her identity key, the whole signed by the operator.
+fn adaHandle(): TestHandle = testHandle(opSeed(), "ada@os.email", adaAccount(), {boxX: adaX(), boxKem: adaKem(), boxSign: adaBoxSign(), mailSign: adaMailSign()})?
+
+// Ada's mailbox's id: testHandle names it b32(trunc16(H("test mailbox " ‖ address))).
+fn adaBox(): string = "icq5kp66qpbddtpu5a5pcyqeiy"
+
+fn sendRecord(seed: bytes, rcpt: string[], at: number): json = osRecordWire(osRecordMake(seed, "send", {v: 1, account: adaAccount(), mailbox: adaBox(), object: "x", rcpt, at})?)
+
+fn outgoing(to: string[], files: OutFile[]): Outgoing = {from: "ada@os.email", to, subject: "Re: Thursday", text: "Yes.", html: "", inReplyTo: "t-1@kestrel.example", key: b32(crypto.randomBytes(8)), files}
+
+fn mailSample(): bytes = bytes(["From: Noor <noor@kestrel.example>", "To: ada+news@os.email", "Subject: Thursday", "Message-ID: <t-1@kestrel.example>", "Content-Type: text/plain", "", "See you then.", ""].join("\r\n"))
+
+test "a sealed arrival waits, a device writes it into the mailbox's journal, and nobody else can read it"
+  given env "ID_BACKEND" is "https://id.test"
+  given env "OPERATOR_PK" is "wUvaTAk8scwJWlXdvO1w1HS0s30ex0KDauAJTfkK_NM"
+  given net "https://id.test/v1/h/jczlrrwiviuyonis72tmu4zszy" answers {status: 200, json: adaHandle()?.wire}
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  // What apps/carrier hands over for Ada: her envelope and message, sealed to her mailbox's keys,
+  // before she has ever signed in here.
+  let envId = crypto.randomBytes(16)
+  let msgId = crypto.randomBytes(16)
+  let ax = crypto.x25519.keyPair(adaX())?
+  let ak = crypto.mlkem768.keyPair(adaKem())?
+  let envJson = {v: 1, subject: "Thursday", from: {name: "Noor", addr: "noor@kestrel.example"}}
+  trusted
+    keepArrival({mailbox: adaBox(), addr: "ada@os.email", account: adaAccount(), envId: b32(envId), env: osSealTo(ax.public, ak.encaps, "env", envId, bytes(JSON.stringify(envJson)))?, msgId: b32(msgId), msg: osSealToLarge(ax.public, ak.encaps, "msg", msgId, mailSample())?, size: 256, at: now(), from: "", previews: []})?
+  // Ada's first sign-in here, with the identity app's token: her mailbox from her handle.
+  expect signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?.account == adaAccount()
+  let boxes = myMailboxes()?
+  expect boxes.length == 1 && boxes[0].id == adaBox() && boxes[0].addr == "ada@os.email" && boxes[0].role == "owner"
+  let waiting = arrivals(adaBox())?
+  expect waiting.length == 1
+  // Her device: the envelope's key from the mailbox's private keys, then written into its journal.
+  let x = crypto.x25519.keyPair(adaX())?
+  let envStored = objGet(waiting[0].envId)?
+  let envKey = osSealedKey(x.private, adaKem(), "env", envStored)?
+  let envPlain = osOpenLarge(envKey ?? bytes.new(32), "env", unb32(waiting[0].envId)?, envStored)?
+  let env: json = JSON.parse(envPlain?.text() ?? "{}")
+  expect env.subject == "Thursday" && env.from.addr == "noor@kestrel.example"
+  let msgKey = osSealedKey(x.private, adaKem(), "msg", objGet(waiting[0].msgId)?)?
+  let jid = osMailboxJournalId(unb32(adaBox())?)?
+  let jkey = osJournalKey(crypto.randomBytes(32), jid)?
+  let e1 = osEntrySeal(jkey, jid, 1, none, now(), "dev1", [{op: "msg.add", id: waiting[0].msgId, env: waiting[0].envId, envKey: b64u(envKey ?? bytes.new(32)), msgKey: b64u(msgKey ?? bytes.new(32)), size: waiting[0].size, folder: "inbox", labels: [], rule: ""}], none)?
+  expect head(b32(jid))? == 0
+  expect append(b32(jid), 1, e1)? == true
+  expect append(b32(jid), 1, e1) fails kind "taken"
+  expect append(b32(jid), 3, e1) fails kind "taken"
+  expect arrivalsTaken(adaBox(), [waiting[0].msgId])? == 1
+  expect arrivals(adaBox())?.length == 0
+  let back = entries(b32(jid), 1)?
+  let read = osJournalCheck(jkey, jid, 1, back, none, none)?
+  expect read[0].ops[0].op == "msg.add" && read[0].ops[0].id == waiting[0].msgId
+  // Someone else, signed in, a member of no mailbox of Ada's: refused by every call.
+  as "eve@test.example"
+  trusted
+    Member.add({account: "eeeeeeeeeeeeeeeeeeeeeeeeee", user: auth.me()?.id ?? "", address: "eve@os.email"})?
+  expect myMailboxes()?.length == 0
+  expect head(b32(jid)) fails kind "refused"
+  expect entries(b32(jid), 1) fails kind "refused"
+  expect append(b32(jid), 2, e1) fails kind "refused"
+  expect objGet(waiting[0].envId) fails kind "invalid"
+  expect arrivals(adaBox()) fails kind "refused"
+  expect arrivalsTaken(adaBox(), [waiting[0].msgId]) fails kind "refused"
+  expect keepOwn(adaBox(), b32(crypto.randomBytes(16)), bytes("e"), b32(crypto.randomBytes(16)), bytes("m")) fails kind "refused"
+
+test "sending: every request signed by the sending mailbox's key; mail to OS users placed sealed; outside mail within its limits"
+  given env "ID_BACKEND" is "https://id.test"
+  given env "OPERATOR_PK" is "wUvaTAk8scwJWlXdvO1w1HS0s30ex0KDauAJTfkK_NM"
+  given env "CARRIER_BACKEND" is "https://carrier.test"
+  given net "https://id.test/v1/h/jczlrrwiviuyonis72tmu4zszy" answers {status: 200, json: adaHandle()?.wire}
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  given net "https://carrier.test/rpc/sendOut" answers {status: 200, json: {v: "cf-1"}}
+  signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?
+  let bob = "bbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let bobBox = "cccccccccccccccccccccccccc"
+  let d = {address: "bob@os.email", mailbox: bobBox, account: bob, envId: b32(crypto.randomBytes(16)), env: bytes("sealed env"), msgId: b32(crypto.randomBytes(16)), msg: bytes("sealed msg"), size: 256}
+  // The record: another key (the account's own mail key is not the mailbox's), a recipient it
+  // does not name, a stale time, another mailbox than its own.
+  expect sendSealed(sendRecord(crypto.randomBytes(32), ["bob@os.email"], now())?, adaBox(), [d]) fails kind "invalid"
+  expect sendSealed(sendRecord(adaMailSign(), ["bob@os.email"], now())?, adaBox(), [d]) fails kind "invalid"
+  expect sendSealed(sendRecord(adaBoxSign(), ["carol@os.email"], now())?, adaBox(), [d]) fails kind "invalid"
+  expect sendSealed(sendRecord(adaBoxSign(), ["bob@os.email"], now() - 600000)?, adaBox(), [d]) fails kind "invalid"
+  expect sendSealed(sendRecord(adaBoxSign(), ["bob@os.email"], now())?, bobBox, [d]) fails kind "refused"
+  expect sendSealed(sendRecord(adaBoxSign(), ["bob@os.email"], now())?, adaBox(), [d])? == 1
+  trusted
+    expect Waiting.count({mailbox: bobBox})? == 1 && Obj.count({mailbox: bobBox})? == 2
+  // A new account: outside mail is a reply to someone who wrote first, five a day.
+  let left = outsideLeft()?
+  expect left.tier == 0 && left.left == 5
+  expect sendOutside(sendRecord(adaBoxSign(), ["noor@kestrel.example"], now())?, adaBox(), outgoing(["noor@kestrel.example"], [])) fails kind "limited"
+  trusted
+    keepArrival({mailbox: adaBox(), addr: "ada@os.email", account: adaAccount(), envId: b32(crypto.randomBytes(16)), env: bytes("e"), msgId: b32(crypto.randomBytes(16)), msg: bytes("m"), size: 256, at: now(), from: knownHash(adaAccount(), "noor@kestrel.example")?, previews: []})?
+  expect sendOutside(sendRecord(adaBoxSign(), ["noor@kestrel.example"], now())?, adaBox(), outgoing(["noor@kestrel.example"], []))? == "cf-1"
+  expect sendOutside(sendRecord(adaBoxSign(), ["noor@kestrel.example", "x@kestrel.example"], now())?, adaBox(), outgoing(["noor@kestrel.example", "x@kestrel.example"], [])) fails kind "limited"
+  expect sendOutside(sendRecord(adaBoxSign(), ["noor@kestrel.example"], now())?, adaBox(), outgoing(["noor@kestrel.example"], [{name: "invoice.pdf.exe", type: "application/octet-stream", data: bytes("MZ")}])) fails kind "refused"
+  for i in [1, 2, 3, 4]
+    sendOutside(sendRecord(adaBoxSign(), ["noor@kestrel.example"], now())?, adaBox(), outgoing(["noor@kestrel.example"], []))?
+  expect sendOutside(sendRecord(adaBoxSign(), ["noor@kestrel.example"], now())?, adaBox(), outgoing(["noor@kestrel.example"], [])) fails kind "limited"
+  expect outsideLeft()?.left == 0
+  // A week on: tier 1, three at a time, five new a day.
+  trusted
+    Member.set(adaAccount(), {made: now() - 8 * 86400000})?
+  clock +25 hours
+  expect outsideLeft()?.tier == 1
+  expect sendOutside(sendRecord(adaBoxSign(), ["a@x.example", "b@x.example"], now())?, adaBox(), outgoing(["a@x.example", "b@x.example"], []))? == "cf-1"
+  expect sendOutside(sendRecord(adaBoxSign(), ["c@x.example", "d@x.example", "e@x.example", "f@x.example"], now())?, adaBox(), outgoing(["c@x.example", "d@x.example", "e@x.example", "f@x.example"], [])) fails kind "limited"
+  expect sendOutside(sendRecord(adaBoxSign(), ["c@x.example", "d@x.example", "e@x.example"], now())?, adaBox(), outgoing(["c@x.example", "d@x.example", "e@x.example"], []))? == "cf-1"
+  expect sendOutside(sendRecord(adaBoxSign(), ["g@x.example"], now())?, adaBox(), outgoing(["g@x.example"], [])) fails kind "limited"
+
+fn foodJson(): json = {name: "Food orders", when: [{not: false, any: [{field: "from", match: "brand", value: "Uber Eats", header: ""}, {field: "from", match: "brand", value: "DoorDash", header: ""}]}, {not: false, any: [{field: "subject", match: "regex", value: "\\border\\b", header: ""}]}], do: [{action: "move", value: "Food"}], tests: {match: ["Your order is on the way", "Order #4410 confirmed"], skip: ["Recorder sale", "Meet the team"]}}
+
+test "a sentence becomes a rule: the model's answer held to the schema, checked, and tried on its own examples"
+  given env "ID_BACKEND" is "https://id.test"
+  given env "OPERATOR_PK" is "wUvaTAk8scwJWlXdvO1w1HS0s30ex0KDauAJTfkK_NM"
+  given net "https://id.test/v1/h/jczlrrwiviuyonis72tmu4zszy" answers {status: 200, json: adaHandle()?.wire}
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  given secret "RULES_AI_KEY" is "sk-ant-test"
+  given net "https://api.anthropic.com/v1/messages" answers aiSays(JSON.stringify(foodJson()))
+  expect signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?.account == adaAccount()
+  let c = compileRule("Uber Eats or DoorDash orders go to Food", none, "")?
+  expect c.ok && c.problems.length == 0
+  expect c.rule?.name == "Food orders"
+  expect ruleChips(c.rule ?? {name: "", when: [], do: [], tests: {match: [], skip: []}}).do == ["move to Food"]
+
+test "a rule that fails its own examples is sent back once, then shown with the problem"
+  given env "ID_BACKEND" is "https://id.test"
+  given env "OPERATOR_PK" is "wUvaTAk8scwJWlXdvO1w1HS0s30ex0KDauAJTfkK_NM"
+  given net "https://id.test/v1/h/jczlrrwiviuyonis72tmu4zszy" answers {status: 200, json: adaHandle()?.wire}
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  given secret "RULES_AI_KEY" is "sk-ant-test"
+  given net "https://api.anthropic.com/v1/messages" answers aiSays(JSON.stringify({...foodJson(), tests: {match: ["Your order is on the way"], skip: ["Your order has shipped"]}}))
+  expect signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?.account == adaAccount()
+  let c = compileRule("orders to Food", none, "")?
+  expect c.ok
+  expect c.problems == ["should not match \"Your order has shipped\""]
+
+test "with no model set up, rules are built by hand; and the model's day has a limit"
+  given env "ID_BACKEND" is "https://id.test"
+  given env "OPERATOR_PK" is "wUvaTAk8scwJWlXdvO1w1HS0s30ex0KDauAJTfkK_NM"
+  given net "https://id.test/v1/h/jczlrrwiviuyonis72tmu4zszy" answers {status: 200, json: adaHandle()?.wire}
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  expect signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?.account == adaAccount()
+  let c = compileRule("orders to Food", none, "")?
+  expect !c.ok && c.rule == none
+  for i in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    compileRule("orders to Food", none, "")?
+  expect compileRule("orders to Food", none, "") fails kind "limited"
+
+test "Ada's mailbox id, as testHandle names it"
+  expect adaBox() == b32(sha([bytes("test mailbox "), bytes("ada@os.email")])?.slice(0, 16))

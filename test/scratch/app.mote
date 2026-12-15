@@ -1,0 +1,16 @@
+app "t" policy=strict
+state said = "idle"
+action go
+  said = "picking"
+  let f = fs.pick("image/*", {camera: "back"})?
+  if f == none
+    said = "none picked"
+    return
+  said = "decoding"
+  let picture = img.decode(f.data, {fit: 1600})?
+  said = "scanning"
+  let codes = scan.read(picture)?
+  said = codes.map(c => c.text).join(" ; ")
+button "go" press=go id="go"
+text said id="said"
+text (failure(go) ?? "") id="err"

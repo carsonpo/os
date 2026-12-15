@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- OS Vault icon: Mote's mark in white on #be123c. -->
+  <defs>
+    <clipPath id="orb"><circle cx="32" cy="32" r="26"/></clipPath>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="#be123c"/>
+  <g transform="translate(96 96) scale(5)" fill="none" stroke="#fff" stroke-width="4.4" stroke-linecap="round">
+    <circle cx="32" cy="32" r="26"/>
+    <g clip-path="url(#orb)">
+      <path d="M4 27 C 13 19, 22 19, 32 27 S 51 35, 60 27"/>
+      <path d="M4 40 C 13 32, 22 32, 32 40 S 51 48, 60 40"/>
+    </g>
+  </g>
+</svg>

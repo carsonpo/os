@@ -1,0 +1,8 @@
+// The vault's back end (PLAN.md §24.5.5): who is signed in here, through the identity app's token,
+// and the account's passkeys' ids for this device's record (packages/session/member.mote). It
+// never sees a block, a locator or a key: the vault's blocks are in the anonymous store at
+// store.os.software (apps/store), which this page talks to without credentials.
+//
+// Settings: ID_BACKEND (the identity back end), MOTE_PEER_SECRET (shared with it).
+
+fn memberApp(): string = "vault"

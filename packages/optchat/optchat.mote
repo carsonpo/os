@@ -1,0 +1,251 @@
+// OptChat v3 core (NEXT_UP_PLAN.md §6, integrating ~/codo/optchat.md + ~/optchat_feedback.md):
+//   1. Strict kind separation: only human input is `user`; never mix memories/reports as `user`.
+//   2. Pinned USER lines inside <chat> (up to span 64) + verbatim <recent-orders> placed AFTER
+//      <chat> so user turns never invalidate the <chat> KV prompt cache.
+//   3. Cycle-aware poll collapse (detects repeating 1..3-call unchanged polling cycles).
+//   4. Clean clause-boundary truncation (never slices mid-word).
+//   5. Epoch-Frozen Prefix Compaction: locks view[0..freezeIdx) during active sessions so 75%+
+//      of <chat> stays byte-identical across rollovers; defragments only past VIEW_HARD.
+//   6. Token-budget sliding fold + working-set carry-forward (retires the 20-minute wall timer).
+
+shape Oc3Node
+  text: string
+  user: string
+  at: number
+  sig: string
+  kind: string
+
+shape Oc3Part
+  l: number
+  i: number
+
+shape Oc3Msg
+  i: number
+  kind: string
+  text: string
+  at: number
+  line: string?
+  sig: string?
+
+shape Oc3ViewState
+  parts: Oc3Part[]
+  freezeIdx: number
+  rebalances: number
+
+shape Oc3Config
+  nodeBytes: number
+  viewSoftBytes: number
+  viewHardBytes: number
+  workingTailTokens: number
+  carryExchanges: number
+  mainModel: string
+  subagentModel: string
+  compactorModel: string
+
+fn oc3DefaultConfig(): Oc3Config = {
+  nodeBytes: 1024,
+  viewSoftBytes: 98304,
+  viewHardBytes: 131072,
+  workingTailTokens: 48000,
+  carryExchanges: 2,
+  mainModel: "anthropic/claude-sonnet-4.5",
+  subagentModel: "anthropic/claude-sonnet-4.5",
+  compactorModel: "deepseek/deepseek-v4.1-flash-1017"
+}
+
+fn oc3Key(l: number, i: number): string = `${l}:${i}`
+fn oc3Span(l: number): number = Math.pow(2, l)
+fn oc3Start(p: Oc3Part): number = p.i * oc3Span(p.l)
+fn oc3End(p: Oc3Part): number = (p.i + 1) * oc3Span(p.l)
+fn oc3Size(s: string): number = bytes(s).length
+fn oc3Flat(s: string): string = s.replaceAll("\n", " ").replaceAll("\r", " ")
+fn oc3Placeholder(): string = "(not summarized yet: zoom it)"
+
+fn oc3Pad(n: number): string = n < 10 ? `0${n}` : `${n}`
+fn oc3Stamp(at: number): string
+  let p = time.parts(at, "UTC")
+  return `${oc3Pad(p.month)}-${oc3Pad(p.day)} ${oc3Pad(p.hour)}:${oc3Pad(p.minute)}Z`
+fn oc3Hour(at: number): number = Math.floor(at / 3600000)
+
+// Clean boundary truncation: never cuts mid-word or mid-path.
+fn oc3ClauseCut(line: string, limit: number): string
+  if oc3Size(line) <= limit return line
+  let raw = bytes(line).slice(0, limit).text().replaceAll("", "")
+  let at = Math.max(raw.lastIndexOf("; "), raw.lastIndexOf(". "), raw.lastIndexOf(", "))
+  if at < Math.floor(raw.length / 2)
+    at = raw.lastIndexOf(" ")
+  let head = at > 0 ? raw.slice(0, at) : raw
+  return `${head} …`
+
+fn oc3UserLine(m: Oc3Msg, said: string): string = `[${oc3Stamp(m.at)}] ${m.i} USER: ${oc3Flat(said)}`
+
+// Only messages explicitly authored by the human (`kind == "user"`) get USER lines.
+fn oc3Free0(m: Oc3Msg, nodeBytes: number): Oc3Node?
+  let sig = m.sig ?? ""
+  let line = m.line
+  if line != none return {text: line, user: "", at: m.at, sig, kind: m.kind}
+  let whole = `${m.kind}: ${m.text}`
+  if oc3Size(whole) > nodeBytes return none
+  if m.kind == "user" return {text: "", user: oc3UserLine(m, m.text), at: m.at, sig: "", kind: "user"}
+  return {text: whole, user: "", at: m.at, sig, kind: m.kind}
+
+fn oc3NodeOf(nodes: json, p: Oc3Part): Oc3Node?
+  let n = nodes[oc3Key(p.l, p.i)]
+  if n == none return none
+  return {text: `${n.text ?? ""}`, user: `${n.user ?? ""}`, at: Number(n.at ?? 0), sig: `${n.sig ?? ""}`, kind: `${n.kind ?? ""}`}
+
+fn oc3Built(nodes: json, l: number, i: number): bool = nodes[oc3Key(l, i)] != none
+
+fn oc3PartSize(nodes: json, p: Oc3Part): number
+  let n = oc3NodeOf(nodes, p)
+  if n == none return oc3Size(oc3Placeholder())
+  return oc3Size(n.text) + oc3Size(n.user)
+
+fn oc3ViewSize(nodes: json, parts: Oc3Part[]): number = parts.reduce((sum, p) => sum + oc3PartSize(nodes, p), 0)
+
+// Merges the most-due adjacent sibling pair at or after `minIndex`.
+fn oc3MergeStep(parts: Oc3Part[], total: number, nodes: json, minIndex: number): Oc3Part[]
+  let best = -1
+  let bestDue = -1
+  let k = Math.max(0, minIndex)
+  while k + 1 < parts.length
+    let a = parts[k]
+    let b = parts[k + 1]
+    if a.l == b.l && a.i % 2 == 0 && b.i == a.i + 1 && oc3Built(nodes, a.l + 1, a.i / 2)
+      let due = (total - oc3Start(a)) / oc3Span(a.l + 2)
+      if due > bestDue
+        bestDue = due
+        best = k
+    k += 1
+  if best < 0 return parts
+  let a = parts[best]
+  let out = [...parts]
+  out.splice(best, 2, {l: a.l + 1, i: a.i / 2})
+  return out
+
+// Computes a fresh freeze index covering ~75% of the view's bytes so subsequent rollovers stay
+// prefix-cached up to that point.
+fn oc3ChooseFreeze(parts: Oc3Part[], nodes: json, targetBytes: number): number
+  let acc = 0
+  let k = 0
+  while k < parts.length
+    let next = acc + oc3PartSize(nodes, parts[k])
+    if next > targetBytes break
+    acc = next
+    k += 1
+  return k
+
+// Epoch-Frozen Prefix Compaction:
+//  - Never merges inside parts[0..freezeIdx) while total bytes <= viewHard.
+//  - Merges freely in the mutable tail parts[freezeIdx..end) to keep under viewSoft.
+//  - Only when the tail cannot shrink under viewHard does it perform a full rebalance down to
+//    viewSoft and lock a new freezeIdx (~75% of viewSoft).
+fn oc3FitFrozen(st: Oc3ViewState, total: number, nodes: json, viewSoft: number, viewHard: number): Oc3ViewState
+  let parts = [...st.parts]
+  let freezeIdx = Math.min(st.freezeIdx, parts.length)
+  let rebalances = st.rebalances
+  // Phase 1: try fitting inside the mutable tail only (preserving 100% of frozen prefix).
+  while oc3ViewSize(nodes, parts) > viewSoft
+    let next = oc3MergeStep(parts, total, nodes, freezeIdx)
+    if next.length == parts.length break
+    parts = next
+  // Phase 2: if still within viewHard, keep the frozen prefix intact!
+  if oc3ViewSize(nodes, parts) <= viewHard
+    if freezeIdx == 0 && oc3ViewSize(nodes, parts) >= Math.floor(viewSoft * 0.75)
+      freezeIdx = oc3ChooseFreeze(parts, nodes, Math.floor(viewSoft * 0.75))
+    return {parts, freezeIdx, rebalances}
+  // Phase 3: exceeded viewHard — full rebalance down to viewSoft and set a new freeze boundary.
+  while oc3ViewSize(nodes, parts) > viewSoft
+    let next = oc3MergeStep(parts, total, nodes, 0)
+    if next.length == parts.length break
+    parts = next
+  rebalances += 1
+  freezeIdx = oc3ChooseFreeze(parts, nodes, Math.floor(viewSoft * 0.75))
+  return {parts, freezeIdx, rebalances}
+
+// Token-budget sliding fold decision (replaces the 20-minute wall-clock timer).
+fn oc3ShouldFold(lastPromptTokens: number, baseTokens: number, workingBudget: number, modelContext: number): bool
+  let workingTail = Math.max(0, lastPromptTokens - baseTokens)
+  if workingTail >= workingBudget return true
+  if modelContext > 0 && lastPromptTokens >= Math.floor(modelContext * 0.72) return true
+  return false
+
+// Cycle-aware poll run detection: detects consecutive repeats of 1..3 tool calls whose results
+// report no change (e.g. sleep -> ps -> cat log repeating). Returns how many parts form the run.
+fn oc3PollSpan(nodes: json, parts: Oc3Part[], k: number): number
+  if k >= parts.length || parts[k].l != 0 return 0
+  let first = oc3NodeOf(nodes, parts[k])
+  if first == none || first.sig == "" return 0
+  // Collect tool signatures in a sliding cycle window of 1, 2, or 3 tool+echo pairs.
+  let sigs: string[] = []
+  let end = k
+  let unchanged = 0
+  while end < parts.length && parts[end].l == 0
+    let n = oc3NodeOf(nodes, parts[end])
+    if n == none || n.user != "" break
+    if n.sig != ""
+      if !sigs.includes(n.sig)
+        if sigs.length >= 3 break
+        sigs.push(n.sig)
+    else if n.kind == "echo"
+      if re.test(n.text, r"(no change|unchanged|still running|same as)", "i")
+        unchanged += 1
+    else
+      break
+    end += 1
+  let span = end - k
+  // Collapse when at least 3 repeated cycles (6+ parts) with unchanged results occurred.
+  return span >= 6 && unchanged >= 2 ? span : 0
+
+// Verbatim <recent-orders> block placed AFTER <chat> (never before!) with per-message cap so
+// one large user paste never drops earlier directives.
+fn oc3RecentOrders(msgs: Oc3Msg[], budgetBytes: number): string
+  let users = msgs.filter(m => m.kind == "user")
+  let lines: string[] = []
+  let size = 0
+  let idx = users.length - 1
+  while idx >= 0
+    let m = users[idx]
+    let body = oc3Size(m.text) > 1500 ? `${oc3ClauseCut(m.text, 1450)} [zoom(${m.i}, 1) for full]` : oc3Flat(m.text)
+    let line = `[${oc3Stamp(m.at)}] ${m.i}: ${body}`
+    if size + oc3Size(line) + 1 > budgetBytes && lines.length > 0 break
+    lines.unshift(line)
+    size += oc3Size(line) + 1
+    idx -= 1
+  return lines.length == 0 ? "" : `<recent-orders>\n${lines.join("\n")}\n</recent-orders>`
+
+// Renders the view into cache-aligned pieces:
+//   piece[0]: Frozen Prefix (0..freezeIdx) -> byte-identical across rollovers!
+//   piece[1]: Mutable Tail (freezeIdx..end)
+fn oc3RenderSplit(st: Oc3ViewState, nodes: json): {frozen: string, tail: string}
+  let frozenLines: string[] = ["<chat>"]
+  let tailLines: string[] = []
+  let hour = -1
+  let k = 0
+  while k < st.parts.length
+    let inFrozen = k < st.freezeIdx
+    let target = inFrozen ? frozenLines : tailLines
+    let n = oc3NodeOf(nodes, st.parts[k])
+    if n != none && oc3Hour(n.at) != hour
+      hour = oc3Hour(n.at)
+      target.push(`── ${oc3Stamp(hour * 3600000)} ──`)
+    let poll = inFrozen ? 0 : oc3PollSpan(nodes, st.parts, k)
+    if poll > 0
+      let last = st.parts[k + poll - 1]
+      let firstN = oc3NodeOf(nodes, st.parts[k])
+      let lastN = oc3NodeOf(nodes, last)
+      target.push(`${oc3Start(st.parts[k])}–${oc3Start(last)}|polled ${Math.floor(poll / 2)}× (${oc3Stamp(firstN?.at ?? 0)}→${oc3Stamp(lastN?.at ?? 0)}): ${oc3Flat(firstN?.text ?? "")}`)
+      k += poll
+    else
+      let p = st.parts[k]
+      if n == none
+        target.push(`${oc3Start(p)}+${oc3Span(p.l)}|${oc3Placeholder()}`)
+      else
+        if n.user != ""
+          for ul in n.user.split("\n")
+            target.push(ul)
+        if n.text != ""
+          target.push(`${oc3Start(p)}+${oc3Span(p.l)}|${oc3Flat(n.text)}`)
+      k += 1
+  tailLines.push("</chat>")
+  return {frozen: frozenLines.join("\n") + "\n", tail: tailLines.join("\n")}

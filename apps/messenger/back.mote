@@ -1,0 +1,124 @@
+// The messenger's back end (PLAN.md §24.5.8b; PROTOCOL §7.6): who is signed in, with the account's
+// messenger keyring sealed (packages/session/member.mote); the journals (packages/journal):
+// the account's own list, and each conversation's per epoch, for its members; who is in which
+// conversation; and the conversation keys, sealed to each member, until they are taken. It never
+// sees a key, a message or what anyone said.
+//
+// Settings: ID_BACKEND (the identity back end), MOTE_PEER_SECRET (shared with it).
+
+fn memberApp(): string = "messenger"
+
+model Conversation
+  id: string key
+  maker: string
+  made: time = now
+
+model ConvPerson
+  // `${conv}/${account}`
+  key: string key
+  conv: string
+  account: string
+  addr: string
+  index conv
+  index account
+
+// A conversation's journal for one epoch: which conversation it is, for whose reading it is.
+model ConvJournal
+  jid: string key
+  conv: string
+  epoch: number
+
+// The conversation key, sealed to one member (kind `ck`), until their page has taken it.
+model SealedKey
+  // `${conv}/${epoch}/${account}`
+  key: string key
+  conv: string
+  epoch: number
+  account: string
+  sealed: bytes
+  taken: bool = false
+  index account
+
+fn ownJournalOf(account: string): string = b32(osNamedJournalId("messenger", unb32(account)?, "messenger")?)
+
+fn memberHere(conv: string, account: string): bool = ConvPerson.get(`${conv}/${account}`)? != none
+
+// The account's own journal, or a conversation journal of a conversation it is in.
+fn journalOwner(journal: string): bool
+  let account = me()?.account
+  if journal == ownJournalOf(account)? return true
+  let j = ConvJournal.get(journal)?
+  return j != none && memberHere(j?.conv ?? "", account)?
+
+shape NewMember
+  account: string
+  addr: string
+
+shape KeyFor
+  account: string
+  sealed: bytes
+
+// A conversation made: its members (the maker among them, 2 to 32), epoch 0's journal, and the
+// key sealed to each member. Made once.
+server fn convMake(conv: string, members: NewMember[], keys: KeyFor[]): bool requires signedIn limit 60 per hour
+  let mine = me()?.account
+  let c = unb32(conv) else bytes.new(0)
+  if c.length != 16 fail("That is not a conversation.", {kind: "invalid"})?
+  let accounts = members.map(m => m.account)
+  if members.length < 2 || members.length > 32 || !accounts.includes(mine) || accounts.some((a, i) => accounts.indexOf(a) != i) fail("A conversation has 2 to 32 people, you among them.", {kind: "invalid"})?
+  for m in members
+    let a = unb32(m.account) else bytes.new(0)
+    if a.length != 16 || m.addr.length > 320 fail("That is not a conversation.", {kind: "invalid"})?
+  if keys.length != members.length || !members.every(m => keys.some(k => k.account == m.account)) fail("Each person needs the key sealed to them.", {kind: "invalid"})?
+  if keys.some(k => k.sealed.length < 1200 || k.sealed.length > 8192) fail("That is not a sealed key.", {kind: "invalid"})?
+  let jid = b32(osConvJournalId(c, 0)?)
+  atomic
+    if Conversation.get(conv)? != none fail("That conversation exists already.", {kind: "taken"})?
+    Conversation.add({id: conv, maker: mine})?
+    ConvJournal.add({jid, conv, epoch: 0})?
+    for m in members
+      ConvPerson.add({key: `${conv}/${m.account}`, conv, account: m.account, addr: m.addr})?
+    for k in keys
+      SealedKey.add({key: `${conv}/0/${k.account}`, conv, epoch: 0, account: k.account, sealed: k.sealed})?
+  changed("myInvites")
+  return true
+
+shape Invite
+  conv: string
+  epoch: number
+  // (b64u: a live value carries JSON.)
+  sealed: string
+
+// The keys sealed to me that my pages have not taken yet.
+server live fn myInvites(): Invite[] requires signedIn
+  let account = me()?.account
+  return SealedKey.find({account, taken: false})?.map(k => ({conv: k.conv, epoch: k.epoch, sealed: b64u(k.sealed)}))
+
+server fn inviteTaken(conv: string, epoch: number): bool requires signedIn
+  let account = me()?.account
+  SealedKey.set(`${conv}/${epoch}/${account}`, {taken: true}) else false
+  changed("myInvites")
+  return true
+
+// A key sealed to me again (a new device that has not seen it in the account's own journal).
+server fn sealedKeyOf(conv: string, epoch: number): bytes? requires signedIn
+  let account = me()?.account
+  return SealedKey.get(`${conv}/${epoch}/${account}`)?.sealed
+
+// The members of a conversation I am in.
+server fn membersOf(conv: string): NewMember[] requires signedIn
+  if !memberHere(conv, me()?.account)? fail("Not your conversation.", {kind: "refused"})?
+  return ConvPerson.find({conv})?.map(m => ({account: m.account, addr: m.addr}))
+
+// How many entries each of these journals has (those I may read; 0 for the rest).
+server fn headsOf(journals: string[]): number[] requires signedIn limit 600 per minute
+  if journals.length > 200 fail("Too many at once.", {kind: "invalid"})?
+  let out: number[] = []
+  for j in journals
+    let mine = journalOwner(j) else false
+    out.push(mine ? Entry.count({journal: j})? : 0)
+  return out
+
+// Someone's handle, as the identity back end serves it: the page checks it under the operator's key.
+server fn handleOf(address: string): json requires signedIn limit 600 per hour
+  return net.get(`${env("ID_BACKEND")}/v1/h/${osHandlePath(address)?.slice(2)}`) else err => none

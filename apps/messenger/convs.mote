@@ -1,0 +1,183 @@
+// Conversations in the page (PROTOCOL §7.6): the account's own list, people's checked keys, the
+// keys sealed to this account taken in, each conversation's journal read and checked with every
+// message's signature, writing, and starting a conversation.
+
+// ── The own list: conv.join {conv, epoch, ck, members, at} · conv.read {conv, n} · conv.hide {conv}
+
+fn journalEmpty(): json = {convs: {}}
+
+fn journalFold(state: json, e: OsEntry): json
+  let list: json = {...(state?.convs ?? {})}
+  for op in e.ops
+    let id = `${op.conv ?? ""}`
+    if op.op == "conv.join" && list[id] == none
+      list[id] = {id, epoch: Number(op.epoch ?? 0), ck: `${op.ck}`, members: op.members ?? [], at: op.at ?? e.at, read: 0, hidden: false}
+    else if op.op == "conv.read" && list[id] != none
+      list[id] = {...list[id], read: Math.max(Number(list[id].read ?? 0), Number(op.n ?? 0))}
+    else if op.op == "conv.hide" && list[id] != none
+      list[id] = {...list[id], hidden: true}
+  return {...state, convs: list}
+
+fn listed(): json[] = Object.values(folded?.convs ?? {}).filter(c => c != none && !c.hidden)
+
+fn entryOf(conv: string): json = folded == none || folded.convs == none ? none : folded.convs[conv]
+
+// The others in a conversation, by address.
+fn othersOf(c: json): string = (c?.members ?? []).filter(m => m.account != mAccount).map(m => `${m.addr}`).join(", ")
+
+// ── People's keys: each handle fetched once a session and checked under the operator's key
+
+state people: json = {}
+
+fn withKey(o: json, k: string, v: json): json
+  let next: json = {...o}
+  next[k] = v
+  return next
+
+shape Person
+  account: string
+  addr: string
+  x: bytes
+  ek: bytes
+  sign: bytes
+  fingerprint: string
+
+action personOf(addr: string)
+  if people[addr] != none return
+  let w = handleOf(addr) else err => none
+  if w == none
+    people = withKey(people, addr, {bad: true})
+    return
+  let h = osHandleCheck(osRecordFromWire(w)?, [operatorKey()]) else err => none
+  if h == none || h?.addr != addr
+    people = withKey(people, addr, {bad: true})
+    return
+  let k = (h?.apps ?? []).find(a => a.app == "messenger")
+  if k == none
+    people = withKey(people, addr, {bad: true})
+    return
+  let fp = osFingerprint(h?.identity ?? bytes.new(32), k?.x ?? bytes.new(32), k?.ek ?? bytes.new(0)) else ""
+  people = withKey(people, addr, {account: h?.account ?? "", addr, x: b64u(k?.x ?? bytes.new(0)), ek: b64u(k?.ek ?? bytes.new(0)), sign: b64u(k?.sign ?? bytes.new(0)), fingerprint: fp})
+
+fn signKeyOf(account: string, members: json[]): bytes?
+  let m = members.find(x => x.account == account)
+  if m == none return none
+  let p = people[`${m.addr}`]
+  if p == none || p.bad == true || p.account != account return none
+  return unb64u(`${p.sign}`) else none
+
+// ── Keys sealed to this account, taken in
+
+live invites: Invite[] = myInvites() else []
+
+watch invites
+  if unlocked()
+    takeInvites()
+
+action takeInvites
+  if !unlocked() return
+  for inv in invites
+    let conv = unb32(inv.conv)?
+    if entryOf(inv.conv) == none
+      let opened = osConvKeyOpen(mX ?? bytes.new(32), mKem ?? bytes.new(64), conv, unb64u(inv.sealed)?)?
+      if opened != none
+        let fromAddr = `${opened.from?.addr ?? ""}`
+        personOf(fromAddr)
+        let p = people[fromAddr]
+        let sign = p == none || p.bad == true || p.account != `${opened.from?.account ?? ""}` ? none : (unb64u(`${p.sign}`) else none)
+        let got = sign == none ? none : osConvKeyCheck(opened, conv, mAccount, sign ?? bytes.new(32))?
+        if got != none
+          journalWrite([{op: "conv.join", conv: inv.conv, epoch: got?.epoch ?? 0, ck: b64uSecret(got?.ck ?? bytes.new(32)), members: got?.members ?? [], at: got?.at ?? now()}])
+    inviteTaken(inv.conv, inv.epoch) else false
+
+// ── One conversation's journal (epoch 0), read and checked
+
+// Per conversation: {mark, last (b64u), msgs: [{id, from, text, at, ok}], n}
+state convs: json = {}
+
+fn convJid(c: json): bytes = osConvJournalId(unb32(`${c.id}`)?, Number(c.epoch ?? 0))?
+fn convKey(c: json): bytes = osConvJournalKey(unb64u(`${c.ck}`)?, unb32(`${c.id}`)?, Number(c.epoch ?? 0))?
+
+fn readOf(conv: string): json = convs[conv] ?? {mark: none, last: "", msgs: [], n: 0, trouble: ""}
+
+action convSync(conv: string)
+  let c = entryOf(conv)
+  if c == none || !unlocked() return
+  for m in c.members ?? []
+    personOf(`${m.addr}`)
+  let r = readOf(conv)
+  let jid = convJid(c)?
+  let jkey = convKey(c)?
+  let mark: OsJournalMark? = r.mark
+  let last: bytes? = r.last == "" ? none : (unb64u(`${r.last}`) else none)
+  let msgs: json[] = [...(r.msgs ?? [])]
+  let from = (mark?.n ?? 0) + 1
+  let more = true
+  while more
+    let got = entries(b32(jid), from) else err => []
+    if got.length == 0
+      more = false
+    else
+      let checked = osJournalCheck(jkey, jid, from, got, last, mark) else err => none
+      if checked == none
+        convs = withKey(convs, conv, {...r, trouble: "This conversation's history doesn't check out against what this device has seen."})
+        return
+      for e in checked ?? []
+        for op in e.ops
+          if op.op == "msg"
+            let sign = signKeyOf(`${op.from}`, c.members ?? [])
+            let ok = sign != none && osMessageCheck(op, unb32(conv)?, Number(c.epoch ?? 0), sign ?? bytes.new(32))?
+            msgs.push({id: `${op.id}`, from: `${op.from}`, text: ok ? `${op.text}` : "", at: Number(op.at), ok})
+      last = got[got.length - 1]
+      mark = osJournalMarkOf(from + got.length - 1, got[got.length - 1])?
+      from = from + got.length
+  convs = withKey(convs, conv, {mark, last: last == none ? "" : b64u(last ?? bytes.new(0)), msgs, n: mark?.n ?? 0, trouble: ""})
+
+// A message, signed, written as the conversation journal's next entry (after another writer's,
+// if one got there first).
+action say(conv: string, text: string)
+  let c = entryOf(conv)
+  if c == none || !unlocked() || text.trim() == "" return
+  let op = osMessageOp(mSign ?? bytes.new(32), unb32(conv)?, Number(c.epoch ?? 0), b32(crypto.randomBytes(16)), mAccount, text, now())?
+  let jid = convJid(c)?
+  for attempt in [1, 2, 3, 4]
+    convSync(conv)
+    let r = readOf(conv)
+    let n = (r.mark?.n ?? 0) + 1
+    let last: bytes? = r.last == "" ? none : (unb64u(`${r.last}`) else none)
+    let entry = osEntrySeal(convKey(c)?, jid, n, last, now(), journalDeviceId()?, [op], none)?
+    let wrote = append(b32(jid), n, entry) else err => false
+    if wrote
+      convSync(conv)
+      return
+  fail("That message couldn't be sent. Try again.")?
+
+// ── Starting a conversation
+
+state newTo = ""
+
+action startConversation
+  let addrs = newTo.split(",").map(a => a.trim().toLowerCase()).filter(a => a != "" && a != mAddress)
+  if addrs.length == 0 fail("Write the address of someone to talk to.")?
+  if addrs.length > 31 fail("A conversation has at most 32 people.")?
+  for a in addrs
+    personOf(a)
+  let bad = addrs.filter(a => people[a] == none || people[a].bad == true)
+  if bad.length > 0 fail(`No OS account at ${bad.join(", ")}.`)?
+  personOf(mAddress)
+  let meP = people[mAddress]
+  if meP == none || meP.bad == true fail("Your own keys couldn't be checked. Try again.")?
+  let conv = crypto.randomBytes(16)
+  let ck = crypto.randomBytes(32)
+  let at = now()
+  let members: ConvMember[] = [{account: mAccount, addr: mAddress}]
+  for a in addrs
+    members.push({account: `${people[a].account}`, addr: a})
+  let keys: KeyFor[] = []
+  for m in members
+    let p = people[m.addr]
+    keys.push({account: m.account, sealed: osConvKeySeal(mSign ?? bytes.new(32), members[0], m, unb64u(`${p.x}`)?, unb64u(`${p.ek}`)?, conv, 0, ck, members, at)?})
+  convMake(b32(conv), members.map(m => ({account: m.account, addr: m.addr})), keys)?
+  journalWrite([{op: "conv.join", conv: b32(conv), epoch: 0, ck: b64uSecret(ck), members, at}])
+  newTo = ""
+  go(`/m/${b32(conv)}`)

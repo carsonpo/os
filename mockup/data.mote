@@ -1,0 +1,212 @@
+// Mock data for the UI mockup. Nothing here is real: invented people, an
+// invented organisation (Fernhill, fernhill.studio) and invented mail.
+
+shape Person
+  id: string
+  name: string
+  addr: string
+  // "here", "away" or "off"
+  presence: string
+  hue: number
+
+shape Mail
+  id: string
+  from: string
+  fromAddr: string
+  to: string
+  subject: string
+  snippet: string
+  body: string[]
+  at: string
+  day: string
+  unread: bool
+  starred: bool
+  folder: string
+  labels: string[]
+  attach: string[]
+  // true: sealed by the sender's browser (OS to OS); false: arrived over SMTP
+  sealed: bool
+  // "pass", "fail" or "": SPF, DKIM and DMARC, for mail that came over SMTP
+  auth: string
+
+shape Folder
+  id: string
+  name: string
+  icon: string
+  count: number
+
+shape Label
+  name: string
+  hue: number
+
+shape Conv
+  id: string
+  name: string
+  who: string[]
+  last: string
+  at: string
+  unread: number
+  // "org": inside Fernhill; "fed": another organisation's domain
+  scope: string
+  verified: bool
+
+shape Chat
+  id: string
+  conv: string
+  by: string
+  text: string
+  at: string
+  attach: string?
+
+shape Item
+  id: string
+  kind: string
+  name: string
+  url: string
+  user: string
+  secret: string
+  note: string
+  updated: string
+  vars: string[][]
+
+shape Member
+  id: string
+  role: string
+  // "active" or "invited"
+  state: string
+  keys: number
+  seen: string
+
+shape Domain
+  name: string
+  // "verified", "pending" or "failing"
+  state: string
+  mailboxes: number
+
+shape Rec
+  kind: string
+  host: string
+  value: string
+  ok: bool
+
+shape Key
+  id: string
+  name: string
+  kind: string
+  added: string
+  used: string
+
+shape Device
+  id: string
+  name: string
+  kind: string
+  trusted: bool
+  here: bool
+  seen: string
+
+fn people(): Person[] = [
+  {id: "me", name: "Ada Okafor", addr: "ada@fernhill.studio", presence: "here", hue: 222},
+  {id: "tobias", name: "Tobias Lindqvist", addr: "tobias@fernhill.studio", presence: "here", hue: 160},
+  {id: "priya", name: "Priya Raman", addr: "priya@fernhill.studio", presence: "away", hue: 290},
+  {id: "dante", name: "Dante Morales", addr: "dante@fernhill.studio", presence: "off", hue: 25},
+  {id: "noor", name: "Noor Haddad", addr: "noor@kestrel.works", presence: "here", hue: 340},
+  {id: "sam", name: "Sam Whitfield", addr: "sam@os.email", presence: "off", hue: 200},
+  {id: "lena", name: "Lena Brandt", addr: "lena@kestrel.works", presence: "away", hue: 95}
+]
+
+fn person(id: string): Person = people().find(p => p.id == id) ?? {id, name: id, addr: "", presence: "off", hue: 0}
+
+fn folders(): Folder[] = [
+  {id: "inbox", name: "Inbox", icon: "inbox", count: 4},
+  {id: "starred", name: "Starred", icon: "star", count: 0},
+  {id: "drafts", name: "Drafts", icon: "file-pen", count: 1},
+  {id: "sent", name: "Sent", icon: "send", count: 0},
+  {id: "archive", name: "Archive", icon: "archive", count: 0},
+  {id: "spam", name: "Spam", icon: "shield-alert", count: 2},
+  {id: "trash", name: "Trash", icon: "trash-2", count: 0}
+]
+
+fn labels(): Label[] = [
+  {name: "Clients", hue: 222},
+  {name: "Finance", hue: 150},
+  {name: "Hiring", hue: 30},
+  {name: "Imported", hue: 270}
+]
+
+fn seedMail(): Mail[] = [
+  {id: "m1", from: "Noor Haddad", fromAddr: "noor@kestrel.works", to: "ada@fernhill.studio", subject: "Revised scope for the Kestrel site", snippet: "Thanks for the call this morning. I've folded your notes into the attached scope and moved the launch to…", body: ["Hi Ada,", "Thanks for the call this morning. I've folded your notes into the attached scope and moved the launch to the second week of February, which gives Priya the extra sprint she asked for.", "Two open questions on our side: do we keep the photo archive on the current host until March, and who signs off on copy? I'd suggest Lena for both.", "Talk Thursday,", "Noor"], at: "9:41", day: "Today", unread: true, starred: true, folder: "inbox", labels: ["Clients"], attach: ["kestrel-scope-v3.pdf"], sealed: true, auth: ""},
+  {id: "m2", from: "Tobias Lindqvist", fromAddr: "tobias@fernhill.studio", to: "team@fernhill.studio", subject: "Workshop is closed Friday", snippet: "Heads up: the landlord is replacing the roof, so the workshop is closed all Friday. Bring anything you need home…", body: ["Heads up: the landlord is replacing the roof, so the workshop is closed all Friday.", "Bring anything you need home on Thursday. The server cupboard stays powered.", "— T"], at: "8:12", day: "Today", unread: true, starred: false, folder: "inbox", labels: [], attach: [], sealed: true, auth: ""},
+  {id: "m3", from: "Northbank Payments", fromAddr: "receipts@northbank-pay.example", to: "ada@fernhill.studio", subject: "Your invoice INV-2291 has been paid", snippet: "Kestrel Works paid €4,800.00 against invoice INV-2291. The funds will arrive in your account within two…", body: ["Kestrel Works paid €4,800.00 against invoice INV-2291.", "The funds will arrive in your account within two working days.", "Northbank Payments"], at: "7:03", day: "Today", unread: true, starred: false, folder: "inbox", labels: ["Finance"], attach: ["INV-2291.pdf"], sealed: false, auth: "pass"},
+  {id: "m4", from: "Priya Raman", fromAddr: "priya@fernhill.studio", to: "ada@fernhill.studio", subject: "Re: type scale for the Kestrel pages", snippet: "I tried 17/1.55 for body and it reads much better on phones. Screens attached; the headline sizes…", body: ["I tried 17/1.55 for body and it reads much better on phones. Screens attached.", "The headline sizes still feel loud on desktop. Can we look at them together tomorrow?", "P"], at: "Yesterday", day: "Yesterday", unread: true, starred: false, folder: "inbox", labels: ["Clients"], attach: ["phone-1.png", "phone-2.png", "desktop.png"], sealed: true, auth: ""},
+  {id: "m5", from: "Sam Whitfield", fromAddr: "sam@os.email", to: "ada@fernhill.studio", subject: "Coffee next week?", snippet: "I'm in town Tuesday to Thursday. Would love to hear how the move off the old mail host went…", body: ["I'm in town Tuesday to Thursday. Would love to hear how the move off the old mail host went.", "Sam"], at: "Yesterday", day: "Yesterday", unread: false, starred: false, folder: "inbox", labels: [], attach: [], sealed: true, auth: ""},
+  {id: "m6", from: "Lena Brandt", fromAddr: "lena@kestrel.works", to: "ada@fernhill.studio", subject: "Photo archive access", snippet: "Could you share the archive with me? I only need read access until we've picked the hero shots…", body: ["Could you share the archive with me? I only need read access until we've picked the hero shots.", "Thanks!", "Lena"], at: "Mon", day: "Earlier this week", unread: false, starred: true, folder: "inbox", labels: ["Clients"], attach: [], sealed: true, auth: ""},
+  {id: "m7", from: "Hollis & Grey Recruiting", fromAddr: "jobs@hollisgrey.example", to: "ada@fernhill.studio", subject: "Three designers for your shortlist", snippet: "Following up on your brief, here are three people who have shipped multi-brand systems and are open to…", body: ["Following up on your brief, here are three people who have shipped multi-brand systems and are open to contract work from January.", "Profiles attached.", "Hollis & Grey"], at: "Mon", day: "Earlier this week", unread: false, starred: false, folder: "inbox", labels: ["Hiring"], attach: ["shortlist.pdf"], sealed: false, auth: "pass"},
+  {id: "m8", from: "Google", fromAddr: "no-reply@accounts.google.example", to: "ada.okafor@gmail.example", subject: "Your data export is ready", snippet: "The export you asked for on 12 November is ready to download. It contains Mail (1 file, 4.2 GB)…", body: ["The export you asked for on 12 November is ready to download.", "It contains Mail (1 file, 4.2 GB)."], at: "12 Nov", day: "Older", unread: false, starred: false, folder: "inbox", labels: ["Imported"], attach: [], sealed: false, auth: "pass"},
+  {id: "m9", from: "Account security", fromAddr: "security@paypa1-alerts.example", to: "ada@fernhill.studio", subject: "Unusual sign-in: confirm your account", snippet: "We noticed a sign-in from a new device. Confirm your details within 24 hours or your account will be…", body: ["We noticed a sign-in from a new device. Confirm your details within 24 hours or your account will be suspended."], at: "Sun", day: "Earlier this week", unread: true, starred: false, folder: "spam", labels: [], attach: [], sealed: false, auth: "fail"},
+  {id: "m10", from: "Ada Okafor", fromAddr: "ada@fernhill.studio", to: "noor@kestrel.works", subject: "Kestrel: notes from today", snippet: "Draft — Noor, here are the three things I'd like us to settle before…", body: ["Noor, here are the three things I'd like us to settle before the scope is signed:"], at: "10:02", day: "Today", unread: false, starred: false, folder: "drafts", labels: ["Clients"], attach: [], sealed: true, auth: ""}
+]
+
+fn convs(): Conv[] = [
+  {id: "c1", name: "Noor Haddad", who: ["noor"], last: "Perfect, sending the contract over now", at: "10:14", unread: 2, scope: "fed", verified: true},
+  {id: "c2", name: "Kestrel launch", who: ["noor", "lena", "priya"], last: "Lena: hero shots are in the shared album", at: "9:55", unread: 0, scope: "fed", verified: true},
+  {id: "c3", name: "Tobias Lindqvist", who: ["tobias"], last: "You: can you check the router before Friday?", at: "Yesterday", unread: 0, scope: "org", verified: true},
+  {id: "c4", name: "Priya Raman", who: ["priya"], last: "📎 desktop.png", at: "Yesterday", unread: 0, scope: "org", verified: true},
+  {id: "c5", name: "Sam Whitfield", who: ["sam"], last: "Tuesday works", at: "Mon", unread: 0, scope: "fed", verified: false},
+  {id: "c6", name: "Fernhill", who: ["tobias", "priya", "dante"], last: "Dante: who has the spare YubiKey?", at: "Sun", unread: 0, scope: "org", verified: true}
+]
+
+fn seedChats(): Chat[] = [
+  {id: "x1", conv: "c1", by: "noor", text: "Morning! Did the revised scope come through okay?", at: "9:44", attach: none},
+  {id: "x2", conv: "c1", by: "me", text: "It did, thanks. Feb launch works for us.", at: "9:51", attach: none},
+  {id: "x3", conv: "c1", by: "me", text: "One thing: can Lena own copy sign-off? She knows the brand better than anyone on our side.", at: "9:51", attach: none},
+  {id: "x4", conv: "c1", by: "noor", text: "Yes, that was going to be my suggestion too.", at: "10:12", attach: none},
+  {id: "x5", conv: "c1", by: "noor", text: "Perfect, sending the contract over now", at: "10:14", attach: "kestrel-contract.pdf"},
+  {id: "x6", conv: "c2", by: "lena", text: "hero shots are in the shared album", at: "9:55", attach: none},
+  {id: "x7", conv: "c5", by: "sam", text: "Tuesday works", at: "Mon", attach: none}
+]
+
+fn seedItems(): Item[] = [
+  {id: "v1", kind: "login", name: "Northbank Business", url: "northbank-pay.example", user: "ada@fernhill.studio", secret: "kT9#vQ2!mWz8&pLx", note: "", updated: "3 days ago", vars: []},
+  {id: "v2", kind: "totp", name: "Domain registrar", url: "registrar.example", user: "fernhill", secret: "JBSWY3DPEHPK3PXP", note: "", updated: "2 weeks ago", vars: []},
+  {id: "v3", kind: "login", name: "Studio Wi-Fi", url: "", user: "Fernhill-5G", secret: "harbour-lantern-cobalt-42", note: "Guest network is Fernhill-Guest, no password.", updated: "1 month ago", vars: []},
+  {id: "v4", kind: "env", name: "kestrel-site", url: "", user: "", secret: "", note: "", updated: "yesterday", vars: [["STRIPE_KEY", "sk_live_51H…q8Zr"], ["DATABASE_URL", "postgres://kestrel@db…/site"], ["MAPS_TOKEN", "pk.ey…xQ2"]]},
+  {id: "v5", kind: "totp", name: "Cloud console", url: "console.example", user: "ada@fernhill.studio", secret: "KRSXG5CTMVRXEZLU", note: "", updated: "4 months ago", vars: []},
+  {id: "v6", kind: "note", name: "Office alarm", url: "", user: "", secret: "", note: "Code 4417, then # within 30 seconds. Monitoring company: 0800 555 0199.", updated: "6 months ago", vars: []},
+  {id: "v7", kind: "login", name: "Accounting", url: "ledger.example", user: "ada", secret: "Wm4!rT8$nB2@kQ7z", note: "", updated: "1 week ago", vars: []}
+]
+
+fn members(): Member[] = [
+  {id: "me", role: "Owner", state: "active", keys: 2, seen: "now"},
+  {id: "tobias", role: "Admin", state: "active", keys: 2, seen: "now"},
+  {id: "priya", role: "Member", state: "active", keys: 1, seen: "1 h ago"},
+  {id: "dante", role: "Member", state: "active", keys: 2, seen: "Yesterday"}
+]
+
+fn invites(): string[][] = [
+  ["mira@fernhill.studio", "Member", "Expires in 6 days"],
+  ["jon@fernhill.studio", "Member", "Expires tomorrow"]
+]
+
+fn domains(): Domain[] = [
+  {name: "fernhill.studio", state: "verified", mailboxes: 6},
+  {name: "fernhill.co", state: "pending", mailboxes: 0}
+]
+
+fn records(): Rec[] = [
+  {kind: "TXT", host: "_os.fernhill.co", value: "v=os1; fp=4721 9930 1846 0257 6613; srv=os.software", ok: true},
+  {kind: "MX", host: "fernhill.co", value: "10 mx1.os.email · 20 mx2.os.email", ok: true},
+  {kind: "TXT", host: "fernhill.co", value: "v=spf1 include:_spf.os.email -all", ok: false},
+  {kind: "TXT", host: "os1._domainkey.fernhill.co", value: "v=DKIM1; k=ed25519; p=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=", ok: false},
+  {kind: "TXT", host: "_dmarc.fernhill.co", value: "v=DMARC1; p=reject; rua=mailto:dmarc@os.email", ok: false}
+]
+
+fn passkeys(): Key[] = [
+  {id: "k1", name: "YubiKey 5C NFC", kind: "Security key", added: "12 Oct 2026", used: "Today"},
+  {id: "k2", name: "MacBook Touch ID", kind: "This device", added: "12 Oct 2026", used: "Today"}
+]
+
+fn devices(): Device[] = [
+  {id: "d1", name: "MacBook Pro · Safari", kind: "laptop", trusted: true, here: true, seen: "Now"},
+  {id: "d2", name: "iPhone 16 · OS Mail app", kind: "smartphone", trusted: true, here: false, seen: "12 min ago"},
+  {id: "d3", name: "Studio desktop · Firefox", kind: "monitor", trusted: false, here: false, seen: "3 days ago"}
+]

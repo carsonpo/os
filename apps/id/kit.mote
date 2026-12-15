@@ -1,0 +1,78 @@
+// The Emergency Kit (PLAN.md §4.1 step 6): one page, made in the page, saved by the person.
+// It holds the address, the phrase as twelve numbered words, a QR code of both, a blank for the
+// password, and where to sign in. It never leaves the device: nothing here calls the back end.
+
+use "pkg:qr/qr.mote"
+
+fn kitSignInAt(): string = "https://id.os.software/signin"
+
+// What the QR code says, for the sign-in screen's scanner: "OSID1 {address} {the twelve words}".
+fn kitQrText(address: string, phrase: string): string = `OSID1 ${address} ${phrase}`
+
+fn kitRead(text: string): json
+  let p = text.trim().split(" ")
+  if p.length != 14 || p[0] != "OSID1" return none
+  return {address: p[1], key: p.slice(2).join(" ")}
+
+fn kitPdf(address: string, key: bytes): bytes
+  let grid = qrGrid(kitQrText(address, osidPhraseShown(key)?))?
+  let cell = 4.5
+  let side = grid.size * cell
+  let left = 595.28 - 56 - side
+  let squares: json[] = []
+  // Each row's dark runs as one rectangle, a hair taller than a module, so no seam shows between
+  // rows or modules (a seam can stop a camera reading it).
+  for y in [...Array(grid.size).keys()]
+    let x = 0
+    while x < grid.size
+      if grid.dark[y * grid.size + x]
+        let run = 1
+        while x + run < grid.size && grid.dark[y * grid.size + x + run]
+          run += 1
+        squares.push(pdf.rect(left + x * cell, 56 + y * cell, run * cell, cell + 0.3, {fill: "#000000", stroke: "none"}))
+        x += run
+      else
+        x += 1
+  return pdf.make([
+    pdf.heading("OS Emergency Kit"),
+    pdf.text("Keep this page somewhere safe, away from your devices. With your password, it lets you sign in on a new device. Nobody can recover your account without it, not even OS.", {width: 300, color: "#444444"}),
+    pdf.space(18),
+    pdf.text("Address", {bold: true, size: 10, color: "#666666"}),
+    pdf.text(address, {size: 13}),
+    pdf.space(10),
+    pdf.text("Phrase", {bold: true, size: 10, color: "#666666"}),
+    ...kitWordLines(key)?,
+    pdf.space(10),
+    pdf.text("Password (write it here, or keep it in your head)", {bold: true, size: 10, color: "#666666"}),
+    pdf.space(26),
+    pdf.rule({color: "#999999"}),
+    pdf.space(10),
+    pdf.text("Sign in at", {bold: true, size: 10, color: "#666666"}),
+    pdf.text(kitSignInAt(), {size: 12}),
+    pdf.space(16),
+    pdf.text("The square code holds the address and the phrase, not the password. The sign-in screen can read it with a camera.", {size: 9.5, color: "#666666", width: 300}),
+    ...squares,
+  ], {title: "OS Emergency Kit", size: "A4"})?
+
+// The twelve words, numbered, three lines of four.
+fn kitWordLines(key: bytes): json[]
+  let w = osidPhraseShown(key)?.split(" ")
+  let lines: json[] = []
+  for row in [0, 1, 2]
+    lines.push(pdf.text([0, 1, 2, 3].map(i => `${row * 4 + i + 1}. ${w[row * 4 + i]}`.padEnd(15, " ")).join(""), {font: "Courier", size: 12.5}))
+  return lines
+
+action saveKit
+  if idAddress == "" fail("Make the account first.")?
+  fs.save(kitPdf(idAddress, suKey)?, "OS Emergency Kit.pdf")?
+
+// Reads a kit's QR code from a photo or a picture of it, and fills in the sign-in screen.
+action scanKit
+  let f = fs.pick("image/*", {camera: "back"})?
+  if f == none return
+  let picture = img.decode(f.data, {fit: 1600})?
+  let codes = scan.read(picture)?
+  let found = codes.map(c => kitRead(c.text)).find(k => k != none)
+  if found == none fail("No Emergency Kit code was found in that picture.")?
+  siAddress = `${found.address}`
+  siKey = `${found.key}`

@@ -1,0 +1,381 @@
+// The identity back end: accounts, passkeys, sign-up and sign-in (docs/PROTOCOL.md §2 and §3,
+// PLAN.md §23.1). No model here has a rule, so no page can read or write one: every way in is a
+// `server fn` below.
+//
+// Settings: ID_RP_ID, ID_ORIGINS (webauthn.mote); OS_MAIL_DOMAIN ("os.email" unset);
+// SIGNUP_POW_BITS (20 unset). Secret: FAKE_SECRET, 64 hex digits (PROTOCOL §3.2).
+
+model Account
+  // The account id: 26 characters of b32, made by the page at sign-up (the slot AAD names it).
+  id: string key
+  // The Mote account it signs in as.
+  user: string
+  login: string
+  authPk: bytes
+  address: string
+  scheme: string = "osid/v1"
+  keyring: bytes
+  made: time = now
+  unique user
+  unique login
+  unique address
+
+model Passkey
+  // The credential id, base64url.
+  cred: string key
+  account: string
+  // What the person calls it ("Phone", "YubiKey in the drawer").
+  name: string = ""
+  key: json
+  alg: string
+  counter: number = 0
+  aaguid: string = ""
+  backup: bool = false
+  prfSalt: bytes
+  wrapNonce: bytes
+  wrapCt: bytes
+  made: time = now
+  last: time = 0
+  index account
+
+// A challenge handed out, by the hash of its base64url text: for which sign-in id or name, of
+// which kind ("login", "signup", "add"), until when, whether spent. A proof of work, once taken,
+// is kept here too (kind "pow"), so it is not taken twice.
+model Challenge
+  hash: string key
+  login: string
+  kind: string
+  salt: bytes?
+  until: time
+  used: bool = false
+  index until
+
+shape Cred
+  id: bytes
+  salt: bytes
+
+shape LoginStart
+  challenge: bytes
+  creds: Cred[]
+
+shape Wrap
+  cred: bytes
+  nonce: bytes
+  ct: bytes
+
+shape LoginDone
+  account: string
+  scheme: string
+  address: string
+  wraps: Wrap[]
+  keyring: bytes
+
+shape AppRing
+  app: string
+  ct: bytes
+
+shape Signup
+  name: string
+  account: string
+  loginId: string
+  authPk: bytes
+  // The identity key's public half; the account's keys for each keyed app, signed by it; the
+  // personal mailbox's record, signed by it; and each app's private keys sealed under that app's
+  // key (mail's with the mailbox's ring).
+  identityPk: bytes
+  appkeys: OsRecord[]
+  mailbox: OsRecord
+  appRings: AppRing[]
+  // What the first passkey is called.
+  passkeyName: string
+  made: PasskeyMade
+  sig: bytes
+  wrapNonce: bytes
+  wrapCt: bytes
+  keyring: bytes
+
+shape AddPasskey
+  name: string
+  made: PasskeyMade
+  wrapNonce: bytes
+  wrapCt: bytes
+
+// The one sentence for every failed sign-in (PLAN.md §22.6).
+fn signinWords(): string = "Couldn't sign in. Check your password and phrase."
+
+fn signinNo(why: string): bool
+  log.warn("sign-in refused", {why})
+  fail(signinWords(), {kind: "signin"})?
+  return false
+
+fn mailDomain(): string = env("OS_MAIL_DOMAIN") == "" ? "os.email" : env("OS_MAIL_DOMAIN")
+
+fn powBits(): number = env("SIGNUP_POW_BITS") == "" ? 20 : Number(env("SIGNUP_POW_BITS"))
+
+fn fakeSecret(): bytes
+  let s = bytes.hex(secret("FAKE_SECRET")) else bytes.new(0)
+  if s.length != 32 fail("FAKE_SECRET is not 64 hex digits", {kind: "config"})?
+  return s
+
+// Names nobody may take: the mail system's own, and ones that would mislead.
+fn reservedNames(): string[] = ["abuse", "admin", "administrator", "billing", "help", "hostmaster", "info", "mailer-daemon", "no-reply", "noreply", "os", "postmaster", "root", "security", "support", "system", "team", "webmaster", "www"]
+
+// A name as it is kept: 3 to 32 of a-z, 0-9, ".", "_" and "-", starting and ending with a letter
+// or digit, no two dots together. Fails with the reason.
+fn nameOk(name: string): string
+  let n = name.trim().toLowerCase()
+  if n.length < 3 || n.length > 32 fail("A name is 3 to 32 characters.", {kind: "name"})?
+  if !onlyOf(n, "abcdefghijklmnopqrstuvwxyz0123456789._-") fail("Use letters, digits, dots, dashes and underscores.", {kind: "name"})?
+  let ends = "abcdefghijklmnopqrstuvwxyz0123456789"
+  if !ends.includes(n[0]) || !ends.includes(n[n.length - 1]) fail("Start and end with a letter or a digit.", {kind: "name"})?
+  if n.includes("..") fail("Two dots cannot be together.", {kind: "name"})?
+  if reservedNames().includes(n) fail("That name is taken.", {kind: "taken"})?
+  return n
+
+fn loginIdOk(loginId: string): bool = loginId.length == 26 && onlyOf(loginId, b32Alphabet())
+
+// A new challenge, kept by the hash of its text for five minutes, good once.
+fn newChallenge(login: string, kind: string, salt: bytes): bytes
+  let c = crypto.randomBytes(32)
+  Challenge.add({hash: crypto.hash(c.base64url())?, login, kind, salt, until: now() + 300000})?
+  return c
+
+// The challenge the client data names, spent: whatever follows, it is not good again. None if it
+// was not made here for this login and kind, or was used, or is past.
+fn spend(clientData: string, login: string, kind: string): Challenge?
+  let text = waChallengeOf(clientData)
+  if text == "" return none
+  let key = crypto.hash(text)?
+  let n = Challenge.setAll({hash: key, login, kind, used: false, until: after(now())}, {used: true})?
+  return n == 1 ? Challenge.get(key)? : none
+
+// The proof of work of a sign-up: "{minute}.{b64u nonce}", where SHA-256 of
+// "osid/v1/signup {minute} {name}" ‖ nonce begins with powBits() zero bits, made within ten minutes.
+fn powOk(name: string, pow: string): bool
+  let parts = pow.split(".")
+  if parts.length != 2 return false
+  let minute = Number(parts[0])
+  if !Number.isInteger(minute) || Math.abs(minute - Math.floor(now() / 60000)) > 10 return false
+  let nonce = unb64u(parts[1]) else bytes.new(0)
+  if nonce.length < 4 || nonce.length > 64 return false
+  return leadingZeros(sha([bytes(`osid/v1/signup ${minute} ${name}`), nonce])?, powBits())
+
+// How many zero bits a sign-up's proof of work needs, for the page to make one.
+server fn signupBits(): number requires anyone
+  return powBits()
+
+// What a page's sign-up proof of work is stamped with: the minute by this server's clock, so a
+// device whose clock is off still makes one that holds.
+shape PowAsk
+  bits: number
+  minute: number
+
+server fn signupPowAsk(): PowAsk requires anyone limit 60 per minute by ip
+  return {bits: powBits(), minute: Math.floor(now() / 60000)}
+
+// Ends this session.
+server fn signOut(): bool requires anyone
+  auth.signOut()?
+  return true
+
+// Whether a name can be had, as it is typed. (Taken, reserved and malformed all say no.)
+server fn available(name: string): bool requires anyone limit 60 per minute by ip
+  let n = nameOk(name) else ""
+  if n == "" return false
+  return Account.find({address: `${n}@${mailDomain()}`})?.length == 0
+
+// Sign-up, first half: the name is checked, the proof of work spent, and a challenge and a fresh
+// PRF salt given for the first passkey.
+server fn signupBegin(name: string, pow: string): LoginStart requires anyone limit 10 per minute by ip
+  let n = nameOk(name)?
+  if !powOk(n, pow)? fail("The sign-up check didn't hold. Try again.", {kind: "pow"})?
+  let powKey = crypto.hash(`pow ${pow}`)?
+  atomic
+    if Challenge.get(powKey)? != none fail("The sign-up check didn't hold. Try again.", {kind: "pow"})?
+    Challenge.add({hash: powKey, login: n, kind: "pow", until: now() + 1200000, used: true})?
+  if Account.find({address: `${n}@${mailDomain()}`})?.length > 0 fail("That name is taken.", {kind: "taken"})?
+  let salt = crypto.randomBytes(32)
+  return {challenge: newChallenge(n, "signup", salt)?, creds: [{id: bytes.new(0), salt}]}
+
+// Sign-up, second half: the passkey and the sign-in key are checked against the challenge, and
+// the account, its passkey and its keyring are written together, or none of them.
+server fn signupFinish(s: Signup): string requires anyone limit 10 per minute by ip
+  let n = nameOk(s.name)?
+  let row = spend(s.made.clientData, n, "signup")?
+  if row == none fail("That took too long. Start again.", {kind: "expired"})?
+  if !loginIdOk(s.loginId) || s.authPk.length != 32 fail("That sign-up is not well formed.", {kind: "invalid"})?
+  let account = unb32(s.account) else bytes.new(0)
+  if account.length != 16 fail("That sign-up is not well formed.", {kind: "invalid"})?
+  if s.wrapNonce.length != 12 || s.wrapCt.length != 76 || s.keyring.length == 0 fail("That sign-up is not well formed.", {kind: "invalid"})?
+  let challenge = bytes.base64url(waChallengeOf(s.made.clientData))?
+  let made = waCheckCreate(s.made, challenge)?
+  if made == none fail("That passkey couldn't be used. Try another.", {kind: "passkey"})?
+  let msg = osidLoginMessageOf(challenge, made?.authenticator ?? bytes.new(0), made?.clientDataHash ?? bytes.new(32))?
+  if !crypto.ed25519.verify(s.authPk, msg, s.sig)? fail("That sign-up is not well formed.", {kind: "invalid"})?
+  let address = `${n}@${mailDomain()}`
+  // The handle: each keyed app's keys and the personal mailbox checked under the identity key,
+  // then the whole signed by the operator.
+  if s.identityPk.length != 32 fail("That sign-up is not well formed.", {kind: "invalid"})?
+  let apps: string[] = []
+  for r in s.appkeys
+    let ak = osAppKeysCheck(s.identityPk, s.account, r) else err => none
+    if ak == none || apps.includes(ak?.app ?? "") fail("That sign-up is not well formed.", {kind: "invalid"})?
+    apps.push(ak?.app ?? "")
+  if apps.length != osidKeyedApps().length || !osidKeyedApps().every(a => apps.includes(a)) fail("That sign-up is not well formed.", {kind: "invalid"})?
+  if s.appRings.length != apps.length || !s.appRings.every(r => apps.includes(r.app)) fail("That sign-up is not well formed.", {kind: "invalid"})?
+  let box = osMailboxCheck(s.mailbox, [s.identityPk], address) else err => none
+  if box == none || box?.kind != "personal" fail("That sign-up is not well formed.", {kind: "invalid"})?
+  let handle = osRecordMake(operatorSeed()?, "handle", osHandleValue(address, s.account, s.identityPk, s.appkeys, s.mailbox, false))?
+  let handlePath = osHandlePath(address)?
+  let user = ""
+  atomic
+    if Account.find({address})?.length > 0 fail("That name is taken.", {kind: "taken"})?
+    if Account.find({login: s.loginId})?.length > 0 || Account.get(s.account)? != none fail("That sign-up is not well formed.", {kind: "invalid"})?
+    if Passkey.get(made?.credential ?? "")? != none fail("That passkey is in use already.", {kind: "passkey"})?
+    let mote = auth.create()?
+    user = mote.id
+    Account.add({id: s.account, user, login: s.loginId, authPk: s.authPk, address, keyring: s.keyring})?
+    Passkey.add({cred: made?.credential ?? "", account: s.account, name: passkeyNameOk(s.passkeyName, 1), key: made?.key, alg: made?.alg ?? "", counter: made?.counter ?? 0, aaguid: made?.aaguid ?? "", backup: made?.backup ?? false, prfSalt: row?.salt ?? bytes.new(0), wrapNonce: s.wrapNonce, wrapCt: s.wrapCt})?
+    for r in s.appRings
+      AppKeyring.add({key: `${s.account}/${r.app}`, ct: r.ct})?
+    putRecord(handlePath, handle)?
+  auth.signInAs(user, {second: true})?
+  log.info("account made", {account: s.account})
+  return s.account
+
+// A passkey's name as kept: trimmed, at most 40 characters; "Passkey n" when none is given.
+fn passkeyNameOk(name: string, n: number): string
+  let t = name.trim().slice(0, 40)
+  return t == "" ? `Passkey ${n}` : t
+
+// Sign-in, first half (PROTOCOL §3.1). Never fails for an unknown sign-in id: it answers with
+// credentials made up from FAKE_SECRET (§3.2), so that it says nothing of whether one exists.
+server fn loginBegin(loginId: string): LoginStart requires anyone limit 30 per minute by ip
+  auth.limit(loginId)?
+  if !loginIdOk(loginId) signinNo("a malformed sign-in id")?
+  let found = Account.find({login: loginId})?
+  let creds: Cred[] = []
+  if found.length == 1
+    for p in Passkey.find({account: found[0].id}, {order: "made"})?
+      creds.push({id: bytes.base64url(p.cred)?, salt: p.prfSalt})
+  else
+    for f in osidFakeAnswer(fakeSecret()?, loginId)?
+      creds.push({id: f.id, salt: f.salt})
+  return {challenge: newChallenge(loginId, "login", bytes.new(0))?, creds}
+
+// Sign-in, second half: the passkey's answer and the sign-in key's signature, checked together.
+// Every cause of failure fails the same way (signinNo); the log says which.
+server fn loginFinish(loginId: string, got: PasskeyGot, sig: bytes): LoginDone requires anyone limit 30 per minute by ip
+  auth.limit(loginId)?
+  let row = spend(got.clientData, loginId, "login")?
+  if row == none signinNo("no such challenge, or used, or past")?
+  let found = Account.find({login: loginId})?
+  if found.length != 1 signinNo("no such sign-in id")?
+  let account = found[0]
+  let p = Passkey.get(got.id)?
+  if p == none || p?.account != account.id signinNo("not a passkey of this account")?
+  let challenge = bytes.base64url(waChallengeOf(got.clientData))?
+  let checked = waCheckGet(got, challenge, p?.cred ?? "", p?.key, p?.alg ?? "", p?.counter ?? 0)?
+  if checked == none signinNo("the passkey's answer")?
+  let msg = osidLoginMessageOf(challenge, checked?.authenticator ?? bytes.new(0), checked?.clientDataHash ?? bytes.new(32))?
+  if !crypto.ed25519.verify(account.authPk, msg, sig)? signinNo("the sign-in key's signature")?
+  Passkey.set(p?.cred ?? "", {counter: checked?.counter ?? 0, last: now()})?
+  auth.signInAs(account.user, {second: true})?
+  return {account: account.id, scheme: account.scheme, address: account.address, wraps: [{cred: bytes.base64url(p?.cred ?? "")?, nonce: p?.wrapNonce ?? bytes.new(0), ct: p?.wrapCt ?? bytes.new(0)}], keyring: account.keyring}
+
+// The account of whoever is signed in.
+fn mine(): Account
+  let me = auth.me()?
+  let found = Account.find({user: me?.id ?? ""})?
+  if found.length != 1 fail("Sign in first.", {kind: "signin"})?
+  return found[0]
+
+// The most passkeys an account may have (PROTOCOL §2.1).
+fn passkeyCap(): number = 5
+
+// Another passkey, first half: a challenge; the passkeys it must not repeat (their ids, with no
+// salt); and last, with no id, the fresh salt the new one's PRF output is to be asked with.
+server fn passkeyAddBegin(): LoginStart requires signedIn limit 10 per minute
+  let a = mine()?
+  let have = Passkey.find({account: a.id})?
+  if have.length >= passkeyCap() fail("This account has five passkeys already.", {kind: "limited"})?
+  let salt = crypto.randomBytes(32)
+  return {challenge: newChallenge(a.id, "add", salt)?, creds: [...have.map(p => ({id: bytes.base64url(p.cred)?, salt: bytes.new(0)})), {id: bytes.new(0), salt}]}
+
+// Second half: the new passkey's slot, made in the unlocked page. At most five, counted in the
+// same turn as the write.
+server fn passkeyAddFinish(n: AddPasskey): bool requires signedIn limit 10 per minute
+  let a = mine()?
+  let row = spend(n.made.clientData, a.id, "add")?
+  if row == none fail("That took too long. Start again.", {kind: "expired"})?
+  if n.wrapNonce.length != 12 || n.wrapCt.length != 76 fail("That is not well formed.", {kind: "invalid"})?
+  let made = waCheckCreate(n.made, bytes.base64url(waChallengeOf(n.made.clientData)) else bytes.new(0))?
+  if made == none fail("That passkey couldn't be used. Try another.", {kind: "passkey"})?
+  atomic
+    let count = Passkey.find({account: a.id})?.length
+    if count >= passkeyCap() fail("This account has five passkeys already.", {kind: "limited"})?
+    if Passkey.get(made?.credential ?? "")? != none fail("That passkey is in use already.", {kind: "passkey"})?
+    Passkey.add({cred: made?.credential ?? "", account: a.id, name: passkeyNameOk(n.name, count + 1), key: made?.key, alg: made?.alg ?? "", counter: made?.counter ?? 0, aaguid: made?.aaguid ?? "", backup: made?.backup ?? false, prfSalt: row?.salt ?? bytes.new(0), wrapNonce: n.wrapNonce, wrapCt: n.wrapCt})?
+  return true
+
+// ---- Handing an app its key (PROTOCOL §4.4) and its first sign-in (PLAN.md §4.5)
+
+// A sign-in token for one app, made for whoever is signed in here: kept by its hash, good once,
+// for 120 seconds, for that app and that app's one-time key.
+model Grant
+  hash: string key
+  account: string
+  app: string
+  appPk: bytes
+  until: time
+  used: bool = false
+  index until
+
+shape Redeemed
+  account: string
+  address: string
+  // That app's keyring, sealed under its own key (the identity app cannot read it either).
+  keyring: bytes
+
+server fn grant(app: string, appPk: bytes): bytes requires signedIn limit 30 per minute
+  if !osidApps().includes(app) || app == "id" fail("No such app.", {kind: "invalid"})?
+  if appPk.length != 32 fail("That is not well formed.", {kind: "invalid"})?
+  let a = mine()?
+  let token = crypto.randomBytes(32)
+  Grant.add({hash: crypto.hash(token.base64url())?, account: a.id, app, appPk, until: now() + 120000})?
+  return token
+
+// An app's back end redeems a token (an `extern server fn` there, signed with MOTE_PEER_SECRET).
+// Spent whatever follows; refused for another app, another key, a second time, or after 120 s.
+server fn redeem(token: bytes, app: string, appPk: bytes): Redeemed requires peer
+  let key = crypto.hash(token.base64url())?
+  let n = Grant.setAll({hash: key, app, used: false, until: after(now())}, {used: true})?
+  let g = n == 1 ? Grant.get(key)? : none
+  if g == none || !crypto.equal(g?.appPk ?? bytes.new(0), appPk)
+    log.warn("a token was refused", {app})
+    fail("That sign-in token is not good.", {kind: "token"})?
+  let a = Account.get(g?.account ?? "")?
+  if a == none fail("That sign-in token is not good.", {kind: "token"})?
+  let ring = AppKeyring.get(`${a?.id ?? ""}/${app}`)?
+  return {account: a?.id ?? "", address: a?.address ?? "", keyring: ring?.ct ?? bytes.new(0)}
+
+// Old challenges go, each hour.
+server every 3600000
+  Challenge.del({until: before(now() - 3600000)})?
+  Grant.del({until: before(now() - 3600000)})?
+
+// An account's passkeys' credential ids (base64url), for an app's own device record: public, and
+// only to the apps' back ends (signed with MOTE_PEER_SECRET).
+server fn passkeyIdsOf(account: string): string[] requires peer
+  return Passkey.find({account}, {order: "made"})?.map(p => p.cred)
+
+// An account's certified Ed25519 app signing public key from its handle record, for an app's own
+// signed session renewal (PROTOCOL §3.3). Empty bytes when the app has no signing key on the handle.
+server fn appSignKeyOf(account: string, app: string): bytes requires peer
+  let a = Account.get(account)?
+  if a == none return bytes.new(0)
+  let raw = wireAt(osHandlePath(a?.address ?? "")?) else none
+  if raw == none return bytes.new(0)
+  let h = osHandleCheck(osRecordFromWire(raw)?, [operatorPk()?]) else err => none
+  let ak = (h?.apps ?? []).find(x => x.app == app)
+  return ak == none ? bytes.new(0) : (ak?.sign ?? bytes.new(0))

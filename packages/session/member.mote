@@ -1,0 +1,98 @@
+// An app's back end that knows its people only as OS accounts (PLAN.md §24.5.3; PROTOCOL §4.4):
+// a sign-in through the identity app's token, a member row for each account, and the account's
+// passkeys' ids for this device's own record. The vault and chat take it; mail, whose sign-in
+// also opens mailboxes, has its own.
+//
+// The program says which app it is (`memberApp()`: "vault", "chat", …: what the token was made
+// for). Settings: ID_BACKEND (the identity back end), MOTE_PEER_SECRET (shared with it).
+//
+//   use "pkg:session/member.mote"       (on the back end)
+
+wants fn memberApp(): string
+
+model Member
+  account: string key
+  user: string
+  address: string
+  // The account's keyring for this app, sealed under its app key (PROTOCOL §4.1): as the
+  // identity app gave it at the last sign-in. Only the page can open it.
+  keyring: bytes?
+  made: time = now
+  index user
+
+shape Redeemed
+  account: string
+  address: string
+  keyring: bytes?
+
+shape AppSignedIn
+  account: string
+  address: string
+
+shape AppSecretSeen
+  rev: number
+  ct: bytes
+
+extern server fn redeem(token: bytes, app: string, appPk: bytes): Redeemed at env("ID_BACKEND")
+extern server fn passkeyIdsOf(account: string): string[] at env("ID_BACKEND")
+extern server fn appSignKeyOf(account: string, app: string): bytes at env("ID_BACKEND")
+extern server fn appSecretsOf(account: string, app: string): AppSecretSeen? at env("ID_BACKEND")
+
+// Signed session renewal (PROTOCOL §3.3): when an app's session cookie lapses while its keys are
+// still open on a device, the page signs a fresh challenge with its certified app signing key.
+model AppChallenge
+  hash: string key
+  account: string
+  until: time
+  used: bool = false
+  index until
+
+server fn appChallenge(account: string): bytes requires anyone limit 30 per minute by ip
+  let c = crypto.randomBytes(32)
+  AppChallenge.add({hash: crypto.hash(c.base64url())?, account, until: now() + 300000})?
+  return c
+
+server fn signInSigned(account: string, challenge: bytes, sig: bytes): string requires anyone limit 20 per minute by ip
+  let key = crypto.hash(challenge.base64url())?
+  let fresh = AppChallenge.setAll({hash: key, account, used: false, until: after(now())}, {used: true})? == 1
+  let m = Member.get(account)?
+  if !fresh || m == none fail("Couldn't sign in. Sign in with OS again.", {kind: "signin"})?
+  let pk = appSignKeyOf(account, memberApp()) else err => bytes.new(0)
+  if pk.length != 32 || !crypto.ed25519.verify(pk, osidAppLoginMessage(memberApp(), challenge)?, sig)? fail("Couldn't sign in. Sign in with OS again.", {kind: "signin"})?
+  auth.signInAs(m?.user ?? "", {second: true})?
+  return account
+
+// The identity app's token, redeemed for this app and the page's one-time key: the account
+// signed in here, its member row made on the first visit.
+server fn signInWith(token: bytes, appPk: bytes): AppSignedIn requires anyone limit 20 per minute by ip
+  let r = redeem(token, memberApp(), appPk)?
+  let found = Member.get(r.account)?
+  let user = found?.user ?? ""
+  if found == none
+    user = auth.create()?.id
+    Member.add({account: r.account, user, address: r.address, keyring: r.keyring})?
+  else
+    Member.set(r.account, {keyring: r.keyring})?
+  auth.signInAs(user, {second: true})?
+  return {account: r.account, address: r.address}
+
+fn me(): Member
+  let u = auth.me()?
+  let found = Member.find({user: u?.id ?? ""})?
+  if found.length != 1 fail("Sign in first.", {kind: "signin"})?
+  return found[0]
+
+// The account's passkeys' credential ids, for this device's record of the app's key.
+server fn myPasskeys(): string[] requires signedIn
+  return passkeyIdsOf(me()?.account)?
+
+// The account's keyring for this app, sealed (none for an app that has none).
+server fn myKeyring(): bytes? requires signedIn
+  return me()?.keyring
+
+server fn whoAmI(): string requires signedIn
+  return me()?.account
+
+// This app's scoped encrypted API keys & preferences from id.os.software (opaque ciphertext).
+server fn myAppSecrets(): AppSecretSeen? requires signedIn
+  return appSecretsOf(me()?.account, memberApp())?

@@ -1,0 +1,103 @@
+mote schema 6
+# Written by mote; keep it with the source. It is what the last build made of the models,
+# and every step a database takes to get there. Do not edit it: change the models.
+model Account key id
+  field id s must
+  field user s must
+  field login s must
+  field authPk y must
+  field address s must
+  field scheme s must
+  field keyring y must
+  field made i must
+  index Account_u_user unique user
+  index Account_u_login unique login
+  index Account_u_address unique address
+model Passkey key cred
+  field cred s must
+  field account s must
+  field name s must
+  field key j must
+  field alg s must
+  field counter n must
+  field aaguid s must
+  field backup b must
+  field prfSalt y must
+  field wrapNonce y must
+  field wrapCt y must
+  field made i must
+  field last i must
+  index Passkey_x_account plain account
+model Challenge key hash
+  field hash s must
+  field login s must
+  field kind s must
+  field salt y opt
+  field until i must
+  field used b must
+  index Challenge_x_until plain until
+model Grant key hash
+  field hash s must
+  field account s must
+  field app s must
+  field appPk y must
+  field until i must
+  field used b must
+  index Grant_x_until plain until
+model Record key path
+  field path s must
+  field type s must
+  field body y must
+  field sig y must
+model LogLine key n
+  field n n must
+  field body y must
+  field sig y must
+model AppKeyring key key
+  field key s must
+  field ct y must
+model AccountSecrets key account
+  field account s must
+  field rev n must
+  field ct y must
+  field at i must
+model AppSecrets key key
+  field key s must
+  field account s must
+  field app s must
+  field rev n must
+  field ct y must
+  field at i must
+  index AppSecrets_x_account plain account
+model AaIndexCache key id
+  field id s must
+  field body s must
+  field at i must
+step 2 server CREATE TABLE IF NOT EXISTS "Grant" ("hash" TEXT PRIMARY KEY, "account" TEXT, "app" TEXT, "appPk" BLOB, "until" INTEGER, "used" INTEGER DEFAULT 0)
+step 2 server CREATE INDEX IF NOT EXISTS "Grant_x_until" ON "Grant"("until")
+step 3 server CREATE TABLE IF NOT EXISTS "Record" ("path" TEXT PRIMARY KEY, "type" TEXT, "body" BLOB, "sig" BLOB)
+step 3 server CREATE TABLE IF NOT EXISTS "LogLine" ("n" REAL PRIMARY KEY, "body" BLOB, "sig" BLOB)
+step 3 server CREATE TABLE IF NOT EXISTS "AppKeyring" ("key" TEXT PRIMARY KEY, "ct" BLOB)
+step 4 server CREATE TABLE IF NOT EXISTS "Org" ("id" TEXT PRIMARY KEY, "name" TEXT, "domain" TEXT, "owner" TEXT, "entry0Body" BLOB, "entry0Sig" BLOB, "orgPk" BLOB, "verified" INTEGER DEFAULT 0, "twoPasskeys" INTEGER DEFAULT 0, "keysOnly" INTEGER DEFAULT 0, "noDevices" INTEGER DEFAULT 0, "made" INTEGER)
+step 4 server CREATE INDEX IF NOT EXISTS "Org_x_domain" ON "Org"("domain")
+step 4 server CREATE TABLE IF NOT EXISTS "OrgMember" ("key" TEXT PRIMARY KEY, "org" TEXT, "account" TEXT, "role" TEXT)
+step 4 server CREATE INDEX IF NOT EXISTS "OrgMember_x_org" ON "OrgMember"("org")
+step 4 server CREATE INDEX IF NOT EXISTS "OrgMember_x_account" ON "OrgMember"("account")
+step 4 server CREATE TABLE IF NOT EXISTS "Invite" ("hash" TEXT PRIMARY KEY, "org" TEXT, "addr" TEXT, "role" TEXT, "exp" INTEGER, "body" BLOB, "sig" BLOB, "by" TEXT, "used" INTEGER DEFAULT 0, "account" TEXT DEFAULT '')
+step 4 server CREATE INDEX IF NOT EXISTS "Invite_x_org" ON "Invite"("org")
+step 4 server CREATE TABLE IF NOT EXISTS "PendingHandle" ("account" TEXT PRIMARY KEY, "org" TEXT, "addr" TEXT, "identityPk" BLOB, "appkeys" TEXT)
+step 4 server CREATE INDEX IF NOT EXISTS "PendingHandle_x_org" ON "PendingHandle"("org")
+step 4 server CREATE TABLE IF NOT EXISTS "DevDns" ("key" TEXT PRIMARY KEY, "name" TEXT, "text" TEXT)
+step 4 server CREATE INDEX IF NOT EXISTS "DevDns_x_name" ON "DevDns"("name")
+step 5 server ALTER TABLE "Account" DROP COLUMN "org"
+step 5 server ALTER TABLE "Account" DROP COLUMN "role"
+step 5 server ALTER TABLE "Passkey" ADD COLUMN "name" TEXT DEFAULT ''
+step 5 server DROP TABLE IF EXISTS "Org"
+step 5 server DROP TABLE IF EXISTS "OrgMember"
+step 5 server DROP TABLE IF EXISTS "Invite"
+step 5 server DROP TABLE IF EXISTS "PendingHandle"
+step 5 server DROP TABLE IF EXISTS "DevDns"
+step 6 server CREATE TABLE IF NOT EXISTS "AccountSecrets" ("account" TEXT PRIMARY KEY, "rev" REAL DEFAULT 1, "ct" BLOB, "at" INTEGER)
+step 6 server CREATE TABLE IF NOT EXISTS "AppSecrets" ("key" TEXT PRIMARY KEY, "account" TEXT, "app" TEXT, "rev" REAL DEFAULT 1, "ct" BLOB, "at" INTEGER)
+step 6 server CREATE INDEX IF NOT EXISTS "AppSecrets_x_account" ON "AppSecrets"("account")
+step 6 server CREATE TABLE IF NOT EXISTS "AaIndexCache" ("id" TEXT PRIMARY KEY, "body" TEXT, "at" INTEGER)

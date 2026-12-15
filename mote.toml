@@ -1,0 +1,17 @@
+# The packages every OS app takes. Each app is its own program under apps/; the mockup is mockup/.
+[packages]
+ui = "packages/ui"
+crypto = "packages/crypto"
+qr = "packages/qr"
+osmail = "packages/mail"
+rules = "packages/rules"
+session = "packages/session"
+vault = "packages/vault"
+journal = "packages/journal"
+openrouter = "packages/openrouter"
+optchat = "packages/optchat"
+ai = "../mote/extensions/ai"
+# Mote's passkey checks (check.mote alone: no model or server fn of the extension's).
+passkey = "../mote/extensions/passkey"
+# Mote's mail extension (parsing, DKIM, DMARC, ARC, sending), from a Mote checkout beside this one.
+mail = "../mote/extensions/mail"

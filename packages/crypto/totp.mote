@@ -1,0 +1,97 @@
+// Two-factor codes: HOTP (RFC 4226) and TOTP (RFC 6238), and reading an otpauth:// address
+// (Google Authenticator's key URI format). Pure fns: they run in a page, a worker or the back end.
+
+shape TotpSpec
+  secret: bytes
+  digits: number
+  period: number
+  algorithm: string
+  issuer: string
+  account: string
+
+// RFC 4226 §5.3: the code for one counter value.
+fn hotp(secret: bytes, counter: number, digits: number, algorithm: string): string
+  let kind = algorithm == "SHA256" ? "sha256" : (algorithm == "SHA512" ? "sha512" : "sha1")
+  let mac = crypto.hmac(secret, u64be(counter)?, kind)?
+  let at = mac[mac.length - 1] & 15
+  let bin = ((mac[at] & 127) * 16777216) + (mac[at + 1] * 65536) + (mac[at + 2] * 256) + mac[at + 3]
+  return `${bin % Math.pow(10, digits)}`.padStart(digits, "0")
+
+// RFC 6238: the code at a moment (milliseconds since 1970).
+fn totpAt(spec: TotpSpec, at: number): string = hotp(spec.secret, Math.floor(at / 1000 / spec.period), spec.digits, spec.algorithm)?
+
+// Seconds left before the code changes.
+fn totpLeft(spec: TotpSpec, at: number): number = spec.period - Math.floor(at / 1000) % spec.period
+
+// Percent-decoding of a URI part ("+" as a space), in plain code: Mote's `url` calls cannot run
+// in a worker, and these fns must run everywhere.
+fn totpDecode(text: string): string
+  let out: number[] = []
+  let i = 0
+  let raw = bytes(text.replaceAll("+", " "))
+  while i < raw.length
+    if raw[i] == 37 && i + 2 < raw.length
+      let h = bytes.hex(raw.slice(i + 1, i + 3).text()) else bytes.new(0)
+      if h.length == 1
+        out.push(h[0])
+        i += 3
+        continue
+    out.push(raw[i])
+    i += 1
+  return bytes.of(out).text()
+
+fn totpQuery(text: string): json
+  let q: json = {}
+  for part in text.split("&")
+    let eq = part.indexOf("=")
+    if eq > 0
+      q[totpDecode(part.slice(0, eq)).toLowerCase()] = totpDecode(part.slice(eq + 1))
+  return q
+
+// An otpauth://totp/… address, or a bare base32 secret, read into a spec.
+fn totpRead(text: string): TotpSpec
+  let t = text.trim()
+  if !t.toLowerCase().startsWith("otpauth://")
+    let secret = unb32Loose(t)?
+    if secret.length < 10 fail("that secret is too short")?
+    return {secret, digits: 6, period: 30, algorithm: "SHA1", issuer: "", account: ""}
+  let rest = t.slice(10)
+  if !rest.toLowerCase().startsWith("totp/") fail("only time-based codes (totp) are supported")?
+  let q = rest.indexOf("?")
+  let label = totpDecode(q < 0 ? rest.slice(5) : rest.slice(5, q))
+  let params: json = q < 0 ? {} : totpQuery(rest.slice(q + 1))
+  if params.secret == none fail("that address has no secret")?
+  let secret = unb32Loose(`${params.secret}`)?
+  if secret.length < 10 fail("that secret is too short")?
+  let digits = Number(params.digits ?? 6)
+  let period = Number(params.period ?? 30)
+  let algorithm = `${params.algorithm ?? "SHA1"}`.toUpperCase()
+  if ![6, 7, 8].includes(digits) fail("codes are 6, 7 or 8 digits")?
+  if period < 1 || period > 300 fail("that period is not usable")?
+  if !["SHA1", "SHA256", "SHA512"].includes(algorithm) fail("unknown algorithm")?
+  let colon = label.indexOf(":")
+  let issuer = `${params.issuer ?? (colon >= 0 ? label.slice(0, colon) : "")}`
+  let account = colon >= 0 ? label.slice(colon + 1).trim() : label
+  return {secret, digits, period, algorithm, issuer, account}
+
+// RFC 6238 Appendix B, and RFC 4226 Appendix D.
+fn totpChecks(): string
+  let s1 = bytes("12345678901234567890")
+  let s256 = bytes("12345678901234567890123456789012")
+  let s512 = bytes("1234567890123456789012345678901234567890123456789012345678901234")
+  let cases = [[59, "94287082", "46119246", "90693936"], [1111111109, "07081804", "68084774", "25091201"], [1111111111, "14050471", "67062674", "99943326"], [1234567890, "89005924", "91819424", "93441116"], [2000000000, "69279037", "90698825", "38618901"], [20000000000, "65353130", "77737706", "47863826"]]
+  for c in cases
+    let t = Math.floor(Number(c[0]) / 30)
+    if hotp(s1, t, 8, "SHA1")? != c[1] fail(`RFC 6238 SHA1 at ${c[0]}`)?
+    if hotp(s256, t, 8, "SHA256")? != c[2] fail(`RFC 6238 SHA256 at ${c[0]}`)?
+    if hotp(s512, t, 8, "SHA512")? != c[3] fail(`RFC 6238 SHA512 at ${c[0]}`)?
+  let d = ["755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583", "399871", "520489"]
+  for want, i in d
+    if hotp(s1, i, 6, "SHA1")? != want fail(`RFC 4226 counter ${i}`)?
+  let spec = totpRead("otpauth://totp/Example:alice@google.com?secret=JBSWY3DPEHPK3PXP&issuer=Example")?
+  if spec.issuer != "Example" || spec.account != "alice@google.com" || spec.digits != 6 || spec.secret.length != 10 fail("reading an otpauth address")?
+  let bare = totpRead("jbsw y3dp ehpk 3pxp")?
+  if bare.secret.hex() != spec.secret.hex() fail("reading a bare secret")?
+  let refused = totpRead("otpauth://hotp/x?secret=JBSWY3DPEHPK3PXP") else err => {secret: bytes.new(0), digits: 0, period: 0, algorithm: "", issuer: "", account: ""}
+  if refused.digits != 0 fail("an hotp address was taken")?
+  return "totp: RFC 6238 appendix B (SHA1, SHA256, SHA512), RFC 4226 appendix D, otpauth addresses"

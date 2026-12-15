@@ -1,0 +1,309 @@
+// A vault (docs/PROTOCOL.md §8): the document and its generations in the anonymous block store,
+// read and written by the page with the vault's two keys (§8.1: from its key VK). Nothing here
+// knows whose vault it is, which is what lets a vault shared in an organization (SCOPE §9, not
+// built) use the same code with a VK of its own. First ported from RSPM's reference client; the
+// formats are now osid/v1's.
+//
+// Requests go one at a time (Mote has no Promise.all). A save of the smallest vault is nine PUTs,
+// each with a proof of work; the page shows progress. Timestamps are seconds since 1970.
+
+// ---- The store's calls (§8.7) ─────────────────────────────────────────────────────────
+// The store is on an origin of its own (the app says where: `vaultApi()`). These requests are
+// cross-origin and carry no credentials, so nothing in them names the person.
+
+shape VaultStore
+  base: string
+  bits: number
+
+// §9.1: a block, or none if it is not there.
+fn storeGetBlock(s: VaultStore, path: string): bytes?
+  let a = net.send("GET", `${s.base}/${path}`, {bytes: true})?
+  if a.status == 404 return none
+  if !a.ok fail(`read failed (${a.status})`)?
+  return a.bytes
+
+// §9.1 and §6.5: whether a block is there. Never answered from a cache: a random query.
+fn storeHas(s: VaultStore, path: string): bool
+  let a = net.send("HEAD", `${s.base}/${path}?n=${crypto.random(6)}`)?
+  if a.status == 404 return false
+  if !a.ok fail(`lookup failed (${a.status})`)?
+  return true
+
+fn storeHeaders(s: VaultStore, method: string, path: string, body: bytes): json
+  let ts = Math.floor(now() / 1000)
+  return {"content-type": "application/octet-stream", "osid-pow": vaultPowHeader(ts, method, path, body, s.bits)?}
+
+// §9.1: create once. True if made, false if something is there already.
+fn storePutBlock(s: VaultStore, path: string, body: bytes): bool
+  let a = net.send("PUT", `${s.base}/${path}`, {body, headers: storeHeaders(s, "PUT", path, body)?})?
+  if a.status == 201 return true
+  if a.status == 409 return false
+  fail(`write failed (${a.status}): ${a.text}`)?
+  return false
+
+// §9.1: delete by token. True if deleted, false if it was not there.
+fn storeDelBlock(s: VaultStore, path: string, token: bytes): bool
+  let a = net.send("DELETE", `${s.base}/${path}`, {body: token, headers: storeHeaders(s, "DELETE", path, token)?})?
+  if a.status == 204 return true
+  if a.status == 404 return false
+  fail(`delete failed (${a.status}): ${a.text}`)?
+  return false
+
+// The store and the work it asks for.
+fn storeOpen(base: string): VaultStore
+  let a = net.send("GET", `${base}/pow`)?
+  if !a.ok || a.json == none || a.json?.d == none fail(`The vault's server did not answer (${a.status}). Try again in a moment.`)?
+  return {base, bits: Number(a.json?.d)}
+
+// ---- Locating a generation's blocks (§8.5) ────────────────────────────────────────────
+
+shape VaultRef
+  path: string
+  locator: bytes
+  token: bytes
+
+fn vaultHeadRef(loc: bytes, g: number): VaultRef
+  let l = vaultLocate(loc, vaultLabelHead(g)?)?
+  return {path: `b/${l.name}`, locator: l.locator, token: l.token}
+
+fn vaultDataRef(loc: bytes, g: number, w: bytes, i: number): VaultRef
+  let l = vaultLocate(loc, vaultLabelData(g, w, i)?)?
+  return {path: `b/${l.name}`, locator: l.locator, token: l.token}
+
+// ---- Finding the latest generation (§8.5) ─────────────────────────────────────────────
+
+// The latest generation, or 0 if there is no vault. `from` is a generation this device knows
+// exists, to start from (0 if none).
+fn vaultFindLatest(s: VaultStore, loc: bytes): number
+  if !storeHas(s, vaultHeadRef(loc, 1)?.path)? return 0
+  let k = 0
+  while storeHas(s, vaultHeadRef(loc, Math.pow(2, k + 1))?.path)?
+    k += 1
+    if k > 52 fail("the generation search did not end")?
+  let g = Math.pow(2, k)
+  let j = k - 1
+  while j >= 0
+    if storeHas(s, vaultHeadRef(loc, g + Math.pow(2, j))?.path)? g += Math.pow(2, j)
+    j -= 1
+  return g
+
+// ---- Reading and writing a generation (§8.4, §8.5) ────────────────────────────────
+
+shape VaultState
+  gen: number
+  w: string
+  n: number
+  doc: json
+
+fn vaultEmpty(): json = {v: 1, items: [], tombstones: {}, shares: []}
+
+// §6.2: a generation read whole. Fails "gone" if a block went missing under it (a save on
+// another device pruned it), and "corrupt" if anything fails authentication.
+fn vaultLoad(s: VaultStore, loc: bytes, enc: bytes, g: number): VaultState
+  let h = vaultHeadRef(loc, g)?
+  let block = storeGetBlock(s, h.path)?
+  if block == none fail("gone", {kind: "gone"})?
+  let opened = vaultOpenBlock(enc, h.locator, block) else err => {kind: -1, payload: bytes.new(0)}
+  if opened.kind != 1 fail(`head ${g} failed authentication`, {kind: "corrupt"})?
+  let head: json = JSON.parse(opened.payload.text())
+  if head.v != 1 || head.gen != g fail(`head ${g} has the wrong generation`, {kind: "corrupt"})?
+  let w = unb32(`${head.w}`)?
+  let pieces: bytes[] = []
+  for i in [...Array(Number(head.n)).keys()]
+    let d = vaultDataRef(loc, g, w, i)?
+    let b = storeGetBlock(s, d.path)?
+    if b == none fail("gone", {kind: "gone"})?
+    let o = vaultOpenBlock(enc, d.locator, b) else err => {kind: -1, payload: bytes.new(0)}
+    if o.kind != 2 fail(`block ${g}/${i} failed authentication`, {kind: "corrupt"})?
+    pieces.push(o.payload)
+  let raw = cat(pieces)
+  if raw.length != head.len fail(`generation ${g} has the wrong length`, {kind: "corrupt"})?
+  let doc: json = JSON.parse(zip.inflate(raw)?.text())
+  // (The vault opened: meant to be shown on this page, said so to Mote's key-bytes check, H460.)
+  return crypto.reveal({gen: g, w: `${head.w}`, n: Number(head.n), doc})
+
+// §5.1: the document as chunks of 4064 bytes, padded with empty chunks to 8, 16, 32, …
+fn vaultChunks(raw: bytes): bytes[] = vaultChunksOf(raw, 8)
+
+// §6.3 steps 1 and 2: writes generation g. Gives its state, or none if another writer made g
+// first (then its own data blocks are deleted again).
+fn vaultWrite(s: VaultStore, loc: bytes, enc: bytes, g: number, doc: json): VaultState?
+  let raw = zip.deflate(bytes(JSON.stringify(doc)))?
+  let chunks = vaultChunks(raw)
+  let w = crypto.randomBytes(16)
+  let written: VaultRef[] = []
+  for c, i in chunks
+    let d = vaultDataRef(loc, g, w, i)?
+    if !storePutBlock(s, d.path, vaultSealBlock(enc, d.locator, 2, c, none)?)?
+      vaultCleanup(s, written)
+      fail("a data block's locator was taken")?
+    written.push(d)
+  let h = vaultHeadRef(loc, g)?
+  let payload = bytes(JSON.stringify({v: 1, gen: g, w: b32(w), n: chunks.length, len: raw.length, ts: Math.floor(now() / 1000)}))
+  if storePutBlock(s, h.path, vaultSealBlock(enc, h.locator, 1, payload, none)?)?
+    return crypto.reveal({gen: g, w: b32(w), n: chunks.length, doc})
+  vaultCleanup(s, written)
+  return none
+
+// Deletes, best effort. (Failures are left for the next save to clean up, as §6.3 allows.)
+fn vaultCleanup(s: VaultStore, refs: VaultRef[]): number
+  let gone = 0
+  for r in refs
+    if storeDelBlock(s, r.path, r.token) else false
+      gone += 1
+  return gone
+
+// §6.3 step 4: what a save leaves behind: the old generation's data, and the heads no longer kept.
+fn vaultPrune(s: VaultStore, loc: bytes, old: VaultState, newGen: number): number
+  let refs: VaultRef[] = []
+  let w = unb32(old.w)?
+  for i in [...Array(old.n).keys()]
+    refs.push(vaultDataRef(loc, old.gen, w, i)?)
+  let keep = newGen > 0 ? vaultRetained(newGen) : []
+  for g in vaultRetained(old.gen)
+    if !keep.includes(g) refs.push(vaultHeadRef(loc, g)?)
+  return vaultCleanup(s, refs)
+
+// ---- Merge (§8.5) ─────────────────────────────────────────────────────────────────────
+
+fn vaultNow(): number = Math.floor(now() / 1000)
+
+// The newest of each id across two lists, by `updated` (shares: by `s`, newest by `created`).
+fn vaultNewest(lists: json[], key: string, when: string): json[]
+  let best: json = {}
+  for list in lists
+    for it in list
+      let k = `${it[key]}`
+      let cur = best[k]
+      if cur == none || (it[when] ?? 0) > (cur[when] ?? 0)
+        best[k] = it
+  return Object.values(best)
+
+// §6.6: per item, the higher `updated` wins; a tombstone wins over an item whose `updated` is
+// no later; tombstones older than 90 days are dropped. Fields of the document this client does
+// not know are kept (local's over remote's).
+fn vaultMerge(remote: json, local: json): json
+  let stones: json = {}
+  for e in Object.entries(remote.tombstones ?? {})
+    stones[e[0]] = e[1]
+  for e in Object.entries(local.tombstones ?? {})
+    stones[e[0]] = Math.max(stones[e[0]] ?? 0, e[1])
+  let kept: json = {}
+  for e in Object.entries(stones)
+    if e[1] >= vaultNow() - 90 * 86400
+      kept[e[0]] = e[1]
+  let items = vaultNewest([remote.items ?? [], local.items ?? []], "id", "updated").filter(i => !(kept[i.id] != none && kept[i.id] >= (i.updated ?? 0)))
+  let shares = vaultNewest([remote.shares ?? [], local.shares ?? []], "s", "created").filter(x => !(kept[`share:${x.s}`] != none && kept[`share:${x.s}`] >= (x.created ?? 0)))
+  return {...remote, ...local, v: 1, items, shares, tombstones: kept}
+
+// ---- Items (§8.4) ───────────────────────────────────────────────────────────────────────
+
+fn vaultNewId(): string = b32(crypto.randomBytes(16))
+
+// The document with `item` put in (a new id if it has none), stamped later than it was.
+fn vaultPut(doc: json, item: json): json
+  let next = {...item, id: item.id ?? vaultNewId(), updated: Math.max(vaultNow(), (item.updated ?? 0) + 1)}
+  return {...doc, items: [...(doc.items ?? []).filter(i => i.id != next.id), next]}
+
+// The document with an item taken out, and a tombstone for it.
+fn vaultRemove(doc: json, id: string): json
+  let stones: json = {}
+  for e in Object.entries(doc.tombstones ?? {})
+    stones[e[0]] = e[1]
+  stones[id] = vaultNow() + 1
+  return {...doc, items: (doc.items ?? []).filter(i => i.id != id), tombstones: stones}
+
+// ---- Opening, creating, saving (§8.5) ───────────────────────────────────────────
+
+// §6.4: the highest generation this device has seen for a vault is kept in `db`, under a name
+// from the vault's first head (which says nothing of the credentials).
+fn vaultSeenKey(loc: bytes): string = `vault-seen-${vaultHeadRef(loc, 1)?.path.slice(2, 12)}`
+
+shape VaultOpened
+  state: VaultState
+  // Not "" when the server gave an older generation than this device has seen (§6.4): the
+  // vault is then read-only until a refresh finds one at least as new.
+  rollback: string
+
+// Opens the latest generation. Fails "none" if there is no vault for these keys.
+fn vaultOpen(s: VaultStore, loc: bytes, enc: bytes): VaultOpened
+  let seen = Number(db.get(vaultSeenKey(loc)?)? ?? 0)
+  let tries = 0
+  while true
+    let g = vaultFindLatest(s, loc)?
+    if g == 0 fail("No vault exists for this key", {kind: "none"})?
+    let state = vaultLoad(s, loc, enc, g) else err => none
+    if state != none
+      if g < seen
+        return {state, rollback: `The server returned an older version of your vault (${g}) than this device has seen (${seen})`}
+      db.set(vaultSeenKey(loc)?, g)?
+      return {state, rollback: ""}
+    // A save on another device pruned the generation between finding and reading it.
+    tries += 1
+    if tries > 3 fail("The vault changed while it was being read; try again")?
+  return {state: {gen: 0, w: "", n: 0, doc: vaultEmpty()}, rollback: ""}
+
+// Makes a new vault. Fails "exists" if there is one for these keys already.
+fn vaultCreate(s: VaultStore, loc: bytes, enc: bytes, doc: json): VaultState
+  if storeHas(s, vaultHeadRef(loc, 1)?.path)? fail("A vault already exists for this key", {kind: "exists"})?
+  let state = vaultWrite(s, loc, enc, 1, doc)?
+  if state == none fail("A vault already exists for this key", {kind: "exists"})?
+  db.set(vaultSeenKey(loc)?, 1)?
+  return state
+
+// §6.3: saves `local` as the next generation; if another device saved first, merges and tries
+// again (five times at most). Refused while the vault is read-only after a rollback.
+fn vaultSave(s: VaultStore, loc: bytes, enc: bytes, base: VaultState, local: json, rollback: string): VaultState
+  if rollback != "" fail(rollback, {kind: "rollback"})?
+  let from = base
+  let doc = local
+  for attempt in [0, 1, 2, 3, 4]
+    let next = vaultWrite(s, loc, enc, from.gen + 1, doc)?
+    if next != none
+      vaultPrune(s, loc, from, next.gen) else 0
+      db.set(vaultSeenKey(loc)?, next.gen)?
+      return next
+    let latest = vaultOpen(s, loc, enc)?
+    if latest.rollback != "" fail(latest.rollback, {kind: "rollback"})?
+    from = latest.state
+    doc = vaultMerge(from.doc, local)
+  fail("Too many saves at once on other devices; try again")?
+  return base
+
+// ---- Moving a vault to a new key (§8.5) ─────────────────────────────────────────────────
+// For a shared vault when a member is removed (SCOPE §9). The personal vault never moves: a
+// password change leaves MK, and so its key, as it was. Read whole, written as generation 1
+// under the new keys, read back and compared, and only then every block of the old one deleted.
+fn vaultMove(s: VaultStore, from: VaultKeys, to: VaultKeys): VaultState
+  let old = vaultOpen(s, from.loc, from.enc)?
+  if old.rollback != "" fail(old.rollback, {kind: "rollback"})?
+  let made = vaultCreate(s, to.loc, to.enc, old.state.doc)?
+  let back = vaultLoad(s, to.loc, to.enc, made.gen)?
+  if JSON.stringify(back.doc) != JSON.stringify(old.state.doc) fail("The moved vault didn't read back the same; the old one is kept.")?
+  // Every block of the old: its data, and every head it keeps.
+  vaultPrune(s, from.loc, old.state, 0) else 0
+  return made
+
+test "vault: merge keeps the newer item, and a tombstone wins over an older one"
+  let t = vaultNow()
+  let remote = {v: 1, items: [{id: "a", updated: t - 10, name: "old"}, {id: "b", updated: t - 5, name: "b"}], tombstones: {}, shares: []}
+  let local = {v: 1, items: [{id: "a", updated: t - 1, name: "new"}], tombstones: {b: t - 5}, shares: [], extra: 1}
+  let m = vaultMerge(remote, local)
+  expect m.items.length == 1
+  expect m.items[0].name == "new"
+  expect m.tombstones.b == t - 5
+  expect m.extra == 1
+
+test "vault: an item updated after its tombstone comes back"
+  let t = vaultNow()
+  let m = vaultMerge({v: 1, items: [{id: "a", updated: t, name: "again"}], tombstones: {}, shares: []}, {v: 1, items: [], tombstones: {a: t - 1}, shares: []})
+  expect m.items.length == 1
+
+test "vault: tombstones older than ninety days are dropped"
+  let m = vaultMerge({v: 1, items: [], tombstones: {a: vaultNow() - 91 * 86400}, shares: []}, vaultEmpty())
+  expect Object.keys(m.tombstones).length == 0
+
+test "vault: a document is padded to 8, 16, 32 chunks"
+  expect vaultChunks(bytes.new(10)).length == 8
+  expect vaultChunks(bytes.new(4064 * 8 + 1)).length == 16
+  expect vaultChunks(bytes.new(4064 * 8)).length == 8

@@ -1,0 +1,45 @@
+// A journal's entries on the back end (docs/PROTOCOL.md §7.1): sealed bytes, numbered from 1, each
+// made once. The back end cannot read them; it keeps them in order and says how many there are.
+// Lifted from mail (PLAN.md §24.5.7 step 12); mail and chat take it.
+//
+// The program says whose a journal is: `journalOwner(journal)` is true when whoever is signed in
+// may read and write that journal (by its b32 id). It is asked before every call.
+//
+//   use "pkg:journal/store.mote"        (on the back end of a program with accounts)
+
+wants fn journalOwner(journal: string): bool
+
+// The entries, each made once at its number.
+model Entry
+  key: string key
+  journal: string
+  n: number
+  body: bytes
+  index journal
+
+fn journalMine(journal: string): bool
+  if !journalOwner(journal)? fail("Not your journal.", {kind: "refused"})?
+  return true
+
+// How many entries there are: the page follows it, and reads what it has not seen.
+// (Asked for no journal, as a page is before it has opened one: 0.)
+server live fn head(journal: string): number requires signedIn
+  if journal == "" return 0
+  journalMine(journal)?
+  return Entry.count({journal})?
+
+// Up to 200 entries from `from`, in order.
+server fn entries(journal: string, from: number): bytes[] requires signedIn
+  journalMine(journal)?
+  return Entry.find({journal, n: after(from - 1)}, {order: "n", limit: 200})?.map(e => e.body)
+
+// Entry n, made once, and only right after the last: a second writer of n is told `taken`.
+// (An entry is one small object: 13 bytes of head, 64 KiB of ops at most, and the tag.)
+server fn append(journal: string, n: number, body: bytes): bool requires signedIn limit 600 per minute
+  journalMine(journal)?
+  if body.length > 13 + 65536 + 16 fail("An entry is one small object.", {kind: "invalid"})?
+  atomic
+    if Entry.count({journal})? != n - 1 fail(`Entry ${n} is taken, or not next.`, {kind: "taken"})?
+    Entry.add({key: `${journal}/${n}`, journal, n, body})?
+  changed("head", journal)
+  return true

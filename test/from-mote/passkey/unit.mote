@@ -1,0 +1,63 @@
+// A program that takes extensions/passkey, to run its tests (extensions/passkey/tests.mote)
+// with `mote test`; and, as a page, what tests/all.sh real_passkey drives in a browser with
+// Chrome's virtual authenticator (tests/passkey.real.mjs).
+app "Keys"
+use "pkg:passkey/passkey.mote"
+use "pkg:passkey/tests.mote"
+
+server fn whoAmI(): string requires anyone
+  return (auth.me()?)?.email ?? "nobody"
+
+server fn payout(): string requires secondFactor(10)
+  return "paid"
+
+// What a program that says nothing of its passkeys has (this one): any number of them, no
+// attestation asked for, nothing asked of the PRF.
+test "a program that says nothing: any number, no attestation, no PRF"
+  clock "2026-03-01T09:00"
+  as "jo@shop.test"
+  for n in [1, 2, 3]
+    let begun = passkeyRegisterBegin()?
+    expect [begun.options.attestation, begun.options.extensions == none] == ["none", true]
+    expect passkeyRegisterFinish(begun.handle, pkTestMade(pkTestDevice("ES256")?, begun.options, "localhost", "http://localhost", 69)?, `${n}`)
+  expect passkeyList()?.map(p => `${p.name} ${p.aaguid}`) == ["1 00000000-0000-0000-0000-000000000000", "2 00000000-0000-0000-0000-000000000000", "3 00000000-0000-0000-0000-000000000000"]
+  let asked = passkeySignInBegin()?
+  expect asked.options.extensions == none
+
+state email = ""
+state who = "nobody"
+state said = ""
+
+task look
+  who = whoAmI() else "nobody"
+
+action join
+  auth.signUp(email, "a password of theirs")?
+  look()
+
+action leave
+  auth.signOut()?
+  look()
+
+action add
+  passkeyAdd()
+  said = failure(passkeyAdd) ?? "added"
+
+action enter
+  passkeySignIn()
+  said = failure(passkeySignIn) ?? "signed in"
+  look()
+
+action pay
+  said = payout() else err => `${err.kind}: ${err}`
+
+column gap=8 padding=16
+  input value=email id="email"
+  text who id="who"
+  text said id="said"
+  text `${passkey.supported()}` id="supported"
+  button "Join" press=join id="join"
+  button "Leave" press=leave id="leave"
+  button "Add a passkey" press=add id="add"
+  button "Sign in with a passkey" press=enter id="enter"
+  button "Pay" press=pay id="pay"

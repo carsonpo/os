@@ -1,0 +1,109 @@
+// Search on this device (PLAN.md §7.4): Mote's BM25 battery, its index in segments sealed under
+// the device's cache key in the site's private files, a small segment for each batch of messages
+// read, merged into one past twenty, opened once in the searcher's own worker. Nothing of a query
+// leaves the device.
+
+state segs: string[] = []
+state indexed: json = {}
+state searcher: searcher? = none
+state query = ""
+state hits: json[] = []
+state indexing = false
+
+fn segPath(name: string): string = `mail/${mMailbox}.seg.${name}`
+
+fn segId(name: string): bytes = sha([bytes("os/v1/mail-seg "), bytes(name)])?.slice(0, 16)
+
+fn segWrite(name: string, seg: bytes): bool
+  fs.write(segPath(name), osSealLarge(cacheKey()?, "file", segId(name)?, seg, none, none)?)?
+  return true
+
+fn segRead(name: string): bytes?
+  let stored = fs.bytes(segPath(name)) else none
+  if stored == none return none
+  return osOpenLarge(cacheKey()?, "file", segId(name)?, stored ?? bytes.new(0))?
+
+// What the cache keeps of search, beside the mailbox: the segments' names and the ids indexed.
+fn searchState(): json = {segs, indexed}
+
+action searchLoad(c: json)
+  segs = (c?.segs ?? []).map(s => `${s}`)
+  indexed = c?.indexed ?? {}
+  searchOpen()
+
+action searchOpen
+  let parts: bytes[] = []
+  for name in segs
+    let b = segRead(name) else none
+    if b != none
+      parts.push(b ?? bytes.new(0))
+  let old = searcher
+  if old != none
+    search.close(old) else false
+  searcher = parts.length == 0 ? none : (search.open(parts) else err => none)
+
+// A message's text for the index: its body, read from the message itself.
+fn bodyOf(m: json): string
+  let stored = objGet(`${m.id}`)?
+  let raw = osOpenLarge(unb64u(`${m.msgKey}`)?, "msg", unb32(`${m.id}`)?, stored)?
+  if raw == none return ""
+  let parsed = mailParse(fs.open(raw ?? bytes.new(0))?)?
+  let text = parsed.text ?? ""
+  return text != "" ? text : (html.text(parsed.html ?? "") else "")
+
+// Up to 25 messages not yet indexed, read and indexed as one segment; then again, until none are
+// left. Past twenty segments, they are merged into one.
+action indexPending
+  if !mailSignedIn() || indexing || folded == none return
+  let todo = Object.values(folded.msgs ?? {}).filter(m => m != none && indexed[`${m.id}`] != true).slice(0, 25)
+  if todo.length == 0 return
+  indexing = true
+  let docs: json[] = []
+  let done: json = {...indexed}
+  for m in todo
+    let body = bodyOf(m) else ""
+    let env = m.env ?? {}
+    docs.push({id: `${m.id}`, fields: {subject: `${env.subject ?? ""}`, from: `${env.from?.name ?? ""} ${env.from?.addr ?? ""}`, to: (env.to ?? []).map(t => `${t.addr}`).join(" "), body}})
+    done[`${m.id}`] = true
+  let seg = search.index(docs)?
+  let name = b32(crypto.randomBytes(8))
+  segWrite(name, seg)?
+  segs = [...segs, name]
+  indexed = done
+  if segs.length > 20
+    searchMerge()
+  else
+    let sr = searcher
+    if sr == none
+      searchOpen()
+    else
+      search.add(sr, seg) else false
+  cacheSave() else false
+  indexing = false
+  indexPending()
+
+action searchMerge
+  let parts: bytes[] = []
+  for name in segs
+    let b = segRead(name) else none
+    if b != none
+      parts.push(b ?? bytes.new(0))
+  let merged = search.merge(parts)?
+  let name = b32(crypto.randomBytes(8))
+  segWrite(name, merged)?
+  for old in segs
+    fs.del(segPath(old)) else false
+  segs = [name]
+  searchOpen()
+
+action runSearch
+  let q = query.trim()
+  let sr = searcher
+  if q == "" || sr == none
+    hits = []
+    return
+  let found = search.find(sr, q, {limit: 50, prefix: true, weights: {subject: 3, from: 2}}) else err => []
+  hits = found.filter(h => msgOf(`${h.id}`) != none)
+
+watch query
+  runSearch()

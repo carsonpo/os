@@ -1,0 +1,24 @@
+# store.os.software: the vault's block store (apps/store). No page, no accounts, no cookies; on an
+# origin of its own. Installed as /etc/systemd/system/os-store.service. Its only setting that
+# matters, MOTE_SQL when on Postgres, is in /etc/os/store.env (root only).
+[Unit]
+Description=OS vault store (store.os.software)
+After=network.target
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/store/current
+ExecStart=/srv/os/start.sh 4907
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/store.env
+Environment=MOTE_DATA=/srv/os/store/data
+Environment=MOTE_PROXY=1
+Environment=APP_ORIGINS=https://vault.os.software
+Environment=POW_BITS=18
+
+[Install]
+WantedBy=multi-user.target

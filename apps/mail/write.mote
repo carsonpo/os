@@ -1,0 +1,231 @@
+// Writing a message (PLAN.md §7.2, §7.5): `richtext` for the body; each recipient looked up as it
+// is typed (an OS address's handle checked here, under the operator's key compiled in); a footer
+// that says who gets an encrypted copy; and sending: sealed copies for OS recipients, the
+// message itself for others (within §7.2.1's limits), a `send` record signed by this account's
+// mail key on every request, and the sender's own copy sealed to their own keys, in Sent.
+
+data operatorKeys: json from "./keys.json"
+
+fn operatorKey(): bytes = unb64u(route.url.startsWith("http://localhost:") ? `${operatorKeys.development}` : `${operatorKeys.production}`) else bytes.new(32)
+
+state composing = false
+state composeVisible = false
+state cTo = ""
+state cSubject = ""
+state cDoc: json = richtext.from("")
+state cFiles: ComposedFile[] = []
+state cInReplyTo = ""
+state cRefs: string[] = []
+state cSaid = ""
+state cSending = false
+// Each recipient's kind, as looked up: "os" (with keys), "outside", "bad", or "…" while asked.
+state cKinds: json = {}
+state cKeys: json = {}
+state cLeft: OutsideLeft? = none
+
+// A record with one key set (a copy: Mote has no computed keys in a record written out).
+fn withKey(o: json, k: string, v: json): json
+  let next: json = {...o}
+  next[k] = v
+  return next
+
+// A file's type from its name, for the attachment's Content-Type (the picker does not say).
+fn typeOfName(name: string): string
+  let ext = name.toLowerCase().split(".").at(-1) ?? ""
+  let known: json = {pdf: "application/pdf", txt: "text/plain", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", csv: "text/csv", zip: "application/zip", doc: "application/msword", docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ics: "text/calendar"}
+  return `${known[ext] ?? "application/octet-stream"}`
+
+fn mailDomainOf(a: string): string = a.slice(a.lastIndexOf("@") + 1)
+
+action openCompose
+  cTo = ""
+  cSubject = ""
+  cDoc = richtext.from("")
+  cFiles = []
+  cInReplyTo = ""
+  cRefs = []
+  cSaid = ""
+  composeVisible = false
+  composing = true
+  time.sleep(16)
+  composeVisible = true
+  focus("compose-to")
+  cLeft = outsideLeft() else none
+
+action closeCompose
+  if !composing return
+  composeVisible = false
+  time.sleep(110)
+  composing = false
+
+action reply(id: string)
+  let m = msgOf(id)
+  if m == none return
+  openCompose()
+  cTo = `${m.env?.from?.addr ?? ""}`
+  let s = `${m.env?.subject ?? ""}`
+  cSubject = s.toLowerCase().startsWith("re:") ? s : `Re: ${s}`
+  cInReplyTo = `${m.env?.msgid ?? ""}`
+  cRefs = [...(m.env?.refs ?? []), `${m.env?.msgid ?? ""}`].filter(r => r != "")
+
+// Reply to everyone: the sender, and everyone it went to but this mailbox.
+action replyAll(id: string)
+  let m = msgOf(id)
+  if m == none return
+  reply(id)
+  let me = mAddress.toLowerCase()
+  let all: string[] = [`${m.env?.from?.addr ?? ""}`]
+  for a in [...(m.env?.to ?? []), ...(m.env?.cc ?? [])]
+    let x = `${a.addr ?? ""}`
+    if x != "" && x.toLowerCase() != me && !all.some(y => y.toLowerCase() == x.toLowerCase())
+      all.push(x)
+  cTo = all.filter(a => a != "").join(", ")
+
+// Forward: the message's text quoted under a line saying where it came from. (Its attachments
+// are not carried yet.)
+action forward(id: string)
+  let m = msgOf(id)
+  if m == none return
+  let text = bodyOf(m) else `${m.env?.snippet ?? ""}`
+  openCompose()
+  let s = `${m.env?.subject ?? ""}`
+  cSubject = s.toLowerCase().startsWith("fwd:") ? s : `Fwd: ${s}`
+  let head = ["", "", "---------- Forwarded message ----------", `From: ${m.env?.from?.name ?? ""} <${m.env?.from?.addr ?? ""}>`, `Subject: ${s}`, `To: ${(m.env?.to ?? []).map(t => t.addr).join(", ")}`, ""].join("\n")
+  cDoc = richtext.from(head + text)
+  focus("compose-to")
+
+// Each address looked up once: an os.email address by its handle, checked here.
+watch cTo
+  for a in addressesOf(cTo)
+    if cKinds[a] == none
+      lookUp(a)
+
+action lookUp(a: string)
+  if !addressOk(a)
+    cKinds = withKey(cKinds, a, "bad")
+    return
+  if mailDomainOf(a) != "os.email"
+    cKinds = withKey(cKinds, a, "outside")
+    return
+  cKinds = withKey(cKinds, a, "…")
+  let w = handleOf(a) else err => none
+  let h = w == none ? none : (osHandleCheck(osRecordFromWire(w)?, [operatorKey()]) else err => none)
+  if h == none || h?.addr != a
+    cKinds = withKey(cKinds, a, "bad")
+    return
+  // Mail is sealed to the address's mailbox, from the handle's checked `mailbox` record.
+  let box = h?.mailbox
+  cKeys = withKey(cKeys, a, {account: h?.account ?? "", mailbox: box?.id ?? "", x: b64u(box?.x ?? bytes.new(0)), ek: b64u(box?.ek ?? bytes.new(0))})
+  cKinds = withKey(cKinds, a, "os")
+
+fn kindsOf(to: string): json
+  let os: string[] = []
+  let outside: string[] = []
+  let bad: string[] = []
+  let waiting: string[] = []
+  for a in addressesOf(to)
+    let k = `${cKinds[a] ?? "…"}`
+    if k == "os"
+      os.push(a)
+    else if k == "outside"
+      outside.push(a)
+    else if k == "bad"
+      bad.push(a)
+    else
+      waiting.push(a)
+  return {os, outside, bad, waiting}
+
+action attach
+  let f = fs.pick("*")?
+  if f == none return
+  let data = f?.data ?? bytes.new(0)
+  if data.length > 20000000 fail("Attachments are 20 MB at most, for now.")?
+  let name = `${f?.name ?? "attachment"}`
+  cFiles = [...cFiles, {name, type: typeOfName(name), data}]
+
+// Sealed to someone's mail keys: the envelope (small) and the message (large), each with its id.
+fn sealFor(x: bytes, ek: bytes, composed: Composed, raw: bytes, sealed: bool): json
+  let envId = crypto.randomBytes(16)
+  let msgId = crypto.randomBytes(16)
+  let env = envelopeOfComposed(composed, b32(msgId), sealed, raw.length)
+  return {envId: b32(envId), env: osSealTo(x, ek, "env", envId, bytes(JSON.stringify(env)))?, msgId: b32(msgId), msg: osSealToLarge(x, ek, "msg", msgId, raw)?, envelope: env, size: osPaddedSize(raw.length)}
+
+action send
+  let k = kindsOf(cTo)
+  if k.waiting.length > 0 fail("Still looking up a recipient. Try again in a moment.")?
+  if k.bad.length > 0 fail(`${k.bad.join(", ")} can't be sent to: not an address, or no such OS account.`)?
+  if k.os.length + k.outside.length == 0 fail("Who is it to?")?
+  if mSign == none || mX == none || mKem == none fail("Sign in again first.")?
+  cSending = true
+  let composed: Composed = {from: mAddress, fromName: "", to: [...k.os, ...k.outside], cc: [], subject: cSubject, text: richtext.text(cDoc), html: richtext.html(cDoc), msgid: `${b32(crypto.randomBytes(12))}@${mailDomainOf(mAddress)}`, inReplyTo: cInReplyTo, refs: cRefs, date: now(), files: cFiles}
+  let raw = mimeOf(composed)
+  // The sender's own copy first, sealed to their own keys.
+  let myX = crypto.x25519.keyPair(mX ?? bytes.new(32))?.public
+  let myEk = crypto.mlkem768.keyPair(mKem ?? bytes.new(64))?.encaps
+  let own = sealFor(myX, myEk, composed, raw, k.outside.length == 0)?
+  keepOwn(mMailbox, own.envId, own.env, own.msgId, own.msg)?
+  let record = osRecordWire(osRecordMake(mSign ?? bytes.new(32), "send", {v: 1, account: mAccount, mailbox: mMailbox, object: own.msgId, rcpt: [...k.os, ...k.outside], at: now()})?)
+  if k.os.length > 0
+    let deliveries: Delivery[] = []
+    for a in k.os
+      let ks = cKeys[a]
+      let d = sealFor(unb64u(`${ks.x}`)?, unb64u(`${ks.ek}`)?, composed, raw, true)?
+      deliveries.push({address: a, mailbox: `${ks.mailbox}`, account: `${ks.account}`, envId: d.envId, env: d.env, msgId: d.msgId, msg: d.msg, size: d.size})
+    sendSealed(record, mMailbox, deliveries)?
+  if k.outside.length > 0
+    let said = sendOutside(record, mMailbox, {from: mAddress, to: k.outside, subject: cSubject, text: composed.text, html: composed.html, inReplyTo: cInReplyTo, key: composed.msgid, files: cFiles.map(f => ({name: f.name, type: f.type, data: f.data}))}) else err => `!${err}`
+    if said.startsWith("!")
+      cSending = false
+      cSaid = said.slice(1)
+      return
+  // Into Sent, through the journal, with the own copy's keys.
+  let envKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "env", own.env)?
+  let msgKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "msg", own.msg)?
+  writeOps([{op: "msg.add", id: own.msgId, env: own.envId, envKey: b64uSecret(envKey ?? bytes.new(32)), msgKey: b64uSecret(msgKey ?? bytes.new(32)), size: own.size, folder: "sent", labels: [], rule: "", envelope: own.envelope}])
+  cSending = false
+  closeCompose()
+
+component ComposeLine(label: string)
+  row gap=12 align-items=center height=44 padding="0 20px" border-bottom="1px solid" border-color=line
+    text label font-size=13.5 color=dim width=52 flex-shrink=0
+    slot
+
+component Compose
+  let k = kindsOf(cTo)
+  // Superhuman-style partial-width drawer rising from the bottom-right on desktop with a 100ms
+  // slide animation, and full-screen slide-up on phone. Escape closes it smoothly.
+  if composing
+    view position=fixed inset=0 z-index=45 pointer-events=none
+      phone pointer-events=auto
+      // Subtle translucent scrim on phone only; desktop stays crisp & floating like Superhuman.
+      if screen.phone
+        view position=absolute inset=0 background="#00000055" opacity=(composeVisible ? 1 : 0) transition="opacity 100ms ease-out" press=closeCompose
+      column role=dialog aria-label="New message" id="compose" position=fixed bottom=0 right=24 width="min(600px, calc(100vw - 48px))" height="min(560px, 78dvh)" max-width=100vw max-height=92dvh pointer-events=auto background=bg color=fg border="1px solid" border-bottom=none border-color=line border-radius="12px 12px 0 0" box-shadow="0 -12px 48px #00000028, 0 0 0 1px #0000000a" overflow=hidden transform=(composeVisible ? "translateY(0)" : "translateY(100%)") opacity=(composeVisible ? 1 : 0) transition="transform 100ms cubic-bezier(0.16, 1, 0.3, 1), opacity 100ms ease-out"
+        phone right=0 width=100vw height=100dvh max-height=100dvh border=none border-radius=0 box-shadow=none
+        row align-items=center gap=4 height=48 flex-shrink=0 padding="0 10px 0 20px" border-bottom="1px solid" border-color=line background=card padding-top="env(safe-area-inset-top)"
+          text (cSubject.trim() == "" ? "New message" : cSubject) font-weight=600 font-size=13.5 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+          IconBtn glyph="x" label="Close" press=closeCompose
+        ComposeLine label="To"
+          input value=cTo aria-label="To" id="compose-to" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" spellcheck=false
+        ComposeLine label="Subject"
+          input value=cSubject aria-label="Subject" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none
+        view flex=1 min-height=0 overflow-y=auto
+          richtext value=cDoc placeholder="Write…" aria-label="Message" tools="bold italic link | bullet number quote" min-height=100%
+        if cFiles.length > 0
+          row gap=8 flex-wrap=wrap padding="8px 20px"
+            for f in cFiles key=f.name
+              row gap=6 align-items=center height=28 padding="0 10px" border="1px solid" border-color=line border-radius=7 font-size=12.5
+                icon "paperclip" size=12 color=dim
+                text f.name
+        row gap=10 align-items=center flex-shrink=0 padding="10px 14px 12px 20px" border-top="1px solid" border-color=line padding-bottom="max(12px, env(safe-area-inset-bottom))"
+          if k.bad.length > 0
+            Note `${k.bad.join(", ")}: no such address` glyph="triangle-alert" tone="danger"
+          else if k.outside.length > 0
+            Note `${k.outside.length} recipient${k.outside.length == 1 ? " isn't" : "s aren't"} on OS: their copy goes by standard mail${cLeft == none ? "" : ` · ${cLeft?.left ?? 0} outside today`}` glyph="info" tone="warn" id="compose-footer"
+          else if k.os.length > 0
+            Note "Encrypted for every recipient" glyph="lock" tone="ok" id="compose-footer"
+          view flex=1
+          IconBtn glyph="paperclip" label="Attach" press=attach
+          Button "Send" press=send disabled=(cSending || k.waiting.length > 0)
+        if cSaid != "" || failure(send) != none
+          text (failure(send) ?? cSaid) color=danger font-size=13 padding="0 20px 14px" id="compose-said"

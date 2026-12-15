@@ -1,0 +1,284 @@
+// Every check of the cryptography OS rests on, as fns that take their vectors and say what they
+// found: a page calls them, an `off fn` calls them in a worker, and a `server fn` and the `test`
+// blocks call them on the back end (app.mote). A check that does not hold fails with what it got.
+// The RFC and vector checks are Mote's own (from Mote's tests/crypto); the RSPM checks call
+// packages/crypto, so they test our code, not a copy of it.
+
+fn hx(text: string): bytes = bytes.hex(text)?
+
+fn same(got: string, want: string, what: string): bool = expectSame(got, want, what)?
+
+// ── The RFCs' own vectors ──────────────────────────────────────────────────────────────────
+
+// RFC 7748: 5.2's two vectors and its iterated one (1 and 1000 times), and 6.1's exchange.
+fn rfc7748(): string
+  same(crypto.x25519.shared(hx("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")?, hx("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")?)?.hex(), "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552", "5.2 first")?
+  same(crypto.x25519.shared(hx("4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d")?, hx("e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493")?)?.hex(), "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957", "5.2 second")?
+  let k = hx("0900000000000000000000000000000000000000000000000000000000000000")?
+  let u = k
+  for i in [...Array(1000).keys()]
+    let next = crypto.x25519.shared(k, u)?
+    u = k
+    k = next
+    if i == 0 same(k.hex(), "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079", "5.2 once")?
+  same(k.hex(), "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51", "5.2 a thousand times")?
+  let alice = crypto.x25519.keyPair(hx("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")?)?
+  let bob = crypto.x25519.keyPair(hx("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")?)?
+  same(alice.public.hex(), "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", "6.1 Alice's public key")?
+  same(bob.public.hex(), "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", "6.1 Bob's public key")?
+  same(crypto.x25519.shared(alice.private, bob.public)?.hex(), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "6.1 Alice's secret")?
+  same(crypto.x25519.shared(bob.private, alice.public)?.hex(), "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", "6.1 Bob's secret")?
+  // A public key of small order (all zeros; the point 1) gives every private key zeros: refused.
+  let refused = 0
+  for low in ["0000000000000000000000000000000000000000000000000000000000000000", "0100000000000000000000000000000000000000000000000000000000000000"]
+    let got = crypto.x25519.shared(alice.private, hx(low)?) else err => bytes(err.kind)
+    if got.text() == "invalid" refused += 1
+  if refused != 2 fail(`a public key of small order was taken (${refused} of 2 refused)`)?
+  // A pair made with no seed: new each time, and the two sides agree.
+  let one = crypto.x25519.keyPair()?
+  let two = crypto.x25519.keyPair()?
+  if one.private.hex() == two.private.hex() fail("two pairs made with no seed are the same")?
+  same(crypto.x25519.shared(one.private, two.public)?.hex(), crypto.x25519.shared(two.private, one.public)?.hex(), "two new pairs")?
+  return "RFC 7748: 5.2 (two vectors, 1 and 1000 iterations), 6.1; small-order keys refused"
+
+// RFC 8032 7.1: tests 1, 2, 3 and SHA(abc): the public key of each seed, and its signature.
+fn rfc8032(): string
+  let cases = [
+    ["9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", "", "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"],
+    ["4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb", "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c", "72", "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"],
+    ["c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7", "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025", "af82", "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a"],
+    ["833fe62409237b9d62ec77587520911e9a759cec1d19755b7da901b96dca3d42", "ec172b93ad5e563bf4932c70e1245034c35467ef2efd4d64ebf819683467e2bf", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f", "dc2a4459e7369633a52b1bf277839a00201009a3efbf3ecb69bea2186c26b58909351fc9ac90b3ecfdfbc7c66431e0303dca179c138ac17ad9bef1177331a704"]
+  ]
+  for c in cases
+    let pair = crypto.ed25519.keyPair(hx(c[0])?)?
+    let message = hx(c[2])?
+    same(pair.public.hex(), c[1], "the public key")?
+    let signature = crypto.ed25519.sign(pair.private, message)?
+    same(signature.hex(), c[3], "the signature")?
+    if !crypto.ed25519.verify(pair.public, message, signature)? fail("a true signature does not hold")?
+    // One bit of the signature, of the message, and another's key: none holds.
+    let changed = signature.slice()
+    changed[5] = changed[5] ^ 1
+    if crypto.ed25519.verify(pair.public, message, changed)? fail("a changed signature holds")?
+    if crypto.ed25519.verify(pair.public, bytes.join([message, bytes("x")]), signature)? fail("a signature holds for another message")?
+    if crypto.ed25519.verify(hx(cases[0][1])?, bytes.join([message, bytes("y")]), signature)? fail("a signature holds under another key")?
+  if crypto.ed25519.verify(hx(cases[0][1])?, "", bytes.new(10))? fail("ten bytes are a signature")?
+  // A text is signed as its UTF-8.
+  let pair = crypto.ed25519.keyPair()?
+  if !crypto.ed25519.verify(pair.public, bytes("héllo"), crypto.ed25519.sign(pair.private, "héllo")?)? fail("a text is not signed as its UTF-8")?
+  return "RFC 8032: 7.1 tests 1, 2, 3 and SHA(abc); changed signatures refused"
+
+// RFC 9106 5.3: Argon2id with a secret and associated data.
+fn rfc9106(): string
+  let tag = crypto.argon2id(bytes.new(32).fill(1), bytes.new(16).fill(2), {time: 3, memory: 32, parallelism: 4, length: 32, secret: bytes.new(8).fill(3), data: bytes.new(12).fill(4)})?
+  same(tag, "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659", "5.3")?
+  return "RFC 9106: 5.3"
+
+// AES-256-GCM: test cases 13, 14 and 16 of McGrew and Viega's specification of GCM (16 has bound
+// data), and what `crypto.aes.open` refuses.
+fn aesGcm(): string
+  let zeroKey = bytes.new(32)
+  let zeroNonce = bytes.new(12)
+  same(crypto.aes.seal(zeroKey, zeroNonce, bytes.new(0))?.hex(), "530f8afbc74536b9a963b4f1c4cb738b", "case 13")?
+  same(crypto.aes.seal(zeroKey, zeroNonce, bytes.new(16))?.hex(), "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919", "case 14")?
+  let key = hx("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+  let nonce = hx("cafebabefacedbaddecaf888")?
+  let aad = hx("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+  let plain = hx("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")?
+  let sealed = crypto.aes.seal(key, nonce, plain, {aad})?
+  same(sealed.hex(), "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b", "case 16")?
+  same(crypto.aes.open(key, nonce, sealed, {aad})?.hex(), plain.hex(), "case 16 opened")?
+  // Any bit changed, of what was sealed, of its tag, of the bound data, the nonce or the key:
+  // a failure of kind "invalid", and the same words whichever it was.
+  let words = ""
+  let refused = 0
+  for at in [0, 30, sealed.length - 16, sealed.length - 1]
+    let changed = sealed.slice()
+    changed[at] = changed[at] ^ 128
+    let said = crypto.aes.open(key, nonce, changed, {aad}) else err => bytes(`${err.kind}: ${err}`)
+    if words == "" words = said.text()
+    if said.text() == words refused += 1
+  for said in [
+    crypto.aes.open(key, nonce, sealed, {aad: "feed"}) else err => bytes(`${err.kind}: ${err}`),
+    crypto.aes.open(key, nonce, sealed) else err => bytes(`${err.kind}: ${err}`),
+    crypto.aes.open(key, zeroNonce, sealed, {aad}) else err => bytes(`${err.kind}: ${err}`),
+    crypto.aes.open(zeroKey, nonce, sealed, {aad}) else err => bytes(`${err.kind}: ${err}`),
+    crypto.aes.open(key, nonce, sealed.slice(0, 10), {aad}) else err => bytes(`${err.kind}: ${err}`)
+  ]
+    if said.text() == words refused += 1
+  if refused != 9 || !words.startsWith("invalid: ") fail(`only ${refused} of 9 changes were refused alike (${words})`)?
+  // A text is sealed as its UTF-8, and bound data that is a text likewise.
+  same(crypto.aes.seal(key, nonce, "héllo", {aad: "ä"})?.hex(), crypto.aes.seal(key, nonce, bytes("héllo"), {aad: bytes("ä")})?.hex(), "a text sealed")?
+  // A key the host keeps: the same answers, and nothing of it to read.
+  let held = crypto.aes.key(key)?
+  same(crypto.aes.seal(held, nonce, plain, {aad})?.hex(), sealed.hex(), "sealed with a held key")?
+  same(crypto.aes.open(held, nonce, sealed, {aad})?.hex(), plain.hex(), "opened with a held key")?
+  same(JSON.stringify(held), "{}", "a held key written out")?
+  return "AES-256-GCM: cases 13, 14 and 16; every change refused alike, kind invalid; a held key"
+
+// ── The requester's vectors ────────────────────────────────────────────────────────────────
+
+// argon2id.json: every case (one of them at m = 65536, t = 3, p = 1), as hex and as bytes.
+fn argonAll(cases: json): string
+  let big = 0
+  for c in cases
+    let how = {memory: c.m, time: c.t, parallelism: c.p, length: c.len}
+    same(crypto.argon2id(hx(c.password)?, hx(c.salt)?, how)?, c.tag, `argon2id (${c.note})`)?
+    if c.m == 65536 && c.t == 3 && c.p == 1
+      big += 1
+      same(crypto.argon2id(hx(c.password)?, hx(c.salt)?, {memory: 65536, time: 3, parallelism: 1, length: c.len, bytes: true})?.hex(), c.tag, "argon2id at 64 MiB, as bytes")?
+  return `argon2id.json: ${cases.length} cases, ${big} at m = 65536, t = 3, p = 1`
+
+// blake2b.json: every case, with and without a key.
+fn blakeAll(cases: json): string
+  let keyed = 0
+  for c in cases
+    if c.key != "" keyed += 1
+    same(crypto.hash(hx(c.input)?, "blake2b", {length: c.outLen, key: hx(c.key)?})?, c.hash, `blake2b of ${c.input.length / 2} bytes`)?
+  return `blake2b.json: ${cases.length} cases, ${keyed} with a key`
+
+// sha3.json: SHA3-256, SHA3-512, SHAKE128 and SHAKE256 of every length.
+fn sha3All(v: json): string
+  let message = hx(v.msg)?
+  for c in v.cases
+    let data = message.slice(0, c.len)
+    same(crypto.hash(data, "sha3-256")?, c.sha3_256, `sha3-256 of ${c.len} bytes`)?
+    same(crypto.hash(data, "sha3-512")?, c.sha3_512, `sha3-512 of ${c.len} bytes`)?
+    same(crypto.hash(data, "shake128", {length: 32})?, c.shake128_32, `shake128 of ${c.len} bytes`)?
+    same(crypto.hash(data, "shake256", {length: 64})?, c.shake256_64, `shake256 of ${c.len} bytes`)?
+  let long = 0
+  for c in v.shake
+    long += 1
+    let data = message.slice(0, c.len)
+    same(crypto.hash(data, "shake128", {length: c.out_len})?, c.shake128, `shake128, ${c.out_len} bytes`)?
+    same(crypto.hash(data, "shake256", {length: c.out_len})?, c.shake256, `shake256, ${c.out_len} bytes`)?
+  return `sha3.json: ${v.cases.length} lengths of each of the four, ${long} SHAKE lengths`
+
+// mlkem768-acvp.json: NIST's key generation, encapsulation, decapsulation and key checks.
+fn mlkemAcvp(v: json): string
+  for t in v.keyGen
+    let pair = crypto.mlkem768.keyPair(hx(`${t.d}${t.z}`)?)?
+    same(pair.encaps.hex(), t.ek, "ACVP keyGen ek")?
+    same(pair.decaps.hex(), t.dk, "ACVP keyGen dk")?
+  for t in v.encapsulation
+    let sent = crypto.mlkem768.encaps(hx(t.ek)?, {random: hx(t.m)?})?
+    same(sent.ciphertext.hex(), t.c, "ACVP encapsulation c")?
+    same(sent.shared.hex(), t.k, "ACVP encapsulation k")?
+  for t in v.decapsulation
+    same(crypto.mlkem768.decaps(hx(t.dk)?, hx(t.c)?)?.hex(), t.k, `ACVP decapsulation (${t.reason})`)?
+  let refused = 0
+  for t in v.encapsulationKeyCheck
+    let got = crypto.mlkem768.encaps(hx(t.ek)?) else err => {ciphertext: bytes(err.kind), shared: bytes.new(0)}
+    let passed = got.ciphertext.length == 1088
+    if !passed && got.ciphertext.text() != "invalid" fail(`ACVP encapsulation key check: a failure of kind ${got.ciphertext.text()}`)?
+    if passed != t.testPassed fail(`ACVP encapsulation key check (${t.reason})`)?
+    if !passed refused += 1
+  for t in v.decapsulationKeyCheck
+    let got = crypto.mlkem768.decaps(hx(t.dk)?, bytes.new(1088)) else err => bytes(err.kind)
+    let passed = got.length == 32
+    if !passed && got.text() != "invalid" fail(`ACVP decapsulation key check: a failure of kind ${crypto.reveal(got).text()}`)?
+    if passed != t.testPassed fail(`ACVP decapsulation key check (${t.reason})`)?
+    if !passed refused += 1
+  return `mlkem768-acvp.json: ${v.keyGen.length} keyGen, ${v.encapsulation.length} encapsulation, ${v.decapsulation.length} decapsulation, ${v.encapsulationKeyCheck.length + v.decapsulationKeyCheck.length} key checks (${refused} refused)`
+
+// mlkem768.json, made with Go's crypto/mlkem: key generation, honest and tampered ciphertexts,
+// random ciphertexts, and encapsulation keys with a coefficient out of range.
+fn mlkemGo(v: json): string
+  for t in v.keygen
+    let pair = crypto.mlkem768.keyPair(hx(t.seed)?)?
+    same(crypto.hash(pair.encaps, "sha3-256")?, t.ek_sha3_256, "Go keygen")?
+    if t.ek != none same(pair.encaps.hex(), t.ek, "Go keygen, whole")?
+  let tampered = 0
+  for t in v.honest
+    let pair = crypto.mlkem768.keyPair(hx(t.seed)?)?
+    let sent = crypto.mlkem768.encaps(pair.encaps, {random: hx(t.m)?})?
+    same(crypto.hash(sent.ciphertext, "sha3-256")?, t.ct_sha3_256, "Go encapsulation")?
+    same(sent.shared.hex(), t.ss, "Go encapsulation's secret")?
+    same(crypto.mlkem768.decaps(pair.decaps, sent.ciphertext)?.hex(), t.ss, "Go decapsulation")?
+    for bad in t.tampered
+      let changed = sent.ciphertext.slice()
+      changed[bad.pos] = changed[bad.pos] ^ bad.xor
+      same(crypto.mlkem768.decaps(pair.decaps, changed)?.hex(), bad.ss, "Go tampered ciphertext")?
+      tampered += 1
+  for t in v.random_ct
+    let pair = crypto.mlkem768.keyPair(hx(t.seed)?)?
+    same(crypto.mlkem768.decaps(pair.decaps, hx(t.ct)?)?.hex(), t.ss, "Go random ciphertext")?
+  for t in v.bad_ek
+    let ek = crypto.mlkem768.keyPair(hx(t.seed)?)?.encaps
+    let at = 3 * (t.coeff >> 1)
+    if t.coeff % 2 == 0
+      ek[at] = t.value & 255
+      ek[at + 1] = (ek[at + 1] & 240) | (t.value >> 8)
+    else
+      ek[at + 1] = (ek[at + 1] & 15) | ((t.value << 4) & 240)
+      ek[at + 2] = t.value >> 4
+    let got = crypto.mlkem768.encaps(ek) else err => {ciphertext: bytes(err.kind), shared: bytes.new(0)}
+    if got.ciphertext.text() != "invalid" fail("Go: an encapsulation key with a coefficient out of range was taken")?
+  return `mlkem768.json: ${v.keygen.length} keygen, ${v.honest.length} honest (${tampered} tampered), ${v.random_ct.length} random ciphertexts, ${v.bad_ek.length} keys out of range refused`
+
+// ── The vault's formats (PROTOCOL §8), through packages/crypto/vaultfmt.mote ──────────────
+
+// Blocks made, read back, and refused when swapped or changed; block counts and retained heads;
+// a link share's head; a proof of work at the store's 18 bits.
+fn vaultWhole(): string
+  let keys = vaultKeys(crypto.randomBytes(32))?
+  let head = vaultLocate(keys.loc, vaultLabelHead(1)?)?
+  let payload = bytes(JSON.stringify({v: 1, gen: 1, n: 8, len: 9123, ts: 1730000000}))
+  let block = vaultSealBlock(keys.enc, head.locator, 1, payload, none)?
+  if block.length != 4096 fail(`a block is ${block.length} bytes`)?
+  let opened = vaultOpenBlock(keys.enc, head.locator, block)?
+  same(opened.payload.text(), payload.text(), "a block opened")?
+  if opened.kind != 1 fail("a block's type")?
+  let other = vaultLocate(keys.loc, vaultLabelHead(2)?)?
+  let swapped = vaultOpenBlock(keys.enc, other.locator, block) else err => {kind: -1, payload: bytes(err.kind)}
+  let changed = block.slice()
+  changed[2000] = changed[2000] ^ 1
+  let broken = vaultOpenBlock(keys.enc, head.locator, changed) else err => {kind: -1, payload: bytes(err.kind)}
+  if swapped.kind != -1 || broken.kind != -1 fail("a block swapped or changed was opened")?
+  let otherVault = vaultKeys(crypto.randomBytes(32))?
+  let foreign = vaultOpenBlock(otherVault.enc, head.locator, block) else err => {kind: -1, payload: bytes(err.kind)}
+  if foreign.kind != -1 fail("a block opened under another vault's key")?
+  if vaultBlockCount(1) != 8 || vaultBlockCount(8) != 8 || vaultBlockCount(9) != 16 || vaultBlockCount(33) != 64 fail("block counts")?
+  if vaultChunksOf(crypto.randomBytes(9000), 8).length != 8 || vaultChunksOf(bytes.new(0), 1).length != 1 fail("chunk counts")?
+  same(JSON.stringify(vaultRetained(13)), JSON.stringify([1, 2, 4, 8, 12, 13]), "the heads kept at 13")?
+  // A link share's head.
+  let s = crypto.randomBytes(32)
+  let shareHead = vaultLocate(vaultShareLoc(s)?, vaultLabelShare(0))?
+  let sealedHead = vaultSealBlock(vaultShareEnc(s)?, shareHead.locator, 17, bytes(JSON.stringify({v: 1, n: 1, len: 812, exp: 482000, burn: false, from: none})), none)?
+  let headOpened = vaultOpenBlock(vaultShareEnc(s)?, shareHead.locator, sealedHead)?
+  if headOpened.kind != 17 || !headOpened.payload.text().startsWith("{\"v\":1,\"n\":1") fail("the share's head was not read")?
+  // A proof of work for a PUT of that head, at 18 bits.
+  let prefix = vaultPowPrefix(1730000000, "PUT", `e/482000/${shareHead.name}`, sealedHead)?
+  let nonce = crypto.pow(prefix, {bits: 18})?
+  if nonce.length != 16 fail("a proof of work's nonce is 16 bytes")?
+  if !leadingZeros(sha([prefix, nonce])?, 18) fail("a proof of work has fewer than 18 leading zero bits")?
+  if leadingZeros(bytes.of([0, 0, 64]), 18) || !leadingZeros(bytes.of([0, 0, 63]), 18) fail("counting leading zero bits")?
+  // A backup opens for its vault only.
+  let doc = {v: 1, items: [], tombstones: {}, shares: []}
+  let file = vaultBackupMake(keys.enc, doc, none)?
+  same(JSON.stringify(vaultBackupOpen(keys.enc, file)?), JSON.stringify(doc), "a backup opened")?
+  let elsewhere = vaultBackupOpen(otherVault.enc, file) else err => none
+  if elsewhere != none fail("a backup opened in another vault")?
+  return "vault: a block sealed, opened, and refused when swapped, changed or under another vault's key; block and chunk counts; heads kept; a share's head; a proof of work of 18 bits; a backup opened by its vault only"
+
+// What is left of `crypto`: random bytes, a proof of work's other lengths, HKDF with a long
+// `info`, argon2id's two forms, and what each call says of an argument that is wrong.
+fn others(): string
+  let a = crypto.randomBytes(32)
+  let b = crypto.randomBytes(32)
+  if a.length != 32 || a.hex() == b.hex() || crypto.randomBytes(0).length != 0 || crypto.randomBytes(100000).length != 100000 fail("random bytes")?
+  // (RSPM's `info` is 128 bytes; a longer one, of 1024, too.)
+  if crypto.hkdf(a, {salt: "s", info: crypto.randomBytes(1024), length: 64})?.length != 64 fail("HKDF with 1024 bytes of info")?
+  for length in [4, 8, 64]
+    let found = crypto.pow("abc", {bits: 9, length})?
+    let digest = sha([bytes("abc"), found])?
+    if found.length != length || digest[0] != 0 || digest[1] >> 7 != 0 fail(`a proof of work of ${length} bytes`)?
+  same(crypto.argon2id("password", "somesalt", {time: 2, memory: 65536, bytes: true})?.hex(), crypto.argon2id("password", "somesalt", {time: 2, memory: 65536})?, "argon2id as bytes and as hex")?
+  let said: string[] = []
+  said.push((crypto.aes.seal(bytes.new(16), bytes.new(12), "x") else err => bytes(`${err.kind}: ${err}`)).text())
+  said.push((crypto.aes.seal(bytes.new(32), bytes.new(16), "x") else err => bytes(`${err.kind}: ${err}`)).text())
+  said.push((crypto.x25519.shared(bytes.new(31), bytes.new(32)) else err => bytes(`${err.kind}: ${err}`)).text())
+  said.push((crypto.ed25519.sign(bytes.new(33), "x") else err => bytes(`${err.kind}: ${err}`)).text())
+  said.push((crypto.mlkem768.decaps(bytes.new(2400), bytes.new(1087)) else err => bytes(`${err.kind}: ${err}`)).text())
+  said.push((crypto.pow("x", {bits: 2, length: 2}) else err => bytes(`${err.kind}: ${err}`)).text())
+  return "and: random bytes, HKDF with 1024 bytes of info, proofs of work of 4, 8 and 64 bytes, argon2id as bytes and hex; said of a wrong argument: " + said.join(" | ")

@@ -1,0 +1,29 @@
+mote schema 5
+# Written by mote; keep it with the source. It is what the last build made of the models,
+# and every step a database takes to get there. Do not edit it: change the models.
+model GrantRelay key state
+  field state s must
+  field answer s must
+  field until n must
+  index GrantRelay_x_until plain until
+model Member key account
+  field account s must
+  field user s must
+  field address s must
+  field keyring y opt
+  field made i must
+  index Member_x_user plain user
+model AppChallenge key hash
+  field hash s must
+  field account s must
+  field until i must
+  field used b must
+  index AppChallenge_x_until plain until
+step 2 server CREATE TABLE IF NOT EXISTS "Member" ("account" TEXT PRIMARY KEY, "user" TEXT, "address" TEXT, "made" INTEGER)
+step 2 server CREATE INDEX IF NOT EXISTS "Member_x_user" ON "Member"("user")
+step 2 server DROP TABLE IF EXISTS "Block"
+step 3 server CREATE TABLE IF NOT EXISTS "GrantRelay" ("state" TEXT PRIMARY KEY, "answer" TEXT, "until" REAL)
+step 3 server CREATE INDEX IF NOT EXISTS "GrantRelay_x_until" ON "GrantRelay"("until")
+step 4 server ALTER TABLE "Member" ADD COLUMN "keyring" BLOB
+step 5 server CREATE TABLE IF NOT EXISTS "AppChallenge" ("hash" TEXT PRIMARY KEY, "account" TEXT, "until" INTEGER, "used" INTEGER DEFAULT 0)
+step 5 server CREATE INDEX IF NOT EXISTS "AppChallenge_x_until" ON "AppChallenge"("until")

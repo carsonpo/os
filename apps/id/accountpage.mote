@@ -1,0 +1,241 @@
+// The account page (PLAN.md §4.6, §24.5.4): passkeys (up to five, named), this device (trusted,
+// how long it stays unlocked, Lock), the password and phrase, the Emergency Kit, the key
+// fingerprint, sessions.
+
+state acct: AccountSeen? = none
+state newPassword = ""
+state newKeyToo = false
+state changedSaid = ""
+state newKeyShown = ""
+state newPasskeyName = ""
+state renaming = ""
+state renameTo = ""
+// This device's stay-unlocked limit, as the select shows it (ms; 0 until signed out, -1 never).
+state keptLimitShown = 43200000
+
+live acctTick: string = myAccountTick() else ""
+
+shape AcctFetch
+  ok: bool
+  kind: string
+  seen: AccountSeen?
+
+fn fetchMyAccount(): AcctFetch
+  return {ok: true, kind: "", seen: myAccount()?}
+
+action loadAccount
+  keptLimitShown = keepLimit()
+  if idMk == none return
+  let res = fetchMyAccount() else err => {ok: false, kind: err.kind, seen: none}
+  if res.ok
+    acct = res.seen
+    idStale = false
+  else if res.kind == "signin" || res.kind == "refused"
+    // The kept keys are open in the page, but the server session ended: ask for one passkey touch.
+    keepDrop("id")
+    acct = none
+    idStale = true
+
+watch acctTick
+  if idMk != none
+    loadAccount()
+
+watch screen.visible
+  if screen.visible && idMk != none
+    loadAccount()
+
+// The fingerprint of a handle: its identity key and its personal mailbox's keys (PROTOCOL §6.3).
+fn fingerprintOf(w: json): string
+  if w == none return ""
+  let h = osRecordRead(osRecordFromWire(w)?)
+  let identity = unb64u(`${h.identity}`)?
+  let box = osMailboxCheck(osFromWhole("mailbox", h.mailbox)?, [identity], `${h.addr}`)?
+  return osFingerprint(identity, box.x, box.ek)?
+
+state fingerprint = ""
+
+watch acct
+  fingerprint = acct == none ? "" : fingerprintOf(acct?.handle) else ""
+
+// A new password (and, if asked, a new phrase), PROTOCOL §6.5: one passkey's touch proves who
+// asks; every slot's outer layer is opened with the old keys and made again with the new; the old
+// sign-in key signs the touch and the new one proves itself. This device's record and kept
+// session are sealed again with the new keys; other devices sign in in full once.
+action changeCreds
+  changedSaid = ""
+  newKeyShown = ""
+  let mk = idMk
+  let held = suKeys
+  let k = idAkey
+  if mk == none || held == none || k == none fail("Sign in again first.")?
+  if newPassword.length < 10 fail("Use at least 10 characters. A few unrelated words work well.")?
+  let oldKeys: OsidKeys = held ?? osEmptyKeys()
+  let akey = newKeyToo ? crypto.randomBytes(16) : k ?? bytes.new(16)
+  idBusy = "Working out your new keys…"
+  let keys2 = osidDerive(idAddress, newPassword, akey) else err => none
+  idBusy = ""
+  if keys2 == none fail("Couldn't work out the new keys.")?
+  let nk: OsidKeys = keys2 ?? osEmptyKeys()
+  let me = myAccount()?
+  idBusy = "Touch any of your passkeys"
+  let ch = touchBegin()?
+  let got = passkey.get({rpId: rpId(), challenge: ch, allowCredentials: me.passkeys.map(p => ({id: p.id})), userVerification: "required"})?
+  let transcript = osidLoginMessage(ch, bytes.base64url(got.authenticator)?, bytes.base64url(got.clientData)?)?
+  let sig = crypto.ed25519.sign(oldKeys.authSeed, transcript)?
+  // (slotsAll spends the challenge; credChange gets a fresh one, touched by the same passkey.)
+  let slots = slotsAll(passkeyGotPublic(got), sig)?
+  let account = unb32(idAccount)?
+  let wraps: NewWrap[] = []
+  for w in slots
+    let inner = osidSlotOuterOpen(oldKeys.kek, account, w.cred, {nonce: w.nonce, ct: w.ct})?
+    if inner == none
+      idBusy = ""
+      fail("Your keys didn't open with the current password. Sign out and in again, then try once more.")?
+    let again = osidSlotOuterSeal(nk.kek, account, w.cred, inner ?? bytes.new(60), none)?
+    wraps.push({cred: w.cred, nonce: again.nonce, ct: again.ct})
+  idBusy = "Touch the same passkey once more"
+  let ch2 = touchBegin()?
+  let got2 = passkey.get({rpId: rpId(), challenge: ch2, allowCredentials: [{id: bytes.base64url(got.id)?}], userVerification: "required"})?
+  let transcript2 = osidLoginMessage(ch2, bytes.base64url(got2.authenticator)?, bytes.base64url(got2.clientData)?)?
+  idBusy = "Saving…"
+  credChange({loginId: crypto.reveal(nk.loginId), authPk: crypto.reveal(nk.authPk), wraps, got: passkeyGotPublic(got2), sig: crypto.ed25519.sign(oldKeys.authSeed, transcript2)?, newSig: crypto.ed25519.sign(nk.authSeed, transcript2)?})?
+  idBusy = ""
+  // This device's record: the same device key, escrowed and sealing the new keys.
+  let d = idDevice
+  if d != none
+    let dd: IdDevice = d ?? noDevice()
+    let saltHex = saltHexOf(dd)
+    let dk = deviceRecover("osid/v1", oldKeys.kek, dd.record.dk, saltHex)?
+    if dk != none
+      idDevice = keepDevice({...dd, login: crypto.reveal(nk.loginId), record: {...dd.record, dk: deviceEscrow("osid/v1", nk.kek, dk ?? bytes.new(32), saltHex)?, sealed: osidDeviceSeal(dk ?? bytes.new(32), nk, akey, saltHex)?}})?
+  suKeys = keys2
+  idAkey = akey
+  keepId()
+  newPassword = ""
+  newKeyShown = newKeyToo ? osidPhraseShown(akey)? : ""
+  suKeyText = osidPhraseShown(akey)?
+  newKeyToo = false
+  changedSaid = "Changed. Other devices will ask for the new password once."
+
+// The kit again, with the phrase in use now.
+action saveKitAgain
+  let k = idAkey
+  if k == none fail("Sign in again first.")?
+  fs.save(kitPdf(idAddress, k ?? bytes.new(16))?, "OS Emergency Kit.pdf")?
+
+// Removing a passkey: any other of the account's passkeys is touched to allow it.
+action removeKey(id: bytes)
+  let me = acct
+  if me == none return
+  let others = (me?.passkeys ?? []).filter(p => p.id.hex() != id.hex())
+  if others.length == 0 fail("Your only passkey can't be removed: add another first.")?
+  let held = suKeys
+  if held == none fail("Sign in again first.")?
+  let ch = touchBegin()?
+  let got = passkey.get({rpId: rpId(), challenge: ch, allowCredentials: others.map(p => ({id: p.id})), userVerification: "required"})?
+  let keys: OsidKeys = held ?? osEmptyKeys()
+  let sig = crypto.ed25519.sign(keys.authSeed, osidLoginMessage(ch, bytes.base64url(got.authenticator)?, bytes.base64url(got.clientData)?)?)?
+  passkeyRemove(id, passkeyGotPublic(got), sig)?
+  loadAccount()
+
+action addNamedPasskey
+  addPasskey(newPasskeyName)
+  newPasskeyName = ""
+  loadAccount()
+
+action renameKey(id: bytes)
+  passkeyRename(id, renameTo)?
+  renaming = ""
+  loadAccount()
+
+action setKeptLimit(ms: number)
+  keepSetLimit(ms)
+  keptLimitShown = ms
+  if ms >= 0
+    keepId()
+
+action signOutAll
+  keepDrop("id")
+  signOutEverywhere()?
+  idMk = none
+  idAkey = none
+  idKeyring = none
+  idAccount = ""
+  idAddress = ""
+  suKeys = none
+  go("/signin")
+
+watch idMk
+  if idMk != none
+    loadAccount()
+
+fn when(t: number): string = t == 0 ? "never" : `${time.date(t)}`
+
+fn keptChoices(): json[] = [{ms: 0, words: "Until I sign out"}, {ms: 2592000000, words: "30 days unused"}, {ms: 43200000, words: "12 hours unused"}, {ms: 3600000, words: "1 hour unused"}, {ms: -1, words: "Never: ask each time"}]
+
+component AccountView
+  row height=100dvh min-height=0 background=bg color=fg
+    OsRail active="id"
+    column flex=1 min-width=0 min-height=0
+      PaneHead title="Account"
+        row gap=6 align-items=center
+          link "AI & Keys" href="/integrations" color=dim font-size=13.5 text-decoration=none padding="4px 8px" border-radius=6
+            hover color=fg background=card
+          Button "Lock" press=lockHere variant="ghost" size="sm" id="lock"
+      Page width=600
+        column gap=4
+          text idAddress font-size=17 font-weight=600 letter-spacing="-0.01em"
+          text "Signed in. Your keys are open on this device until you lock it, sign out, or leave it unused for as long as you chose below." font-size=13 color=dim
+        Section title="Passkeys" note="Every sign-in needs one. You can have up to five: say one for each device and a security key kept somewhere safe. Removing one needs another."
+          for k in acct?.passkeys ?? [] key=k.id.hex()
+            SetRow glyph=(k.backup ? "fingerprint" : "usb")
+              if renaming == k.id.hex()
+                view flex=1
+                  OsField value=renameTo placeholder="Name"
+                Button "Save" press={renameKey(k.id)} variant="outline" size="sm"
+              else
+                Two title=`${k.name}${k.backup ? " (syncs)" : ""}` sub=`Added ${when(k.made)} · last used ${when(k.last)}`
+                Button "Rename" press={renaming = k.id.hex(); renameTo = k.name} variant="ghost" size="sm"
+                if (acct?.passkeys ?? []).length > 1
+                  Button "Remove" press={removeKey(k.id)} variant="ghost" size="sm"
+          if (acct?.passkeys ?? []).length < 5
+            SetRow glyph="key-round"
+              view flex=1
+                OsField value=newPasskeyName placeholder=((acct?.passkeys ?? []).length == 1 ? "Name a second passkey (losing your only one means losing the account)" : "Name another passkey")
+              Button "Add a passkey" press=addNamedPasskey variant="outline" size="sm"
+          Said words=(failure(removeKey) ?? failure(addNamedPasskey) ?? failure(renameKey))
+        Section title="This device"
+          SetRow glyph="laptop"
+            Two title=(idDevice != none ? "Trusted" : "Not trusted") sub=(idDevice != none ? "A passkey alone unlocks it" : "Your password is asked at each sign-in")
+            if idDevice != none
+              Button "Untrust" press=forgetDevice variant="ghost" size="sm"
+          SetRow glyph="clock"
+            Two title="Stay unlocked" sub="How long a reload keeps you in without a passkey"
+            select value=`${keptLimitShown}` change={setKeptLimit(Number(it))} font=inherit font-size=13 height=32 id="kept-limit"
+              for c in keptChoices() key=c.ms
+                option c.words value=`${c.ms}`
+        Section title="Password and phrase" note="Nobody can reset these for you. Changing them needs one passkey."
+          column gap=10 padding="12px 0"
+            OsField value=newPassword type="password" placeholder="New password"
+            Checkbox "Make a new phrase too" checked=newKeyToo
+            Busy
+            Said words=failure(changeCreds)
+            if changedSaid != ""
+              text changedSaid font-size=13 color=ok id="changed"
+            if newKeyShown != ""
+              text newKeyShown padding="12px 14px" border-radius=8 background=card font-family=mono() font-size=14 id="new-key"
+            row
+              Button "Change" press=changeCreds variant="outline" size="sm" disabled=(newPassword == "")
+          SetRow glyph="file-key-2"
+            Two title="Emergency Kit" sub="Your address and phrase, to print"
+            Button "Save" press=saveKitAgain variant="outline" size="sm"
+        Section title="Key fingerprint" note="Others can compare this with you, aloud, to check they're really writing to you."
+          text fingerprint font-family=mono() font-size=13.5 letter-spacing="0.02em" line-height=1.7 padding="12px 0" id="fingerprint"
+        Section title="Sessions"
+          for s in acct?.sessions ?? [] key=s.made
+            SetRow glyph=(s.here ? "laptop" : "globe")
+              Two title=(s.here ? "This session" : "Another session") sub=`Since ${when(s.made)}`
+          SetRow glyph="log-out"
+            Two title="Sign out everywhere" sub="Every session of this account, this one too"
+            Button "Sign out everywhere" press=signOutAll variant="outline" size="sm"
+          Button "Sign out" press=signOutHere variant="ghost" size="sm"

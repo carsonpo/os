@@ -1,0 +1,565 @@
+// The page's side of signing up and signing in (docs/PROTOCOL.md §2, §3). Secrets live in these
+// states, in memory, and, so that a reload does not sign out, sealed on this device by
+// packages/session (§4.2): never in `persist`, `store`, a log, a failure message or an address.
+// The derived keys are worked out in Mote's argon2 worker.
+
+// ---- What is held while signed in
+
+state idAccount = ""
+state idAddress = ""
+state idMk: bytes? = none
+// The phrase's 16 bytes, in memory while signed in: a password change keeps it, and the kit shows it.
+state idAkey: bytes? = none
+state idKeyring: bytes? = none
+state idBusy = ""
+
+// Set when the keys are open here but the server's session has ended (a refused grant): the door
+// is shown, and signing in again (one touch on a trusted device) clears it.
+state idStale = false
+
+fn signedIn(): bool = idMk != none && !idStale
+
+// After any way of signing in: the server's session is fresh, and a waiting request is answered.
+action afterSignIn
+  idStale = false
+  if grantFrag != ""
+    giveGrant()
+
+// What a passkey's answer may send to the back end: its public parts. (Mote's key-bytes check, H460,
+// counts every field of a result that also holds the PRF output as key bytes; these are not.)
+fn passkeyMadePublic(made: json): PasskeyMade = crypto.reveal({id: `${made.id}`, clientData: `${made.clientData}`, attestation: `${made.attestation}`, transports: made.transports})
+
+// What kind of authenticator made a passkey, in words for its row.
+fn passkeyKind(made: json): string = crypto.reveal(made.attachment == "cross-platform" ? "Security key" : "This device")
+
+fn passkeyGotPublic(got: json): PasskeyGot = crypto.reveal({id: `${got?.id ?? ""}`, clientData: `${got?.clientData ?? ""}`, authenticator: `${got?.authenticator ?? ""}`, signature: `${got?.signature ?? ""}`, userHandle: `${got?.userHandle ?? ""}`})
+
+// Who passkeys are made for: "os.software" (the identity app and every OS app under it share
+// them, PLAN.md §2), or "localhost" in development. It must be what the back end's ID_RP_ID
+// says, or every passkey is refused as "made for another site".
+fn rpId(): string = route.url.startsWith("http://localhost:") ? "localhost" : "os.software"
+
+fn osEmptyKeys(): OsidKeys = {loc: bytes.new(0), authSeed: bytes.new(0), authPk: bytes.new(0), kek: bytes.new(0), loginId: ""}
+
+// The one sentence for a failed sign-in, whatever went wrong (PLAN.md §22.6).
+fn signinFailed(): string = "Couldn't sign in. Check your password and phrase."
+
+// ---- Sign-up's states, kept across its five screens
+
+state suStep = 1
+state suName = ""
+state suNameSaid = ""
+state suPassword = ""
+state suOwn = false
+state suOwnKey = ""
+state suKey: bytes = crypto.randomBytes(16)
+state suKeyText = ""
+state suKeys: OsidKeys? = none
+state suPasskeys = 0
+state suPasskeyKinds: string[] = []
+state suSaved = false
+
+fn suAddress(): string = `${suName.trim().toLowerCase()}@os.email`
+
+
+// A password's strength, roughly: 0 to 4. A long phrase is the advice.
+fn strengthOf(pw: string): number
+  let kinds = [pw.toLowerCase() != pw, pw.toUpperCase() != pw, onlyOf(pw, "0123456789") == false && pw.split("").some(c => "0123456789".includes(c)), pw.split("").some(c => !"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".includes(c))].filter(k => k).length
+  if pw.length < 8 return 0
+  if pw.length >= 20 return 4
+  return Math.min(4, Math.floor(pw.length / 6) + (kinds >= 3 ? 1 : 0))
+
+// Whether the name can be had, asked as it is typed (a moment after the last key).
+watch suName
+  suNameSaid = ""
+  let n = suName.trim().toLowerCase()
+  if n.length < 3
+    return
+  let free = available(n) else false
+  if suName.trim().toLowerCase() == n
+    suNameSaid = free ? "available" : "taken"
+
+action suNext
+  if suStep == 1 && suNameSaid != "available" fail("Choose an address that is available.")?
+  if suStep == 2 && suPassword.length < 10 fail("Use at least 10 characters. A few unrelated words work well.")?
+  if suStep == 3
+    if suOwn
+      let why = osidPhraseProblem(suOwnKey) else "That phrase can't be used."
+      if why != "" fail(why)?
+      suKey = osidPhraseRead(suOwnKey)?
+      suKeyText = osidPhraseShown(suKey)?
+    idBusy = "Working out your keys…"
+    let keys = osidDerive(suAddress(), suPassword, suKey) else err => none
+    idBusy = ""
+    if keys == none fail("Couldn't work out your keys on this device.")?
+    suKeys = keys
+  if suStep == 2
+    suKeyText = osidPhraseShown(suKey)?
+  suStep = suStep + 1
+
+action suBack
+  if suStep > 1 suStep = suStep - 1
+
+action suAnotherKey
+  suKey = crypto.randomBytes(16)
+  suKeyText = osidPhraseShown(suKey)?
+
+// The proof of work sign-up asks for (accounts.mote `powOk`).
+fn signupPow(name: string, bits: number, minute: number): string
+  return `${minute}.${crypto.pow(`osid/v1/signup ${minute} ${name}`, {bits})?.base64url()}`
+
+// A passkey's PRF output for a salt: as it was made, or else at a first touch.
+// A passkey's PRF output is read in the action itself, never through a fn: Mote keeps the output
+// from travelling (it is not enumerable), and it does not survive being handed to a fn as `json`
+// (MOTE_PROMPT.md item 15). Some authenticators give it as the passkey is made, others only at a
+// first touch, hence the `??`.
+
+fn noPrf(): string = "This passkey can't protect a key (it has no PRF). Try a security key, or this device's own passkey."
+
+// Everything a new account's keys are (PROTOCOL §4.1, §6.1, §7.2): the identity key; for each
+// keyed app (mail, messenger, vault, code) the account's receiving pair (X25519, ML-KEM-768) and
+// signing key, signed as `appkeys` records by the identity key, their private halves in a keyring
+// under that app's key; the personal mailbox (its id, keys and MBK), its record signed by the
+// identity key and its ring inside the mail keyring; and the identity key in the account's own
+// keyring, under AK_id.
+shape KeysMade
+  // (Held in the page's memory only, for signing the account's records.)
+  identitySeed: bytes
+  identityPk: bytes
+  keyring: bytes
+  appkeys: OsRecord[]
+  mailbox: OsRecord
+  appRings: AppRing[]
+
+fn makeKeys(mk: bytes, account: bytes, address: string): KeysMade
+  let identitySeed = crypto.randomBytes(32)
+  let id = b32(account)
+  let appkeys: OsRecord[] = []
+  let rings: AppRing[] = []
+  // The personal mailbox.
+  let boxId = b32(crypto.randomBytes(16))
+  let boxX = crypto.randomBytes(32)
+  let boxKem = crypto.mlkem768.keyPair()?
+  let boxSign = crypto.randomBytes(32)
+  let mbk = crypto.randomBytes(32)
+  let mailbox = osMailboxMake(identitySeed, boxId, address, "personal", crypto.x25519.keyPair(boxX)?.public, boxKem.encaps, crypto.ed25519.keyPair(boxSign)?.public)?
+  let boxRing = {v: 1, mailbox: boxId, addr: address, mbk: b64uSecret(mbk), x: b64uSecret(boxX), kem: b64uSecret(boxKem.seed), sign: b64uSecret(boxSign)}
+  for app in osidKeyedApps()
+    let xSeed = crypto.randomBytes(32)
+    let kem = crypto.mlkem768.keyPair()?
+    let signSeed = crypto.randomBytes(32)
+    appkeys.push(osAppKeysMake(identitySeed, id, app, crypto.x25519.keyPair(xSeed)?.public, kem.encaps, crypto.ed25519.keyPair(signSeed)?.public)?)
+    let ring = app == "mail" ? {v: 2, x: b64uSecret(xSeed), kem: b64uSecret(kem.seed), sign: b64uSecret(signSeed), mailboxes: [boxRing]} : {v: 1, x: b64uSecret(xSeed), kem: b64uSecret(kem.seed), sign: b64uSecret(signSeed)}
+    rings.push({app, ct: osSealSmall(osidAppKey(mk, app)?, "kr", account, bytes(JSON.stringify(ring)), none)?})
+  let own = {v: 1, identity: b64uSecret(identitySeed)}
+  return {identitySeed, identityPk: crypto.ed25519.keyPair(identitySeed)?.public, keyring: osSealSmall(osidAppKey(mk, "id")?, "kr", account, bytes(JSON.stringify(own)), none)?, appkeys, mailbox, appRings: rings}
+
+// ---- Staying unlocked (PROTOCOL §4.2, packages/session)
+
+// What this page keeps sealed on the device while signed in: MK, the phrase, the keys from the
+// password, and who it is.
+fn idSecrets(): bytes
+  let k: OsidKeys = suKeys ?? osEmptyKeys()
+  return bytes(JSON.stringify({mk: b64uSecret(idMk ?? bytes.new(32)), akey: b64uSecret(idAkey ?? bytes.new(16)), loc: b64uSecret(k.loc), authSeed: b64uSecret(k.authSeed), kek: b64uSecret(k.kek), loginId: crypto.reveal(k.loginId), address: idAddress, keyring: crypto.reveal(b64u(idKeyring ?? bytes.new(0)))}))
+
+action keepId
+  if idMk == none || idAccount == "" return
+  keepSave("id", idAccount, idSecrets(), true) else false
+
+every 15000
+  if signedIn() && screen.visible
+    keepTouch("id")
+
+// Back from the device after a reload, with no touch.
+action openKeptId
+  let k = keepOpen("id")
+  if k == none return
+  let s: json = JSON.parse(k?.secrets?.text() ?? "{}")
+  let authSeed = unb64u(`${s.authSeed}`)?
+  idAccount = k?.account ?? ""
+  idAddress = `${s.address}`
+  idMk = unb64u(`${s.mk}`)?
+  idAkey = unb64u(`${s.akey}`)?
+  idKeyring = unb64u(`${s.keyring}`)?
+  suKeys = {loc: unb64u(`${s.loc}`)?, authSeed, authPk: crypto.ed25519.keyPair(authSeed)?.public, kek: unb64u(`${s.kek}`)?, loginId: `${s.loginId}`}
+
+// Lock: this page forgets its keys and so does the device; the session stays signed in, so one
+// passkey touch (a trusted device) or the password opens it again.
+action lockHere
+  keepDrop("id")
+  idMk = none
+  idAkey = none
+  suKeys = none
+  go("/signin")
+
+// The first passkey makes the account: the proof of work, the passkey, its slot, the keyring, and
+// the sign-in key's signature, all sent at once.
+action suFirstPasskey
+  let held = suKeys
+  if held == none fail("Go back a step: your keys aren't worked out yet.")?
+  let keys: OsidKeys = held ?? osEmptyKeys()
+  idBusy = "A moment…"
+  let name = suName.trim().toLowerCase()
+  let ask = signupPowAsk() else err => none
+  if ask == none
+    idBusy = ""
+    fail("Couldn't reach OS. Check your connection and try again.")?
+  let pow = signupPow(name, ask?.bits ?? 18, ask?.minute ?? 0)?
+  idBusy = ""
+  // (The server's own words: the name taken, or not allowed, or the check not holding.)
+  let begun = signupBegin(name, pow)?
+  let salt = (begun?.creds ?? [])[0]?.salt ?? bytes.new(0)
+  let devSalt = crypto.randomBytes(32)
+  let made = passkey.create({rp: {id: rpId(), name: "OS"}, challenge: begun?.challenge, user: {id: crypto.randomBytes(16), name: suAddress(), displayName: suAddress()}, userVerification: "required", residentKey: "discouraged", attestation: "none", extensions: {prf: {eval: {first: salt, second: devSalt}}}})?
+  if made.prf?.enabled != true fail(noPrf())?
+  // Both outputs, from the making or else from one touch more: the first opens the slot, the
+  // second this device's record.
+  let prf: bytes = made.prf.first ?? bytes.new(0)
+  let prf2: bytes = made.prf.second ?? bytes.new(0)
+  if prf.length != 32 || prf2.length != 32
+    let again = passkey.get({rpId: rpId(), allowCredentials: [{id: made.id, transports: made.transports}], userVerification: "required", extensions: {prf: {eval: {first: salt, second: devSalt}}}})?
+    prf = again.prf.first ?? bytes.new(0)
+    prf2 = again.prf.second ?? bytes.new(0)
+  if prf.length != 32 fail(noPrf())?
+  let account = crypto.randomBytes(16)
+  let mk = crypto.randomBytes(32)
+  let credential = bytes.base64url(made.id)?
+  let slot = osidSlotMake(keys.kek, prf, account, credential, mk)?
+  let made2 = makeKeys(mk, account, suAddress())?
+  let keyring = made2.keyring
+  let msg = osidLoginMessage(begun?.challenge ?? bytes.new(0), bytes.base64url(made.authenticator)?, bytes.base64url(made.clientData)?)?
+  idBusy = "Making your account…"
+  let id = signupFinish({name, account: b32(account), loginId: crypto.reveal(keys.loginId), authPk: crypto.reveal(keys.authPk), made: passkeyMadePublic(made), sig: crypto.ed25519.sign(keys.authSeed, msg)?, wrapNonce: slot.nonce, wrapCt: slot.ct, keyring, identityPk: made2.identityPk, appkeys: made2.appkeys, mailbox: made2.mailbox, appRings: made2.appRings, passkeyName: passkeyKind(made)}) else err => ""
+  idBusy = ""
+  if id == "" fail("Couldn't make the account. Try again.")?
+  idAccount = id
+  idAddress = suAddress()
+  idAkey = suKey
+  idMk = mk
+  idKeyring = keyring
+  suPasskeys = 1
+  suPasskeyKinds = [passkeyKind(made)]
+  // Signing up on a device trusts it (the account page can untrust it), and keeps it unlocked.
+  if prf2.length == 32
+    idDevice = keepDevice(newDevice(id, suAddress(), keys, suKey, devSalt, made.id, suPasskeyKinds[0], prf2)?)?
+  keepId()
+
+// Another passkey (up to five), from the signed-in page: its own slot over the same MK.
+action addPasskey(name: string)
+  let held = suKeys
+  let mk = idMk
+  if mk == none || held == none fail("Sign in again first.")?
+  let keys: OsidKeys = held ?? osEmptyKeys()
+  let begun = passkeyAddBegin()?
+  let fresh = begun.creds.find(c => c.id.length == 0)
+  if fresh == none fail("This account has five passkeys already.")?
+  let have = begun.creds.filter(c => c.id.length > 0).map(c => ({id: c.id}))
+  // On a trusted device the new passkey is also given a layer of this device's record, so it
+  // unlocks this device too: its second PRF output is asked for this device's salt.
+  let dev = idDevice
+  let devSalt = dev == none ? none : (bytes.base64url(dev?.devSalt ?? "") else none)
+  let asked = devSalt == none ? {first: fresh?.salt} : {first: fresh?.salt, second: devSalt}
+  let made = passkey.create({rp: {id: rpId(), name: "OS"}, challenge: begun.challenge, user: {id: crypto.randomBytes(16), name: idAddress, displayName: idAddress}, userVerification: "required", residentKey: "discouraged", attestation: "none", excludeCredentials: have, extensions: {prf: {eval: asked}}})?
+  if made.prf?.enabled != true fail(noPrf())?
+  let prf: bytes = made.prf.first ?? bytes.new(0)
+  let prf2: bytes = made.prf.second ?? bytes.new(0)
+  if prf.length != 32
+    let touched = passkey.get({rpId: rpId(), allowCredentials: [{id: made.id, transports: made.transports}], userVerification: "required", extensions: {prf: {eval: asked}}})?
+    prf = touched.prf.first ?? bytes.new(0)
+    prf2 = touched.prf.second ?? bytes.new(0)
+  if prf.length != 32 fail(noPrf())?
+  let slot = osidSlotMake(keys.kek, prf, unb32(idAccount)?, bytes.base64url(made.id)?, mk ?? bytes.new(0))?
+  passkeyAddFinish({name: name.trim() == "" ? passkeyKind(made) : name, made: passkeyMadePublic(made), wrapNonce: slot.nonce, wrapCt: slot.ct})?
+  if dev != none && prf2.length == 32
+    let grown = withPasskey(dev ?? noDevice(), keys, idAkey ?? bytes.new(16), made.id, passkeyKind(made), prf2) else err => none
+    if grown != none
+      idDevice = keepDevice(grown ?? noDevice())?
+  suPasskeys = suPasskeys + 1
+  suPasskeyKinds = [...suPasskeyKinds, passkeyKind(made)]
+
+action suFinish
+  if !suSaved fail("Tick the box once your kit is somewhere safe.")?
+  // (The derived keys stay: they are this session's, for signing changes. The password goes.)
+  suPassword = ""
+  suOwnKey = ""
+  suStep = 1
+  if grantFrag == ""
+    go("/account")
+
+// ---- Signing in on a device that is new (PROTOCOL §3.1)
+
+state siAddress = ""
+state siPassword = ""
+state siKey = ""
+state siTrust = true
+state siStep = 1
+
+action signIn
+  // A phrase with a word off the list, or whose check fails, is said before anything is sent.
+  // (Worked out before `fail`: MOTE_PROMPT item 20.)
+  let why = osidPhraseProblem(siKey) else "That phrase can't be used."
+  if why != "" fail(why)?
+  let akey = osidPhraseRead(siKey) else err => none
+  siStep = 2
+  idBusy = "Working out your keys…"
+  let keys = osidDerive(siAddress, siPassword, akey ?? bytes.new(16)) else err => none
+  if keys == none
+    idBusy = ""
+    siStep = 1
+    fail(signinFailed())?
+  idBusy = "Use your passkey"
+  let start = loginBegin(crypto.reveal(keys?.loginId ?? "")) else err => none
+  if start == none
+    idBusy = ""
+    siStep = 1
+    fail(signinFailed())?
+  // A record this device has for the same account keeps its salt, so the passkey touched now can
+  // be added to it (below) beside the ones it has.
+  let same = idDevice != none && idDevice?.login == crypto.reveal(keys?.loginId ?? "")
+  let devSalt = same ? (bytes.base64url(idDevice?.devSalt ?? "") else crypto.randomBytes(32)) : crypto.randomBytes(32)
+  let salts: json = {}
+  for c in start?.creds ?? []
+    salts[c.id.base64url()] = siTrust ? {first: c.salt, second: devSalt} : {first: c.salt}
+  let got = passkey.get({rpId: rpId(), challenge: start?.challenge, allowCredentials: (start?.creds ?? []).map(c => ({id: c.id})), userVerification: "required", extensions: {prf: {evalByCredential: salts}}}) else err => none
+  if got == none
+    idBusy = ""
+    siStep = 1
+    fail(signinFailed())?
+  let msg = osidLoginMessage(start?.challenge ?? bytes.new(0), bytes.base64url(got?.authenticator ?? "")?, bytes.base64url(got?.clientData ?? "")?)?
+  let sig = crypto.ed25519.sign(keys?.authSeed ?? bytes.new(32), msg)?
+  idBusy = "Signing in…"
+  let done = loginFinish(crypto.reveal(keys?.loginId ?? ""), passkeyGotPublic(got), sig) else err => none
+  idBusy = ""
+  let prf: bytes = got?.prf?.first ?? bytes.new(0)
+  if done == none || prf.length != 32 || (done?.wraps ?? []).length != 1
+    siStep = 1
+    fail(signinFailed())?
+  let w = (done?.wraps ?? [])[0]
+  let mk = osidSlotOpen(keys?.kek ?? bytes.new(32), prf, unb32(done?.account ?? "")?, w?.cred ?? bytes.new(0), {nonce: w?.nonce ?? bytes.new(0), ct: w?.ct ?? bytes.new(0)})?
+  if mk == none
+    siStep = 1
+    fail(signinFailed())?
+  idAccount = done?.account ?? ""
+  idAddress = done?.address ?? ""
+  idAkey = akey
+  idMk = mk
+  idKeyring = done?.keyring
+  suKeys = keys
+  let prf2: bytes = got?.prf?.second ?? bytes.new(0)
+  if siTrust && prf2.length == 32 && keys != none
+    let grown = same ? withPasskey(idDevice ?? noDevice(), keys ?? osEmptyKeys(), akey ?? bytes.new(16), got?.id ?? "", "Passkey", prf2)? : none
+    idDevice = keepDevice(grown ?? newDevice(idAccount, idAddress, keys ?? osEmptyKeys(), akey ?? bytes.new(16), devSalt, got?.id ?? "", "Passkey", prf2)?)?
+  keepId()
+  afterSignIn()
+  siPassword = ""
+  siKey = ""
+  siStep = 1
+  siUsePassword = false
+  if grantFrag == ""
+    go("/account")
+
+// Signs this page out: the session ends and every key held here is let go.
+action signOutHere
+  keepDrop("id")
+  signOut()?
+  idMk = none
+  idAkey = none
+  idKeyring = none
+  idAccount = ""
+  idAddress = ""
+  suKeys = none
+  go("/signin")
+
+// ---- Trusted devices (PROTOCOL §4.3): one passkey touch in place of the password and key
+
+shape IdDevice
+  scheme: string
+  device: string
+  devSalt: string
+  account: string
+  address: string
+  // The sign-in id, in the clear: the server knows it, and the device needs it to ask for the
+  // challenge and salts before the touch that opens everything else.
+  login: string
+  record: DeviceRecord
+
+state idDevice: IdDevice? = none
+state idDeviceRead = false
+
+// Whether to show the password form even though this device is trusted.
+state siUsePassword = false
+
+task readIdDevice
+  idDevice = db.get("device") else none
+  // A session kept on this device opens with no touch (PROTOCOL §4.2).
+  if idMk == none
+    openKeptId()
+  idDeviceRead = true
+
+// (After a password change the old sign-in id is nobody's, and the server's made-up answer for it
+// names no passkey of this device: so the page cannot, by design, tell which of the two it was.)
+fn staleDevice(): string = "This device's saved keys no longer work: the password may have changed, or its passkey was removed. Sign in with your password."
+
+fn saltHexOf(d: IdDevice): string = (bytes.base64url(d.devSalt) else bytes.new(0)).hex()
+
+// A record for this device, its device key wrapped by one passkey's second PRF output, escrowed
+// under kek, and sealing K ‖ loc_key ‖ auth_seed ‖ kek.
+fn newDevice(account: string, address: string, keys: OsidKeys, akey: bytes, devSalt: bytes, credId: string, kind: string, prfSecond: bytes): IdDevice
+  let dk = crypto.randomBytes(32)
+  let saltHex = devSalt.hex()
+  let record: DeviceRecord = {prfSalt: devSalt.base64(), passkeys: [{id: credId, kind, created: Math.floor(now() / 1000), lock: deviceWrapKey("osid/v1", prfSecond, dk, saltHex)?}], dk: deviceEscrow("osid/v1", keys.kek, dk, saltHex)?, sealed: osidDeviceSeal(dk, keys, akey, saltHex)?, quick: true}
+  return {scheme: "osid/v1", device: b32(crypto.randomBytes(16)), devSalt: devSalt.base64url(), account: crypto.reveal(account), address: crypto.reveal(address), login: crypto.reveal(keys.loginId), record: crypto.reveal(record)}
+
+// This device's record with one more passkey able to open it (or that passkey's layer made
+// again): its device key recovered with kek from the escrow, wrapped by the passkey's second PRF
+// output, and the keys sealed again. None if the escrow does not open with these keys.
+fn withPasskey(d: IdDevice, keys: OsidKeys, akey: bytes, credId: string, kind: string, prfSecond: bytes): IdDevice?
+  let saltHex = saltHexOf(d)
+  let dk = deviceRecover("osid/v1", keys.kek, d.record.dk, saltHex)?
+  if dk == none return none
+  let key = dk ?? bytes.new(32)
+  let others = d.record.passkeys.filter(p => p.id != credId)
+  let layer = {id: credId, kind, created: Math.floor(now() / 1000), lock: deviceWrapKey("osid/v1", prfSecond, key, saltHex)?}
+  return crypto.reveal({...d, login: crypto.reveal(keys.loginId), record: {...d.record, passkeys: [...others, layer], sealed: osidDeviceSeal(key, keys, akey, saltHex)?}})
+
+// Keeps the record in IndexedDB, and asks the browser to keep the site's storage.
+// (A device record is ciphertext and public values by construction: newDevice and the reseal in
+// changeCreds build it only of those. Said so to Mote's key-bytes check, H460, here, once.)
+fn keepDevice(d: IdDevice): IdDevice
+  let shown: IdDevice = crypto.reveal(d)
+  db.set("device", shown)?
+  db.persist() else false
+  return shown
+
+fn noDevice(): IdDevice = {scheme: "", device: "", devSalt: "", account: "", address: "", login: "", record: {prfSalt: "", passkeys: [], dk: {nonce: "", ct: ""}, sealed: {nonce: "", ct: ""}, quick: false}}
+
+action forgetDevice
+  db.del("device")?
+  idDevice = none
+  siUsePassword = false
+
+// One touch: the challenge and salts for this account, the passkey's two outputs, the device's
+// secrets from the second, the sign-in signed, and MK from the first.
+action unlockHere
+  if idDevice == none fail("This device isn't trusted. Sign in with your password.")?
+  let d: IdDevice = idDevice ?? noDevice()
+  let saltHex = saltHexOf(d)
+  let devSalt = bytes.base64url(d.devSalt)?
+  idBusy = "Use your passkey"
+  let start = loginBegin(d.login) else err => none
+  if start == none
+    idBusy = ""
+    fail(signinFailed())?
+  let mine = d.record.passkeys.map(p => p.id)
+  if !(start?.creds ?? []).some(c => mine.includes(c.id.base64url()))
+    idBusy = ""
+    forgetDevice()
+    fail(staleDevice())?
+  // (Every passkey of the account is offered: one added on another device is then told apart
+  // below, in words, where the browser would only say it is not registered.)
+  let creds = start?.creds ?? []
+  let salts: json = {}
+  for c in creds
+    salts[c.id.base64url()] = {first: c.salt, second: devSalt}
+  let got = passkey.get({rpId: rpId(), challenge: start?.challenge, allowCredentials: creds.map(c => ({id: c.id})), userVerification: "required", extensions: {prf: {evalByCredential: salts}}}) else err => none
+  idBusy = ""
+  if got == none fail(signinFailed())?
+  let p1: bytes = got?.prf?.first ?? bytes.new(0)
+  let p2: bytes = got?.prf?.second ?? bytes.new(0)
+  let layer = d.record.passkeys.find(p => p.id == (got?.id ?? ""))
+  if layer == none fail("That passkey was added on another device, so it can't unlock this one yet. Use a passkey you've used here, or sign in with your password and phrase once: after that, this passkey works here too.")?
+  if p1.length != 32 || p2.length != 32 fail(signinFailed())?
+  let dk = deviceUnwrapKey("osid/v1", p2, layer?.lock ?? {nonce: "", ct: ""}, saltHex)?
+  let secrets = dk == none ? none : osidDeviceOpen(dk ?? bytes.new(0), d.record.sealed, saltHex)?
+  if secrets == none fail(signinFailed())?
+  let authSeed = secrets?.authSeed ?? bytes.new(32)
+  let msg = osidLoginMessage(start?.challenge ?? bytes.new(0), bytes.base64url(got?.authenticator ?? "")?, bytes.base64url(got?.clientData ?? "")?)?
+  idBusy = "Signing in…"
+  let done = loginFinish(d.login, passkeyGotPublic(got), crypto.ed25519.sign(authSeed, msg)?) else err => none
+  idBusy = ""
+  if done == none || (done?.wraps ?? []).length != 1
+    // After a password change elsewhere, this record's keys no longer sign: it is let go.
+    forgetDevice()
+    fail(staleDevice())?
+  let w = (done?.wraps ?? [])[0]
+  let kek = secrets?.kek ?? bytes.new(32)
+  let mk = osidSlotOpen(kek, p1, unb32(done?.account ?? "")?, w?.cred ?? bytes.new(0), {nonce: w?.nonce ?? bytes.new(0), ct: w?.ct ?? bytes.new(0)})?
+  if mk == none
+    forgetDevice()
+    fail(staleDevice())?
+  idAccount = done?.account ?? ""
+  idAddress = done?.address ?? ""
+  idAkey = secrets?.phraseKey
+  idMk = mk
+  idKeyring = done?.keyring
+  suKeys = {loc: secrets?.loc ?? bytes.new(0), authSeed, authPk: crypto.ed25519.keyPair(authSeed)?.public, kek, loginId: d.login}
+  keepId()
+  afterSignIn()
+  if grantFrag == ""
+    go("/account")
+
+// ---- Handing an app its key (PROTOCOL §4.4)
+
+data appOrigins: json from "./origins.json"
+
+// Where an app is: the compiled list only, never anything the server or the address says. The
+// development list counts only while this page is itself on http://localhost.
+fn originOf(app: string): string
+  let local = route.url.startsWith("http://localhost:")
+  let o = local ? appOrigins.development[app] : appOrigins.production[app]
+  if o == none fail(`No app called ${app} is known here.`)?
+  return `${o}`
+
+// A grant request in the address, taken out of it before anything else runs.
+state grantFrag = ""
+state grantTargetApp = ""
+state grantForwarding = false
+
+fn grantAppLabel(app: string): string
+  if app == "mail" return "Mail"
+  if app == "chat" return "Chat"
+  if app == "code" return "Code"
+  if app == "climb" return "Climb"
+  if app == "vault" return "Vault"
+  if app == "messenger" return "Messenger"
+  if app == "" return "OS"
+  return app.slice(0, 1).toUpperCase() + app.slice(1)
+
+fn isGrantHandoff(): bool = grantForwarding || (signedIn() && grantFrag != "")
+
+task takeGrant
+  let f = route.takeFragment()
+  if f.startsWith("grant1.")
+    grantFrag = f
+    let parsed = osidGrantRead(f) else none
+    if parsed != none
+      grantTargetApp = parsed?.app ?? ""
+    // (The page may be unlocked already, from a kept session: then answer at once.)
+    if idMk != none
+      giveGrant()
+
+// Once this page is signed in or unlocked, a waiting request is answered at once: the app's key
+// and a token, sealed to the app's one-time key, sent to the app's own address.
+watch idMk
+  if idMk != none && grantFrag != ""
+    giveGrant()
+
+action giveGrant
+  let mk = idMk
+  if mk == none || grantFrag == "" return
+  let asked = osidGrantRead(grantFrag)?
+  grantTargetApp = asked.app
+  grantForwarding = true
+  let origin = originOf(asked.app)?
+  let token = grant(asked.app, asked.appPk) else err => none
+  if token == none
+    // The keys are open here (a kept session) but the server's session has ended: one passkey
+    // touch signs in again (unlockHere, or the password on an untrusted device), and the request,
+    // still waiting, is answered then.
+    grantForwarding = false
+    keepDrop("id")
+    idStale = true
+    return
+  grantFrag = ""
+  let answer = osidGrantAnswer(asked, origin, osidAppKey(mk ?? bytes.new(32), asked.app)?, token ?? bytes.new(32), none, none)?
+  go(`${origin}/#${answer}`)

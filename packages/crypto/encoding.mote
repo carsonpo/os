@@ -1,0 +1,76 @@
+// Encodings used by RSPM and os/v1 (PLAN.md §22). Always use these, never the raw calls:
+// `b.base32()` pads with "=" and is upper case, and RSPM's b32 is lower case with no padding.
+
+// Whether every character of `text` is one of `allowed`. (Plain code, not `re`: a fn that uses
+// `re` cannot run in a worker, and these fns must run everywhere.)
+fn onlyOf(text: string, allowed: string): bool = text.split("").every(c => allowed.includes(c))
+
+// `text` with every character of `drop` taken out.
+fn without(text: string, drop: string): string = text.split("").filter(c => !drop.includes(c)).join("")
+
+fn b32Alphabet(): string = "abcdefghijklmnopqrstuvwxyz234567"
+
+// RFC 4648 base32, lower case, no padding.
+fn b32(data: bytes): string = data.base32().toLowerCase().replaceAll("=", "")
+
+// Base32 read back. Strict: only a to z and 2 to 7, lower case, no padding, and a length that
+// RFC 4648 can produce. For text a person typed, use `unb32Loose`.
+fn unb32(text: string): bytes
+  if !onlyOf(text, b32Alphabet()) fail("not lower-case base32")?
+  if [1, 3, 6].includes(text.length % 8) fail("not a length base32 can have")?
+  let got = bytes.base32(text.toUpperCase())?
+  if b32(got) != text fail("not canonical base32")?
+  return got
+
+// Base32 as a person might type it: case, spaces and dashes are let be.
+fn unb32Loose(text: string): bytes = bytes.base32(without(text, " \t\r\n-").toUpperCase())?
+
+// Base64url, no padding.
+fn b64u(data: bytes): string = data.base64url()
+
+// The same, for a secret on its way into something that is sealed next (a keyring's JSON). Kept
+// apart from `b64u` so that Mote's key-bytes check (H460) follows secrets through this fn alone:
+// a fn's every answer is key bytes if any call hands it key bytes.
+fn b64uSecret(key: bytes): string = key.base64url()
+
+fn unb64u(text: string): bytes
+  if !onlyOf(text, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") fail("not base64url")?
+  let got = bytes.base64url(text)?
+  if got.base64url() != text fail("not canonical base64url")?
+  return got
+
+// Big-endian integers of 4 and 8 bytes. A u64 here holds whole numbers up to 2^53.
+fn u32be(n: number): bytes
+  let b = bytes.new(4)
+  b.write(0, "u32be", n)
+  return b
+
+fn u64be(n: number): bytes
+  if n < 0 || n > Number.MAX_SAFE_INTEGER || Math.floor(n) != n fail("u64be takes a whole number from 0 to 2^53")?
+  let b = bytes.new(8)
+  b.write(0, "u32be", Math.floor(n / 4294967296))
+  b.write(4, "u32be", n % 4294967296)
+  return b
+
+fn readU64be(b: bytes, at: number): number = b.read(at, "u32be") * 4294967296 + b.read(at + 4, "u32be")
+
+// Pieces end to end. For public pieces only: join key material with `bytes.join` itself, which
+// Mote's key-bytes check (H460) follows call by call, where it would mark every answer of `cat`.
+fn cat(parts: bytes[]): bytes = bytes.join(parts)
+
+// SHA-256 of pieces end to end, as bytes.
+fn sha(parts: bytes[]): bytes = bytes.hex(crypto.hash(bytes.join(parts))?)?
+
+fn trunc16(b: bytes): bytes = b.slice(0, 16)
+
+// Whether a digest has at least `bits` leading zero bits (a proof of work's test).
+fn leadingZeros(digest: bytes, bits: number): bool
+  let left = bits
+  for b in digest
+    if left <= 0 return true
+    if left >= 8
+      if b != 0 return false
+      left -= 8
+    else
+      return (b >> (8 - left)) == 0
+  return left <= 0

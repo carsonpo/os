@@ -1,0 +1,196 @@
+// os/v1: the apps' formats (docs/PROTOCOL.md §5 to §7): objects, sealing to a public key, signed
+// records' bytes, paths, fingerprints, keys under an app key, push previews. The identity
+// (osid/v1, §2 to §4) is in osid.mote; records in records.mote; journals in journal.mote. Where
+// this file and the protocol disagree, the protocol is right. Checked against
+// test/vectors/osid-v1.json by test/crypto.
+
+// An address as bytes (PROTOCOL §2.1): trimmed, NFKC, lower case. For paths and the salt.
+fn osUser(address: string): bytes = bytes(address.trim().normalize("NFKC").toLowerCase())
+
+// ── Keys under an app key (PROTOCOL §4.1, §7.2) ───────────────────────────────────────────
+
+fn osUnder(ak: bytes, what: string, id: bytes): bytes
+  if id.length != 16 fail("an id is 16 bytes")?
+  return crypto.hkdf(ak, {salt: "os/v1", info: cat([bytes(`${what}/`), id]), length: 32})?
+
+fn osJournalKey(ak: bytes, journal: bytes): bytes = osUnder(ak, "journal", journal)?
+fn osCacheKey(ak: bytes, device: bytes): bytes = osUnder(ak, "cache", device)?
+fn osNotifyKey(ak: bytes, device: bytes): bytes = osUnder(ak, "notify", device)?
+
+// The object id of a journal's entry n.
+fn osEntryId(journal: bytes, n: number): bytes = sha([bytes("os/v1/entry"), journal, u64be(n)?])?.slice(0, 16)
+
+// ── Stored objects (PROTOCOL §5) ──────────────────────────────────────────────────────────
+
+fn osKinds(): string[] = ["env", "msg", "att", "j", "ckpt", "kr", "slot", "file", "push", "ck"]
+
+fn osPaddedSize(length: number): number
+  let need = length + 4
+  if need > 65536 return Math.ceil(need / 65536) * 65536
+  let size = 256
+  while size < need
+    size *= 2
+  return size
+
+// (`bytes.join`, not `cat`: a plaintext may be key material, a keyring's, before it is sealed.)
+fn osPad(plain: bytes): bytes = bytes.join([u32be(plain.length), plain, bytes.new(osPaddedSize(plain.length) - 4 - plain.length)])
+
+// The plaintext back, or none if the length does not fit or a padding byte is not zero.
+fn osUnpad(padded: bytes): bytes?
+  if padded.length < 4 return none
+  let len = padded.read(0, "u32be")
+  if len + 4 > padded.length return none
+  let rest = padded.slice(4 + len)
+  for b in rest
+    if b != 0 return none
+  return padded.slice(4, 4 + len)
+
+fn osAad(kind: string, id: bytes): bytes
+  if !osKinds().includes(kind) fail(`no object kind is called ${kind}`)?
+  if id.length != 16 fail("an object id is 16 bytes")?
+  return cat([bytes("os/v1/"), bytes(kind), bytes.new(1), id])
+
+fn osSegmentAad(kind: string, id: bytes, i: number, last: bool): bytes = cat([osAad(kind, id)?, u32be(i), bytes.of([last ? 1 : 0])])
+
+// A small object (at most 65536 bytes padded). `nonce` is for the vectors only: leave it none.
+fn osSealSmall(key: bytes, kind: string, id: bytes, plain: bytes, nonce: bytes?): bytes
+  let padded = osPad(plain)
+  if padded.length > 65536 fail("too large for a small object; use osSealLarge")?
+  let n = nonce ?? crypto.randomBytes(12)
+  // (A ciphertext: meant to be kept and sent, said so to Mote's key-bytes check, H460.)
+  return crypto.reveal(bytes.join([bytes.of([1]), n, crypto.aes.seal(key, n, padded, {aad: osAad(kind, id)?})?]))
+
+// The plaintext, or none if anything was changed, swapped or cut.
+fn osOpenSmall(key: bytes, kind: string, id: bytes, stored: bytes): bytes?
+  if stored.length < 13 + 256 + 16 || stored[0] != 1 return none
+  let padded = crypto.aes.open(key, stored.slice(1, 13), stored.slice(13), {aad: osAad(kind, id)?}) else none
+  return padded == none ? none : osUnpad(padded)
+
+// A large object: segments of 65536 bytes of the padded plaintext, each under its own nonce.
+// `header` is eph_pk ‖ ct_k when the key came from sealing to a public key. `nonces`: vectors only.
+fn osSealLarge(key: bytes, kind: string, id: bytes, plain: bytes, header: bytes?, nonces: bytes[]?): bytes
+  let padded = osPad(plain)
+  let count = Math.ceil(padded.length / 65536)
+  let parts: bytes[] = [bytes.of([2, header == none ? 0 : 1])]
+  if header != none
+    if header.length != 1120 fail("a sealed header is 1120 bytes")?
+    parts.push(header)
+  for i in [...Array(count).keys()]
+    let n = nonces == none ? crypto.randomBytes(12) : nonces[i]
+    parts.push(n)
+    parts.push(crypto.aes.seal(key, n, padded.slice(i * 65536, (i + 1) * 65536), {aad: osSegmentAad(kind, id, i, i == count - 1)?})?)
+  return crypto.reveal(bytes.join(parts))
+
+// Where a large object's segments start: after its flags, and its sealed header if it has one.
+fn osLargeStart(stored: bytes): number = (stored[1] & 1) == 1 ? 2 + 1120 : 2
+
+// The plaintext of a large object, or none if anything was changed, swapped, reordered or cut.
+fn osOpenLarge(key: bytes, kind: string, id: bytes, stored: bytes): bytes?
+  if stored.length < 2 || stored[0] != 2 return none
+  let at = osLargeStart(stored)
+  let pieces: bytes[] = []
+  let i = 0
+  while at < stored.length
+    let take = Math.min(12 + 65536 + 16, stored.length - at)
+    let last = at + take >= stored.length
+    let seg = crypto.aes.open(key, stored.slice(at, at + 12), stored.slice(at + 12, at + take), {aad: osSegmentAad(kind, id, i, last)?}) else none
+    if seg == none return none
+    if !last && seg.length != 65536 return none
+    pieces.push(seg)
+    at += take
+    i += 1
+  if pieces.length == 0 return none
+  return osUnpad(cat(pieces))
+
+// ── Sealing to a public key (PROTOCOL §5.4) ───────────────────────────────────────────────
+
+fn osHybridSecret(ssX: bytes, ssK: bytes, ephPk: bytes, ctK: bytes, xPk: bytes, ek: bytes): bytes
+  let info = cat([ephPk, sha([ctK])?, xPk, sha([ek])?])
+  return crypto.hkdf(bytes.join([ssX, ssK]), {salt: "os/v1/hybrid", info, length: 32})?
+
+fn osObjectKey(secret: bytes, kind: string): bytes = crypto.hkdf(secret, {salt: "os/v1", info: kind, length: 32})?
+
+// A small object sealed to someone's receiving keys (their X25519 public key and ML-KEM-768
+// encapsulation key): the large format with a sealed header and one segment.
+fn osSealTo(xPk: bytes, ek: bytes, kind: string, id: bytes, plain: bytes): bytes
+  if osPaddedSize(plain.length) > 65536 fail("too large to seal in one segment: use osSealToLarge")?
+  return osSealToLarge(xPk, ek, kind, id, plain)?
+
+// The same for an object of any size (a raw message): the sealed header, then its segments.
+fn osSealToLarge(xPk: bytes, ek: bytes, kind: string, id: bytes, plain: bytes): bytes
+  let eph = crypto.x25519.keyPair()?
+  let ssX = crypto.x25519.shared(eph.private, xPk)?
+  let kem = crypto.mlkem768.encaps(ek)?
+  let key = osObjectKey(osHybridSecret(ssX, kem.shared, eph.public, kem.ciphertext, xPk, ek)?, kind)?
+  return osSealLarge(key, kind, id, plain, cat([eph.public, kem.ciphertext]), none)?
+
+// The object key of a sealed object, from the receiving keys' private halves (the X25519 private
+// key and the ML-KEM seed): none if the header is not one. A device that opens a sealed object
+// once keeps this key in its journal (§7), and opens the object with osOpenLarge from then on.
+fn osSealedKey(xSk: bytes, kemSeed: bytes, kind: string, stored: bytes): bytes?
+  if stored.length < 2 + 1120 || stored[0] != 2 || (stored[1] & 1) != 1 return none
+  let ephPk = stored.slice(2, 34)
+  let ctK = stored.slice(34, 1122)
+  let x = crypto.x25519.keyPair(xSk)?
+  let kem = crypto.mlkem768.keyPair(kemSeed)?
+  let ssX = crypto.x25519.shared(xSk, ephPk) else none
+  if ssX == none return none
+  let ssK = crypto.mlkem768.decaps(kem.decaps, ctK)?
+  return osObjectKey(osHybridSecret(ssX ?? bytes.new(32), ssK, ephPk, ctK, x.public, kem.encaps)?, kind)?
+
+fn osOpenSealed(xSk: bytes, kemSeed: bytes, kind: string, id: bytes, stored: bytes): bytes?
+  let key = osSealedKey(xSk, kemSeed, kind, stored)?
+  return key == none ? none : osOpenLarge(key ?? bytes.new(32), kind, id, stored)?
+
+// ── Signed records and fingerprints (PROTOCOL §6) ─────────────────────────────────────────
+
+// What a key signs for a record of a type: the body's exact bytes, never re-serialized.
+fn osSigned(type: string, body: bytes): bytes = cat([bytes("os/v1/sig/"), bytes(type), bytes.new(1), body])
+
+fn osSign(signingSeed: bytes, type: string, body: bytes): bytes = crypto.reveal(crypto.ed25519.sign(signingSeed, osSigned(type, body))?)
+
+fn osVerify(publicKey: bytes, type: string, body: bytes, sig: bytes): bool = crypto.ed25519.verify(publicKey, osSigned(type, body), sig)?
+
+// Where a handle record and a domain's entries are kept in the public store.
+fn osHandlePath(address: string): string = "h/" + b32(sha([bytes("os/v1/handle"), osUser(address)])?.slice(0, 16))
+
+fn osDomainPath(domain: string, n: number): string
+  let d = domain.trim().toLowerCase()
+  if d.length == 0 || !onlyOf(d, "abcdefghijklmnopqrstuvwxyz0123456789.-") fail("a domain in its ASCII form: a-z, 0-9, dots and dashes")?
+  return `d/${b32(sha([bytes("os/v1/domain"), bytes(d)])?.slice(0, 16))}/${n}`
+
+// The `fp` of a domain's `_os` DNS record: entry 0's exact body, hashed.
+fn osDomainPrint(entry0: bytes): string = b32(sha([bytes("os/v1/domain-fp"), entry0])?.slice(0, 20))
+
+// The fingerprint read aloud: ten groups of five digits.
+fn osFingerprint(identityPk: bytes, mailX: bytes, mailEk: bytes): string
+  let fp = sha([bytes("os/v1/fp"), identityPk, mailX, mailEk])?.slice(0, 20)
+  let groups: string[] = []
+  for i in [...Array(10).keys()]
+    groups.push(`${fp[2 * i] * 256 + fp[2 * i + 1]}`.padStart(5, "0"))
+  return groups.join(" ")
+
+// ── Push previews (PROTOCOL §7.5) ─────────────────────────────────────────────────────────
+
+// A preview sealed to one device's notification key (X25519 only: a service worker has no ML-KEM).
+// `pn1.` then b64u(eph_pk(32) ‖ nonce(12) ‖ AES-256-GCM(key, nonce, JSON, aad)).
+fn osPreviewKey(shared: bytes, ephPk: bytes, devicePk: bytes): bytes = crypto.hkdf(shared, {salt: "os/v1", info: cat([bytes("notify-preview"), ephPk, devicePk]), length: 32})?
+
+fn osNotifySeal(devicePk: bytes, preview: json): string
+  let eph = crypto.x25519.keyPair()?
+  let key = osPreviewKey(crypto.x25519.shared(eph.private, devicePk)?, eph.public, devicePk)?
+  let nonce = crypto.randomBytes(12)
+  return crypto.reveal(`pn1.${b64u(bytes.join([eph.public, nonce, crypto.aes.seal(key, nonce, bytes(JSON.stringify(preview)), {aad: "os/v1/notify"})?]))}`)
+
+// The preview, or none if it was not sealed to this device's key.
+fn osNotifyOpen(deviceSk: bytes, sealed: string): json
+  if !sealed.startsWith("pn1.") return none
+  let raw = unb64u(sealed.slice(4)) else bytes.new(0)
+  if raw.length < 32 + 12 + 16 return none
+  let ephPk = raw.slice(0, 32)
+  let shared = crypto.x25519.shared(deviceSk, ephPk) else none
+  if shared == none return none
+  let devicePk = crypto.x25519.keyPair(deviceSk)?.public
+  let plain = crypto.aes.open(osPreviewKey(shared ?? bytes.new(32), ephPk, devicePk)?, raw.slice(32, 44), raw.slice(44), {aad: "os/v1/notify"}) else none
+  return plain == none ? none : JSON.parse(plain?.text() ?? "null")
+

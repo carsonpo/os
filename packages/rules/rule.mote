@@ -1,0 +1,254 @@
+// Mail rules (PLAN.md §8.2, §8.5, §8.6): a rule is data, run by this small interpreter on the
+// device. It gives the same answer every time and says why.
+//
+// The tree of §8.2 is kept in one normal form, because the compiler's structured output cannot
+// take a recursive schema: `when` is clauses that must all hold; a clause holds when any of its
+// tests does (or, with `not`, when none does); a test is one flat record. "(Uber Eats or DoorDash)
+// and the subject mentions an order and not promotional" is three clauses.
+
+shape RuleTest
+  // from, to, cc, subject, body, header, attachment, list, auth, label, amount
+  field: string
+  // address, domain, brand, name_regex (from/to/cc); contains, regex (subject/body/header);
+  // any, none, type, ext, name_regex (attachment); is (list: "yes"/"no"; auth: "pass"/"fail";
+  // label: a label's name); gt, lt (amount)
+  match: string
+  value: string
+  // For `header`: which header.
+  header: string
+
+shape RuleClause
+  not: bool
+  any: RuleTest[]
+
+shape RuleAction
+  // move, label, star, read, archive, important
+  action: string
+  value: string
+
+shape RuleExamples
+  match: string[]
+  skip: string[]
+
+shape Rule
+  name: string
+  when: RuleClause[]
+  do: RuleAction[]
+  tests: RuleExamples
+
+// ── What a rule may say (§8.6, and the schema the compiler is held to) ───────────────────
+
+fn ruleFields(): string[] = ["from", "to", "cc", "subject", "body", "header", "attachment", "list", "auth", "label", "amount"]
+fn ruleMatches(): string[] = ["address", "domain", "brand", "name_regex", "contains", "regex", "any", "none", "type", "ext", "is", "gt", "lt"]
+fn ruleActions(): string[] = ["move", "label", "star", "read", "archive", "important"]
+
+// The labels the shipped classifier has (§8.1). None yet: until it ships, a `label` test is refused.
+fn ruleLabels(): string[] = []
+
+// The JSON Schema the compiler's answer must fit (no recursion: see the top of this file).
+fn ruleSchema(): json
+  let test = {type: "object", properties: {field: {type: "string", enum: ruleFields().filter(f => f != "label" || ruleLabels().length > 0)}, match: {type: "string", enum: ruleMatches()}, value: {type: "string"}, header: {type: "string"}}, required: ["field", "match", "value", "header"], additionalProperties: false}
+  let clause = {type: "object", properties: {not: {type: "boolean"}, any: {type: "array", items: test}}, required: ["not", "any"], additionalProperties: false}
+  let action = {type: "object", properties: {action: {type: "string", enum: ruleActions()}, value: {type: "string"}}, required: ["action", "value"], additionalProperties: false}
+  let examples = {type: "object", properties: {match: {type: "array", items: {type: "string"}}, skip: {type: "array", items: {type: "string"}}}, required: ["match", "skip"], additionalProperties: false}
+  return {type: "object", properties: {name: {type: "string"}, when: {type: "array", items: clause}, do: {type: "array", items: action}, tests: examples}, required: ["name", "when", "do", "tests"], additionalProperties: false}
+
+// Which matches each field takes.
+fn matchesOf(field: string): string[]
+  if ["from", "to", "cc"].includes(field) return ["address", "domain", "brand", "name_regex"]
+  if ["subject", "body", "header"].includes(field) return ["contains", "regex"]
+  if field == "attachment" return ["any", "none", "type", "ext", "name_regex"]
+  if ["list", "auth", "label"].includes(field) return ["is"]
+  if field == "amount" return ["gt", "lt"]
+  return []
+
+// What is wrong with a rule, each in words; empty when it can be run (§8.3 step 3).
+fn ruleProblems(r: Rule): string[]
+  let out: string[] = []
+  if r.name.trim() == "" out.push("It has no name.")
+  if r.when.length == 0 out.push("It says nothing about which mail.")
+  if r.do.length == 0 out.push("It does nothing.")
+  for c in r.when
+    if c.any.length == 0 out.push("A part of it has no test.")
+    for t in c.any
+      if !ruleFields().includes(t.field) out.push(`"${t.field}" is not something a rule can look at.`)
+      else if !matchesOf(t.field).includes(t.match) out.push(`A ${t.field} test can't "${t.match}".`)
+      if (t.match == "regex" || t.match == "name_regex") && (re.check(t.value) ?? "") != "" out.push(`The pattern ${t.value} can't be used: ${re.check(t.value)}.`)
+      if t.field == "label" && !ruleLabels().includes(t.value) out.push(`There is no "${t.value}" label yet.`)
+      if t.field == "amount" && !Number.isFinite(Number(t.value)) out.push(`${t.value} is not an amount.`)
+      if t.field == "header" && t.header.trim() == "" out.push("A header test names no header.")
+  for a in r.do
+    if !ruleActions().includes(a.action) out.push(`A rule can't ${a.action}.`)
+    if (a.action == "move" || a.action == "label") && a.value.trim() == "" out.push(`"${a.action}" says not where.`)
+  return out
+
+// ── The message, as a rule sees it ────────────────────────────────────────────────────────
+
+shape RuleFacts
+  fromAddr: string
+  fromName: string
+  to: string[]
+  cc: string[]
+  subject: string
+  // The visible text; "" where only the envelope is known.
+  body: string
+  // Header names in lower case to their values; empty where only the envelope is known.
+  headers: json
+  attach: json[]
+  list: bool
+  auth: string
+  labels: json
+
+fn factsOfEnvelope(env: json, body: string, headers: json): RuleFacts = {fromAddr: `${env?.from?.addr ?? ""}`.toLowerCase(), fromName: `${env?.from?.name ?? ""}`, to: (env?.to ?? []).map(t => `${t.addr}`.toLowerCase()), cc: (env?.cc ?? []).map(t => `${t.addr}`.toLowerCase()), subject: `${env?.subject ?? ""}`, body: body == "" ? `${env?.snippet ?? ""}` : body, headers, attach: env?.attach ?? [], list: `${env?.list?.id ?? ""}` != "" || `${env?.list?.unsub ?? ""}` != "", auth: env?.auth?.dmarc == "pass" || env?.auth?.dkim == "pass" ? "pass" : "fail", labels: env?.labels ?? {}}
+
+// ── The brand directory (§8.2): a brand to its sending domains ───────────────────────────
+
+data brandList: json from "./brands.json"
+
+fn brandDomains(brand: string): string[]
+  let b = (brandList.brands ?? []).find(x => `${x.name}`.toLowerCase() == brand.trim().toLowerCase())
+  return b == none ? [] : (b.domains ?? []).map(d => `${d}`)
+
+fn domainOf(addr: string): string = addr.slice(addr.lastIndexOf("@") + 1)
+
+fn underDomain(addr: string, domain: string): bool
+  let d = domainOf(addr)
+  let want = domain.trim().toLowerCase()
+  return d == want || d.endsWith(`.${want}`)
+
+// ── Amounts (§8.4): the amount nearest "total", else the largest ─────────────────────────
+
+fn amountsIn(text: string): number[]
+  let out: number[] = []
+  for m in re.all(text, "[$€£]\\s?([0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]{2})?|[0-9]+(?:\\.[0-9]{2})?)")
+    out.push(Number(`${m.groups[0]}`.replaceAll(",", "")))
+  return out
+
+fn amountOf(f: RuleFacts): number
+  let text = `${f.subject}\n${f.body}`
+  let near = re.find(text.toLowerCase(), "(total|amount due|amount|grand total)[^$€£\\n]{0,40}[$€£]\\s?([0-9]{1,3}(?:,[0-9]{3})*(?:\\.[0-9]{2})?|[0-9]+(?:\\.[0-9]{2})?)")
+  if near != none return Number(`${(near?.groups ?? [])[1] ?? "0"}`.replaceAll(",", ""))
+  let all = amountsIn(text)
+  return all.length == 0 ? -1 : Math.max(...all)
+
+// ── Running a rule ────────────────────────────────────────────────────────────────────────
+
+shape RuleResult
+  matched: bool
+  why: string
+
+fn contains(text: string, value: string): bool = text.toLowerCase().includes(value.trim().toLowerCase())
+
+// Patterns ignore case, as people write them.
+fn rx(text: string, pattern: string): bool = re.test(text, pattern, "i")
+
+fn addrTest(addrs: string[], name: string, t: RuleTest): bool
+  if t.match == "address" return addrs.includes(t.value.trim().toLowerCase())
+  if t.match == "domain" return addrs.some(a => underDomain(a, t.value))
+  if t.match == "brand"
+    let ds = brandDomains(t.value)
+    return ds.length > 0 ? addrs.some(a => ds.some(d => underDomain(a, d))) : contains(name, t.value)
+  if t.match == "name_regex" return rx(name, t.value)
+  return false
+
+fn textTest(text: string, t: RuleTest): bool = t.match == "regex" ? rx(text, t.value) : contains(text, t.value)
+
+// Whether one test holds, and how to say it.
+fn testHolds(f: RuleFacts, t: RuleTest): bool
+  if t.field == "from" return addrTest([f.fromAddr], f.fromName, t)
+  if t.field == "to" return addrTest(f.to, "", t)
+  if t.field == "cc" return addrTest(f.cc, "", t)
+  if t.field == "subject" return textTest(f.subject, t)
+  if t.field == "body" return textTest(f.body, t)
+  if t.field == "header"
+    let v = f.headers[t.header.trim().toLowerCase()]
+    return v != none && textTest(`${v}`, t)
+  if t.field == "attachment"
+    if t.match == "any" return f.attach.length > 0
+    if t.match == "none" return f.attach.length == 0
+    if t.match == "type" return f.attach.some(a => `${a.type}`.toLowerCase().startsWith(t.value.trim().toLowerCase()))
+    if t.match == "ext" return f.attach.some(a => `${a.name}`.toLowerCase().endsWith(`.${t.value.trim().toLowerCase().replace(".", "")}`))
+    if t.match == "name_regex" return f.attach.some(a => rx(`${a.name}`, t.value))
+  if t.field == "list" return f.list == (t.value == "yes")
+  if t.field == "auth" return f.auth == t.value
+  if t.field == "label" return Number(f.labels[t.value] ?? 0) >= 0.9
+  if t.field == "amount"
+    let a = amountOf(f)
+    return a >= 0 && (t.match == "gt" ? a > Number(t.value) : a < Number(t.value))
+  return false
+
+fn testWords(t: RuleTest): string
+  let whom = t.field == "from" ? "sender" : (t.field == "to" ? "recipient" : t.field)
+  if t.match == "address" return `${whom} is ${t.value}`
+  if t.match == "domain" return `${whom} is at ${t.value}`
+  if t.match == "brand" return `${whom} is ${t.value}`
+  if t.match == "name_regex" return t.field == "attachment" ? "an attachment's name matches a pattern" : `${whom}'s name matches a pattern`
+  if t.match == "contains" return `${t.field == "header" ? t.header : t.field} mentions "${t.value}"`
+  if t.match == "regex" return `${t.field == "header" ? t.header : t.field} matches a pattern`
+  if t.match == "any" return "it has an attachment"
+  if t.match == "none" return "it has no attachment"
+  if t.match == "type" return `it has a ${t.value} attachment`
+  if t.match == "ext" return `it has a .${t.value.replace(".", "")} attachment`
+  if t.field == "list" return t.value == "yes" ? "it is from a mailing list" : "it is not from a mailing list"
+  if t.field == "auth" return t.value == "pass" ? "its sender was verified" : "its sender was not verified"
+  if t.field == "label" return `it is ${t.value}`
+  if t.match == "gt" return `the amount is over ${t.value}`
+  if t.match == "lt" return `the amount is under ${t.value}`
+  return t.field
+
+// The rule against a message: whether it matches, and why, in words (§8.2).
+fn ruleRun(r: Rule, f: RuleFacts): RuleResult
+  let because: string[] = []
+  for c in r.when
+    let hit = c.any.find(t => testHolds(f, t))
+    if c.not
+      if hit != none return {matched: false, why: ""}
+      because.push(`not: ${c.any.map(t => testWords(t)).join(" or ")}`)
+    else
+      if hit == none return {matched: false, why: ""}
+      because.push(testWords(hit ?? c.any[0]))
+  return {matched: true, why: because.join("; ")}
+
+// The rule against its own examples (§8.3 step 3). The examples are subjects, so they are held to
+// the part of the rule that reads the subject: clauses all of whose tests are subject tests. A rule
+// with no such part has nothing they can check. Gives the ones it gets wrong.
+fn ruleMisses(r: Rule): string[]
+  let part: Rule = {...r, when: r.when.filter(c => c.any.every(t => t.field == "subject"))}
+  if part.when.length == 0 return []
+  let out: string[] = []
+  for s in r.tests.match
+    if !ruleRun(part, subjectOnly(s)).matched
+      out.push(`should match "${s}"`)
+  for s in r.tests.skip
+    if ruleRun(part, subjectOnly(s)).matched
+      out.push(`should not match "${s}"`)
+  return out
+
+fn subjectOnly(subject: string): RuleFacts = {fromAddr: "", fromName: "", to: [], cc: [], subject, body: "", headers: {}, attach: [], list: false, auth: "pass", labels: {}}
+
+// What a matching rule does, as journal ops (§8.6; nothing that deletes, forwards or sends).
+// `rule` and `why` ride along, for "Moved by … because …" and undo.
+fn ruleOps(r: Rule, ruleId: string, msgId: string, why: string, folders: json): json[]
+  let ops: json[] = []
+  for a in r.do
+    if a.action == "move" || a.action == "archive"
+      let target = a.action == "archive" ? "archive" : folderIdOf(a.value)
+      if folders[target] == none
+        ops.push({op: "folder.add", id: target, name: a.value.trim()})
+      ops.push({op: "msg.move", id: msgId, folder: target, rule: ruleId, ruleName: r.name, why})
+    else if a.action == "label"
+      ops.push({op: "msg.label", id: msgId, add: [a.value.trim()], remove: [], rule: ruleId})
+    else if a.action == "star"
+      ops.push({op: "msg.flags", id: msgId, starred: true, rule: ruleId})
+    else if a.action == "read"
+      ops.push({op: "msg.flags", id: msgId, read: true, rule: ruleId})
+    else if a.action == "important"
+      ops.push({op: "msg.label", id: msgId, add: ["important"], remove: [], rule: ruleId})
+  return ops
+
+// A folder's id from its name: lower case, letters, digits and dashes.
+fn folderIdOf(name: string): string = name.trim().toLowerCase().split("").map(c => "abcdefghijklmnopqrstuvwxyz0123456789".includes(c) ? c : "-").join("").split("-").filter(p => p != "").join("-")
+
+// A rule as chips (§8.3 step 4): drawn by our code from the JSON, not by the model.
+fn ruleChips(r: Rule): json
+  return {when: r.when.map(c => `${c.not ? "not " : ""}${c.any.map(t => testWords(t)).join(" or ")}`), do: r.do.map(a => a.action == "move" ? `move to ${a.value}` : (a.action == "label" ? `label ${a.value}` : a.action))}

@@ -1,0 +1,44 @@
+// code.os.software: remote coding agents with multi-folder workspaces, OptChat v3,
+// E2EE os-daemon relay, and shared OpenRouter Explorer.
+app "Code" "Remote coding agents" accent=#0d9488 routes=paths policy=strict update=ask connect="https://openrouter.ai https://id.os.software http://localhost:4877"
+
+use "pkg:ui/ui.mote"
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/journal.mote"
+use "pkg:crypto/device.mote"
+use "pkg:session/keep.mote"
+use "pkg:session/relay.mote"
+use "pkg:session/member.mote"
+use "pkg:session/appsignin.mote"
+use "pkg:session/integrations.mote"
+use "pkg:openrouter/pricing.mote"
+use "pkg:openrouter/explorer.mote"
+use "pkg:optchat/optchat.mote"
+use "pkg:optchat/panel.mote"
+use "pkg:journal/store.mote"
+use "pkg:journal/follow.mote"
+use "pkg:ui/scrub.mote"
+use "./back.mote"
+use "./session.mote"
+use "./screens.mote"
+use "./tests.mote"
+
+UpdateBar
+
+route "/t/:id"
+  if unlocked()
+    CodeApp
+  else
+    Door
+route "/t"
+  if unlocked()
+    CodeApp
+  else
+    Door
+route "*"
+  if unlocked()
+    CodeApp
+  else
+    Door

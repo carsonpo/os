@@ -1,0 +1,72 @@
+// Writing a rule (PLAN.md §8.3): a sentence turned into a rule by a language model, once per
+// rule. The model is the only outside service; it is sent the sentence (and, when fixing, the
+// rule as it stands and the remark), never mail. Its answer is held to the rule schema, checked,
+// tried on its own examples, and sent back once with what was wrong.
+//
+// The model is Mote's AI extension's setting: AI_MODEL, at AI_PROVIDER (Anthropic's
+// claude-opus-5-5 unsaid, with server-side fallbacks on). Its key is the secret RULES_AI_KEY.
+
+fn aiKey(provider: string): string = secret("RULES_AI_KEY", "")
+
+shape Compiled
+  rule: Rule?
+  // What is still wrong with it, in words: shown on the chips, for the person to fix.
+  problems: string[]
+  // Whether a model wrote it (false: none is set up here, so the chips are built by hand).
+  ok: bool
+
+fn ruleGuide(): string = [
+  "You turn one sentence about email into a mail rule, as JSON that fits the schema you are given.",
+  "",
+  "A rule's `when` is clauses that must all hold. A clause holds when any of its tests holds; with `not: true`, when none does. Example: \"Uber Eats or DoorDash order mails, but not promotions\" is three clauses: [from brand Uber Eats, from brand DoorDash], [subject regex \\border\\b], not [subject contains \"% off\", subject contains \"promo\"].",
+  "",
+  "Tests (`field` / `match` / `value`; `header` is the header's name for a header test, else \"\"):",
+  "- from, to, cc: `address` (a whole address), `domain` (example.com, its subdomains too), `brand` (a company's name, e.g. \"Amazon\"; it is resolved to the domains it sends from), `name_regex` (the display name).",
+  "- subject, body, header: `contains` (words, any case), `regex`.",
+  "- attachment: `any`, `none` (value \"\"), `type` (a MIME type or its start, e.g. \"application/pdf\", \"image/\"), `ext` (\"pdf\"), `name_regex`.",
+  "- list: `is` \"yes\" or \"no\" (sent to a mailing list). auth: `is` \"pass\" or \"fail\" (the sender proved who it is).",
+  "- amount: `gt` or `lt` a number (the money amount the mail states, nearest \"total\").",
+  "",
+  "Prefer, in order: a sender test (address, domain, brand); an attachment, list or header test; `contains`; and a regex only when nothing else will do.",
+  "Regexes are JavaScript's, matched ignoring case: \\b for a word's edge, (a|b) for either, no lookbehind. Keep them short.",
+  "",
+  "Actions (`action` / `value`): `move` (value: the folder's name, as the person would say it), `archive`, `label` (value: the label), `star`, `read` (mark as read), `important` (value \"\"). A rule never deletes, forwards or replies; if the sentence asks for that, do the nearest of these (archive for delete) and say so in the name.",
+  "",
+  "`name` is a few words a person would call the rule. `tests.match` is three subjects of mail the rule should catch; `tests.skip` three it should not, near misses.",
+  "If the sentence is not about sorting mail, give a rule with an empty `when`."
+].join("\n")
+
+fn ruleAsk(sentence: string, previous: Rule?, remark: string, wrong: string[]): string
+  let parts: string[] = [`The sentence: ${sentence}`]
+  if previous != none
+    parts.push(`The rule as it stands: ${JSON.stringify(previous)}`)
+  if remark.trim() != ""
+    parts.push(`What the person says is wrong with it: ${remark}`)
+  if wrong.length > 0
+    parts.push(`Your last answer was wrong: ${wrong.join(" ")} Fix that.`)
+  return parts.join("\n\n")
+
+fn ruleOfJson(v: json): Rule = {name: `${v.name ?? ""}`, when: (v.when ?? []).map(c => ({not: c.not == true, any: (c.any ?? []).map(t => ({field: `${t.field}`, match: `${t.match}`, value: `${t.value}`, header: `${t.header ?? ""}`}))})), do: (v.do ?? []).map(a => ({action: `${a.action}`, value: `${a.value ?? ""}`})), tests: {match: (v.tests?.match ?? []).map(s => `${s}`), skip: (v.tests?.skip ?? []).map(s => `${s}`)}}
+
+// What a rule gets wrong: its problems, then its own examples.
+fn ruleWrong(r: Rule): string[]
+  let p = ruleProblems(r)
+  return p.length > 0 ? p : ruleMisses(r)
+
+server fn compileRule(sentence: string, previous: Rule?, remark: string): Compiled requires signedIn limit 30 per day
+  if sentence.trim() == "" && previous == none fail("Say what the rule is to do.")?
+  if sentence.length > 1000 || remark.length > 1000 fail("That is longer than a rule needs.")?
+  if aiKey("anthropic") == "" && env("AI_PROVIDER") == ""
+    return {rule: none, problems: ["No model is set up here: build the rule by hand."], ok: false}
+  let wrong: string[] = []
+  let last: Rule? = none
+  for attempt in [1, 2]
+    let v = aiObject({system: ruleGuide(), messages: [{role: "user", text: ruleAsk(sentence, last ?? previous, remark, wrong)}], effort: "low", maxTokens: 4000}, ruleSchema()) else err => none
+    if v == none
+      return {rule: last, problems: last == none ? ["The model couldn't be reached, or declined: build the rule by hand."] : wrong, ok: last != none}
+    let r = ruleOfJson(v)
+    last = r
+    wrong = ruleWrong(r)
+    if wrong.length == 0
+      return {rule: r, problems: [], ok: true}
+  return {rule: last, problems: wrong, ok: true}

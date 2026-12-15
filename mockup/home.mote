@@ -1,0 +1,44 @@
+// os.software: the launcher, and (for the mockup) a list of every screen.
+
+component Home
+  Page width=560
+    text "Good morning, Ada" font-size=22 font-weight=600 letter-spacing="-0.02em"
+    column border-top="1px solid" border-color=line
+      AppRow name="Mail" to="/mail" glyph="mail" note="4 unread"
+      AppRow name="Chat" to="/chat" glyph="message-circle" note="2 unread"
+      AppRow name="Vault" to="/vault" glyph="key-round" note="7 items"
+      AppRow name="Fernhill" to="/org" glyph="building-2" note="1 domain needs DNS records"
+      AppRow name="Docs" to="/soon" glyph="file-text" note="Later"
+      AppRow name="Photos" to="/soon" glyph="image" note="Later"
+    column gap=10
+      text "Mockup screens" font-size=13 color=dim
+      grid grid-template-columns="1fr 1fr" column-gap=32 row-gap=0
+        phone grid-template-columns="1fr"
+        ScreenLink label="Sign in, new device" to="/signin"
+        ScreenLink label="Sign up" to="/signup"
+        ScreenLink label="Unlock, trusted device" to="/unlock"
+        ScreenLink label="Accept an invitation" to="/invite"
+        ScreenLink label="Inbox" to="/mail"
+        ScreenLink label="Encrypted message" to="/mail/m1"
+        ScreenLink label="Standard mail" to="/mail/m3"
+        ScreenLink label="Unverified sender" to="/mail/m9"
+        ScreenLink label="Import mail" to="/mail/import"
+        ScreenLink label="Chat" to="/chat/c1"
+        ScreenLink label="Chat, not verified" to="/chat/c5"
+        ScreenLink label="Group chat" to="/chat/c2"
+        ScreenLink label="Call" to="/call/c2"
+        ScreenLink label="Vault login" to="/vault/v1"
+        ScreenLink label="Two-factor code" to="/vault/v2"
+        ScreenLink label="Organization" to="/org"
+        ScreenLink label="Account" to="/account"
+
+component AppRow(name: string, to: string, glyph: string, note: string)
+  link href=to text-decoration=none color=fg display=flex align-items=center gap=12 padding="13px 2px" border-bottom="1px solid" border-color=line opacity=(note == "Later" ? 0.5 : 1)
+    hover background=card
+    icon glyph size=17 color=dim stroke-width=1.75
+    text name font-size=14.5 font-weight=500 flex=1
+    text note font-size=13 color=dim
+
+component ScreenLink(label: string, to: string)
+  link label href=to text-decoration=none color=fg font-size=13.5 padding="6px 0"
+    hover text-decoration=underline

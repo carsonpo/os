@@ -1,0 +1,79 @@
+// Public records (docs/PROTOCOL.md §6): handles, domain chains and the log, each made once at
+// its path. Anyone may read them, from any origin; nothing here is secret. They are written only
+// by this back end's own code, inside the same `atomic` as what they describe.
+//
+// Secret: OPERATOR_SEED, 64 hex digits: the seed of the operator organization's signing key,
+// which signs every personal os.email handle, os.email's domain entries and the log lines.
+// (Phase 2 step 9 moves organizations' keys to their owners' browsers; os.email's stays here.)
+
+model Record
+  path: string key
+  type: string
+  body: bytes
+  sig: bytes
+
+model LogLine
+  n: number key
+  body: bytes
+  sig: bytes
+
+// Each app's private keys, sealed by the page under that app's own key (kind "kr"): a flaw in
+// one app opens its own keyring only. Kept by "{account}/{app}".
+model AppKeyring
+  key: string key
+  ct: bytes
+
+fn operatorSeed(): bytes
+  let s = bytes.hex(secret("OPERATOR_SEED")) else bytes.new(0)
+  if s.length != 32 fail("OPERATOR_SEED is not 64 hex digits", {kind: "config"})?
+  return s
+
+fn operatorPk(): bytes = crypto.ed25519.keyPair(operatorSeed()?)?.public
+
+fn asRecord(r: Record?): OsRecord? = r == none ? none : {type: r?.type ?? "", body: r?.body ?? bytes.new(0), sig: r?.sig ?? bytes.new(0)}
+
+// A record at its path, once, and the log line that says so. Call it inside an `atomic`.
+fn putRecord(path: string, r: OsRecord): bool
+  if Record.get(path)? != none fail("That record exists already.", {kind: "taken"})?
+  Record.add({path, type: r.type, body: r.body, sig: r.sig})?
+  let n = LogLine.count({})?
+  let before = n == 0 ? none : LogLine.get(n - 1)?
+  let prev: OsRecord? = before == none ? none : {type: "log", body: before?.body ?? bytes.new(0), sig: before?.sig ?? bytes.new(0)}
+  let line = osRecordMake(operatorSeed()?, "log", osLogValue(n, path, r.body, prev)?)?
+  LogLine.add({n, body: line.body, sig: line.sig})?
+  return true
+
+// os.email's domain entry 0, signed by the operator key, made the first time the back end starts.
+server start
+  let path = osDomainPath(mailDomain(), 0)?
+  if Record.get(path)? == none
+    let entry = osRecordMake(operatorSeed()?, "domain", osDomainValue(mailDomain(), 0, [operatorPk()?], "os.software", none)?)?
+    atomic
+      if Record.get(path)? == none
+        putRecord(path, entry)?
+
+// ---- Reading them
+
+fn wireAt(path: string): json
+  let r = asRecord(Record.get(path)?)
+  return r == none ? none : osRecordWire(r ?? {type: "", body: bytes.new(0), sig: bytes.new(0)})
+
+server fn recordAt(path: string): json requires anyone limit 120 per minute by ip
+  return wireAt(path)?
+
+// Up to 200 log lines from `from`.
+server fn logFrom(from: number): json[] requires anyone limit 60 per minute by ip
+  let lines = LogLine.find({n: after(from - 1)}, {order: "n", limit: 200})?
+  return lines.map(l => osRecordWire({type: "log", body: l.body, sig: l.sig}))
+
+server route GET "/v1/h/:id"(req) limit 120 per minute by ip cors="*"
+  let w = wireAt(`h/${req.params.id}`)?
+  return w == none ? {status: 404} : {json: w}
+
+server route GET "/v1/d/:id/:n"(req) limit 120 per minute by ip cors="*"
+  let w = wireAt(`d/${req.params.id}/${req.params.n}`)?
+  return w == none ? {status: 404} : {json: w}
+
+server route GET "/v1/l/:n"(req) limit 120 per minute by ip cors="*"
+  let l = LogLine.get(Number(req.params.n))?
+  return l == none ? {status: 404} : {json: osRecordWire({type: "log", body: l?.body ?? bytes.new(0), sig: l?.sig ?? bytes.new(0)})}

@@ -1,0 +1,160 @@
+// id.os.software: signing in, signing up, unlocking a trusted device, and
+// accepting an invitation.
+
+component AuthPage
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box background=bg color=fg
+    phone justify-content=flex-start padding="56px 20px 24px"
+    column width=340 max-width=100% gap=22
+      text "os" font-weight=700 font-size=20 letter-spacing="-0.04em"
+      slot
+
+component Head(title: string, sub: string)
+  column gap=6
+    text title font-size=20 font-weight=600 letter-spacing="-0.015em"
+    text sub font-size=14 color=dim line-height=1.5
+
+component Labeled(label: string, hint: string?)
+  column gap=6
+    text label font-size=13 font-weight=500
+    slot
+    if hint
+      text hint font-size=12.5 color=dim line-height=1.45
+
+component Touch(label: string, sub: string)
+  column gap=16 padding="4px 0"
+    view width=52 height=52 border-radius=50% border="1px solid" border-color=line display=flex align-items=center justify-content=center animation="pulse 2s ease-in-out infinite"
+      icon "fingerprint" size=24 stroke-width=1.5
+    Head title=label sub=sub
+
+component SignIn
+  state step = 1
+  state addr = "ada@fernhill.studio"
+  state pw = ""
+  state akey = ""
+  state trust = true
+  AuthPage
+    if step == 1
+      Head title="Sign in" sub="This device is new, so it needs your password and Account Key once."
+      column gap=14
+        Labeled label="Address"
+          Field value=addr type="email" placeholder="you@os.email"
+        Labeled label="Password"
+          Field value=pw type="password"
+        Labeled label="Account Key" hint="From your Emergency Kit."
+          Field value=akey placeholder="OS1-" code=true
+      Checkbox "Trust this device" checked=trust
+      Button "Continue" press={step = 2} width=100% size="lg"
+      row justify-content=space-between font-size=13.5
+        link "Create account" href="/signup" color=fg
+        link "Lost your kit?" href="/signin" color=dim
+    else
+      Touch label="Use your passkey" sub="Touch your security key or use Touch ID. Either of your two passkeys works."
+      if trust
+        Note "This device will be trusted. Next time, a passkey is enough." glyph="laptop"
+      Button "Continue" press={go("/mail")} width=100% size="lg"
+      Button "Back" press={step = 1} variant="ghost" width=100%
+
+fn stepNames(): string[] = ["Address", "Password", "Account Key", "Passkeys", "Emergency Kit"]
+
+component Steps(at: number)
+  column gap=8
+    row gap=4
+      for s, i in stepNames() key=s
+        view flex=1 height=2 background=(i < at ? "fg" : "line")
+    text `Step ${at} of 5` font-size=12.5 color=dim
+
+component SignUp
+  state step = 1
+  state name = "ada"
+  state pw = ""
+  state own = false
+  state ownKey = ""
+  state keys = 0
+  state saved = false
+  derive strength = Math.min(4, Math.floor(pw.length / 4))
+  AuthPage
+    Steps at=step
+    match step
+      1
+        Head title="Choose your address" sub="You'll sign in with it, and people will reach you at it."
+        column gap=8
+          row align-items=center height=38 border="1px solid" border-color=line border-radius=7 padding="0 11px"
+            input value=name border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none
+            text "@os.email" color=dim font-size=14
+          if name.length >= 3
+            Note "Available" glyph="check" tone="ok"
+          else
+            Note "At least 3 characters" glyph="info"
+        Button "Continue" press={step = 2} width=100% size="lg" disabled=(name.length < 3)
+      2
+        Head title="Choose a password" sub="It can't be reset by anyone, so pick one you'll remember."
+        column gap=8
+          Field value=pw type="password" placeholder="A long phrase works well"
+          row gap=4
+            for i in [0, 1, 2, 3] key=i
+              view flex=1 height=2 background=(i < strength ? "fg" : "line")
+          text (pw.length == 0 ? " " : (strength < 2 ? "Weak" : (strength < 4 ? "Fair" : "Strong"))) font-size=12.5 color=dim min-height=18
+        Button "Continue" press={step = 3} width=100% size="lg"
+        Button "Back" press={step = 1} variant="ghost" width=100%
+      3
+        Head title="Your Account Key" sub="A random 128-bit key that protects your data together with your password. It's shown once, so write it down."
+        if !own
+          column gap=12
+            column gap=2 padding="14px 16px" border-radius=8 background=card font-family=mono() font-size=14.5 letter-spacing="0.03em" line-height=1.6
+              text "OS1-7KQ2-M9XA-4HFT-ZP3W"
+              text "QD8N-2LJC-R5VB-6E"
+            row gap=8
+              Button "Copy" press={toast("Copied")} variant="outline" size="sm"
+              Button "Generate another" press={toast("New key generated")} variant="ghost" size="sm"
+        else
+          Labeled label="Your own key" hint="16 random bytes as hex or base32, or an OS1- or RSPM1- key. A key that isn't truly random is much weaker."
+            Field value=ownKey placeholder="32 hex digits" code=true
+        Checkbox "Use my own key" checked=own
+        Button "Continue" press={step = 4} width=100% size="lg"
+        Button "Back" press={step = 2} variant="ghost" width=100%
+      4
+        Head title="Add passkeys" sub="Every sign-in needs one. Add two, so losing one doesn't lock you out."
+        column border-top="1px solid" border-color=line
+          KeySlot n=1 filled=(keys >= 1) label="YubiKey 5C NFC" press={keys = 1}
+          KeySlot n=2 filled=(keys >= 2) label="MacBook Touch ID" press={keys = 2}
+        if keys == 1
+          Note "With one passkey, losing it means losing the account" glyph="triangle-alert" tone="warn"
+        Button "Continue" press={step = 5} width=100% size="lg" disabled=(keys == 0)
+        Button "Back" press={step = 3} variant="ghost" width=100%
+      5
+        Head title="Save your Emergency Kit" sub="A one-page PDF with your address and Account Key. Print it and keep it away from your devices."
+        row gap=12 align-items=center padding="12px 14px" border="1px solid" border-color=line border-radius=8
+          icon "file-key-2" size=18 color=dim stroke-width=1.5
+          Two title="OS Emergency Kit.pdf" sub="1 page"
+          Button "Save" press={toast("Saved")} variant="outline" size="sm"
+        Checkbox "I've stored it somewhere safe" checked=saved
+        Button "Finish" press={go("/mail")} width=100% size="lg" disabled=(!saved)
+        Button "Back" press={step = 4} variant="ghost" width=100%
+
+component KeySlot(n: number, filled: bool, label: string, press: () => none)
+  row gap=12 align-items=center padding="12px 0" border-bottom="1px solid" border-color=line min-height=36
+    icon (filled ? "check" : "key-round") size=16 color=(filled ? "ok" : "dim") stroke-width=1.75
+    Two title=(filled ? label : `Passkey ${n}`) sub=(filled ? "Added" : (n == 1 ? "Required" : "Recommended"))
+    if !filled
+      Button "Add" press=press size="sm" variant=(n == 1 ? "default" : "outline")
+
+component Unlock
+  AuthPage
+    row gap=12 align-items=center
+      Face id="me" size=40
+      Two title="Ada Okafor" sub="ada@fernhill.studio"
+    Head title="Locked" sub="This device is trusted. Use your passkey to unlock."
+    Button "Unlock with passkey" press={go("/mail")} width=100% size="lg"
+    row justify-content=space-between font-size=13.5
+      link "Use another account" href="/signin" color=dim
+      link "Use password" href="/signin" color=fg
+
+component AcceptInvite
+  AuthPage
+    Head title="Join Fernhill" sub="Ada Okafor invited you as mira@fernhill.studio."
+    column gap=10
+      Note "fernhill.studio is verified by its DNS records" glyph="badge-check" tone="ok"
+      Note "Requires two passkeys, security keys only" glyph="key-round"
+      Note "Fernhill can't read your mail" glyph="eye-off"
+    Button "Accept and create account" press={go("/signup")} width=100% size="lg"
+    text "This invitation expires in 6 days." font-size=12.5 color=dim

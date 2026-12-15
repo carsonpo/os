@@ -1,0 +1,58 @@
+// The messenger's back end (`mote test apps/messenger/app.mote`): a conversation made by one of its
+// members; its journal read and written by its members only; each sealed key handed only to its
+// own account; everyone else refused.
+
+fn adaAcct(): string = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+fn boAcct(): string = "bbbbbbbbbbbbbbbbbbbbbbbbba"
+
+test "a conversation: its members read and write it, each takes only their own key, nobody else gets in"
+  given env "ID_BACKEND" is "https://id.test"
+  given net "https://id.test/rpc/redeem" answers {status: 200, json: {v: {account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", address: "ada@os.email"}}}
+  expect signInWith(crypto.randomBytes(32), crypto.randomBytes(32))?.account == adaAcct()
+  // (The keyring travels as bytes, in a binary body a `given net` answer cannot be: the browser
+  // test has it.)
+  expect myKeyring()? == none
+  let conv = crypto.randomBytes(16)
+  let members: NewMember[] = [{account: adaAcct(), addr: "ada@os.email"}, {account: boAcct(), addr: "bo@os.email"}]
+  let forAda = crypto.randomBytes(1700)
+  let forBo = crypto.randomBytes(1700)
+  // Malformed: without me, too few, keys missing, a key too small.
+  expect convMake(b32(conv), [members[1], {account: "ccccccccccccccccccccccccca", addr: "cy@os.email"}], [{account: boAcct(), sealed: forBo}, {account: "ccccccccccccccccccccccccca", sealed: forBo}]) fails kind "invalid"
+  expect convMake(b32(conv), [members[0]], [{account: adaAcct(), sealed: forAda}]) fails kind "invalid"
+  expect convMake(b32(conv), members, [{account: adaAcct(), sealed: forAda}]) fails kind "invalid"
+  expect convMake(b32(conv), members, [{account: adaAcct(), sealed: forAda}, {account: boAcct(), sealed: bytes("x")}]) fails kind "invalid"
+  expect convMake(b32(conv), members, [{account: adaAcct(), sealed: forAda}, {account: boAcct(), sealed: forBo}])? == true
+  expect convMake(b32(conv), members, [{account: adaAcct(), sealed: forAda}, {account: boAcct(), sealed: forBo}]) fails kind "taken"
+  let mine = myInvites()?
+  expect mine.length == 1 && mine[0].sealed == b64u(forAda)
+  let jid = b32(osConvJournalId(conv, 0)?)
+  let ck = crypto.randomBytes(32)
+  let e1 = osEntrySeal(osConvJournalKey(ck, conv, 0)?, unb32(jid)?, 1, none, now(), "d1", [{op: "msg", id: "x", from: adaAcct(), text: "hi", at: 1, sig: ""}], none)?
+  expect append(jid, 1, e1)? == true
+  expect headsOf([jid, b32(crypto.randomBytes(16))])?.join(",") == "1,0"
+  expect membersOf(b32(conv))?.length == 2
+  // My own list's journal is mine; another account's is not.
+  let own = b32(osNamedJournalId("messenger", unb32(adaAcct())?, "messenger")?)
+  expect head(own)? == 0
+  expect head(b32(osNamedJournalId("messenger", unb32(boAcct())?, "messenger")?)) fails kind "refused"
+  // Bo: his key, and the conversation.
+  as "bo@test.example"
+  trusted
+    Member.add({account: boAcct(), user: auth.me()?.id ?? "", address: "bo@os.email"})?
+  let his = myInvites()?
+  expect his.length == 1 && his[0].sealed == b64u(forBo)
+  expect head(jid)? == 1
+  expect inviteTaken(b32(conv), 0)? == true
+  expect myInvites()?.length == 0
+  expect sealedKeyOf(b32(conv), 0)?.length == 1700
+  // Eve, signed in as herself: none of it.
+  as "eve@test.example"
+  trusted
+    Member.add({account: "eeeeeeeeeeeeeeeeeeeeeeeeea", user: auth.me()?.id ?? "", address: "eve@os.email"})?
+  expect myInvites()?.length == 0
+  expect head(jid) fails kind "refused"
+  expect entries(jid, 1) fails kind "refused"
+  expect append(jid, 2, e1) fails kind "refused"
+  expect membersOf(b32(conv)) fails kind "refused"
+  expect headsOf([jid])?.join(",") == "0"
+  expect sealedKeyOf(b32(conv), 0)? == none

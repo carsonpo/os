@@ -1,0 +1,11 @@
+{
+  "name": "@os/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test",
+    "link": "bun run src/index.ts link",
+    "start": "bun run src/index.ts run"
+  }
+}

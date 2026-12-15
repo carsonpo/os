@@ -1,0 +1,140 @@
+// The vault's formats (docs/PROTOCOL.md §8): its keys from a vault key, locators and delete
+// tokens, the 4096-byte block, the document's chunks, generations' labels and retained heads,
+// link shares, the backup file, and the store's proof of work. Forked from RSPM v1 and
+// relabelled `osid/v1`; nothing here is compatible with RSPM. Checked against
+// test/vectors/osid-v1.json by test/crypto.
+
+// ── §8.1 A vault is its key ───────────────────────────────────────────────────────────────
+
+// The account's own vault key, from AK_vault.
+fn vaultPersonalKey(akVault: bytes): bytes = crypto.hkdf(akVault, {salt: "osid/v1", info: "vault/personal", length: 32})?
+
+shape VaultKeys
+  loc: bytes
+  enc: bytes
+
+// The two keys a vault is used with, from its key VK.
+fn vaultKeys(vk: bytes): VaultKeys
+  if vk.length != 32 fail("a vault key is 32 bytes")?
+  return {loc: crypto.hkdf(vk, {salt: "osid/v1", info: "vault/loc", length: 32})?, enc: crypto.hkdf(vk, {salt: "osid/v1", info: "vault/enc", length: 32})?}
+
+// ── §8.2 Locators and delete tokens ───────────────────────────────────────────────────────
+
+shape VaultLocated
+  token: bytes
+  locator: bytes
+  name: string
+
+// The delete token and the locator of a label under a key. `name` is the locator's 26
+// characters of b32, as it appears in a path.
+fn vaultLocate(key: bytes, label: bytes): VaultLocated
+  let token = crypto.hmac(key, label)?
+  let locator = vaultLocatorOfToken(token)?
+  return crypto.reveal({token, locator, name: b32(locator)})
+
+// The locator a delete token stands for (what the store checks).
+fn vaultLocatorOfToken(token: bytes): bytes = sha([bytes("osid/v1/locator"), token])?.slice(0, 16)
+
+// ── §8.3 The block ────────────────────────────────────────────────────────────────────────
+
+shape VaultBlock
+  kind: number
+  payload: bytes
+
+fn vaultBlockAad(locator: bytes): bytes = cat([bytes("osid/v1/block"), locator])
+
+// A block, 4096 bytes: 0x01, the nonce, and the plaintext (type, length, payload, zeros) sealed
+// with the locator in the AAD. `nonce`: vectors only.
+fn vaultSealBlock(key: bytes, locator: bytes, kind: number, payload: bytes, nonce: bytes?): bytes
+  if payload.length > 4064 fail("a block's payload is 4064 bytes at most")?
+  let plain = bytes.new(4067)
+  plain[0] = kind
+  plain[1] = payload.length >> 8
+  plain[2] = payload.length & 255
+  plain.set(payload, 3)
+  let n = nonce ?? crypto.randomBytes(12)
+  let sealed = crypto.aes.seal(key, n, plain, {aad: vaultBlockAad(locator)})?
+  return crypto.reveal(bytes.join([bytes.of([1]), n, sealed]))
+
+fn vaultOpenBlock(key: bytes, locator: bytes, block: bytes): VaultBlock
+  if block.length != 4096 || block[0] != 1 fail("that is not a block")?
+  let plain = crypto.aes.open(key, block.slice(1, 13), block.slice(13), {aad: vaultBlockAad(locator)})?
+  let length = (plain[1] << 8) | plain[2]
+  if length > 4064 fail("that is not a block")?
+  for b in plain.slice(3 + length)
+    if b != 0 fail("that is not a block")?
+  return {kind: plain[0], payload: plain.slice(3, 3 + length)}
+
+// ── §8.4 and §8.5 The document and its generations ────────────────────────────────────────
+
+fn vaultLabelHead(g: number): bytes = cat([bytes("head"), u64be(g)?])
+fn vaultLabelData(g: number, w: bytes, i: number): bytes = cat([bytes("data"), u64be(g)?, w, u32be(i)])
+
+// How many data blocks a vault of `chunks` chunks is padded to.
+fn vaultBlockCount(chunks: number): number
+  let n = 8
+  while n < chunks
+    n = n * 2
+  return n
+
+// `raw` cut into 4064-byte chunks, padded with empty chunks to a power of two and at least `min`
+// (8 for a vault, 1 for a share).
+fn vaultChunksOf(raw: bytes, min: number): bytes[]
+  let chunks: bytes[] = []
+  let at = 0
+  while at < raw.length
+    chunks.push(raw.slice(at, at + 4064))
+    at += 4064
+  let n = 1
+  while n < chunks.length
+    n = n * 2
+  if n < min
+    n = min
+  while chunks.length < n
+    chunks.push(bytes.new(0))
+  return chunks
+
+// The heads a writer keeps at generation G.
+fn vaultRetained(g: number): number[]
+  let kept: number[] = []
+  let power = 1
+  for j in [...Array(53).keys()]
+    let cleared = Math.floor(g / power) * power
+    if cleared > 0 && !kept.includes(cleared) kept.push(cleared)
+    if power <= g && !kept.includes(power) kept.push(power)
+    power = power * 2
+  return kept.sort((a, b) => a - b)
+
+// ── §8.6 Link shares ──────────────────────────────────────────────────────────────────────
+
+fn vaultShareLoc(s: bytes): bytes = crypto.hkdf(s, {salt: "osid/v1", info: "share/loc", length: 32})?
+fn vaultShareEnc(s: bytes): bytes = crypto.hkdf(s, {salt: "osid/v1", info: "share/enc", length: 32})?
+fn vaultLabelShare(i: number): bytes = cat([bytes("share"), u32be(i)])
+
+// ── §8.7 The store's proof of work ────────────────────────────────────────────────────────
+
+// The bytes a proof of work is searched over, for a request: "osid/v1/pow" ‖ ts ‖ " " ‖ method
+// ‖ " " ‖ path ‖ H(body); the nonce follows.
+fn vaultPowPrefix(ts: number, method: string, path: string, body: bytes): bytes = cat([bytes(`osid/v1/pow${ts} ${method} ${path}`), sha([body])?])
+
+// The `osid-pow` header for a request: "{ts}.{b32(nonce)}", searched in a worker.
+fn vaultPowHeader(ts: number, method: string, path: string, body: bytes, bits: number): string
+  let nonce = crypto.pow(vaultPowPrefix(ts, method, path, body)?, {bits, length: 16})?
+  return `${ts}.${b32(nonce)}`
+
+// ── §8.8 The backup file ──────────────────────────────────────────────────────────────────
+
+fn vaultBackupKey(enc: bytes): bytes = crypto.hkdf(enc, {salt: "osid/v1", info: "backup", length: 32})?
+
+// The file's JSON text. `nonce`: vectors only.
+fn vaultBackupMake(enc: bytes, doc: json, nonce: bytes?): string
+  let n = nonce ?? crypto.randomBytes(12)
+  return crypto.reveal(JSON.stringify({osid_backup: 1, nonce: n.base64(), ct: crypto.aes.seal(vaultBackupKey(enc)?, n, bytes(JSON.stringify(doc)), {aad: "osid/v1/backup"})?.base64()}))
+
+// The document from a backup file's text, or a failure that says it is not this vault's.
+fn vaultBackupOpen(enc: bytes, text: string): json
+  let f: json = JSON.parse(text) else none
+  if f == none || f.osid_backup != 1 fail("That isn't a backup file of this vault.")?
+  let plain = crypto.aes.open(vaultBackupKey(enc)?, bytes.base64(`${f.nonce}`)?, bytes.base64(`${f.ct}`)?, {aad: "osid/v1/backup"}) else none
+  if plain == none fail("That backup is not this vault's.")?
+  return JSON.parse(plain?.text() ?? "null")

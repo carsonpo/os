@@ -1,0 +1,166 @@
+// Mail in, the same for any carrier (PLAN.md §7.1, §19.1). `arrive` is the one place plaintext
+// mail from outside is touched: checked, read just enough for an envelope, sealed to the
+// recipient's receiving keys, handed on, and let go. It runs only in `apps/mailin`, a program with
+// no page (Mote checks every fn of a program with a page under the page's rules, and its mail
+// library's SPF code does not pass them: MOTE_PROMPT item 19). Mail out: carrier-out.mote.
+// What carries it (Cloudflare's Worker and Email Service today, our own exchanger in phase 6, a
+// fake in tests) is only ever a caller of `arrive` and a body of `mailCarry`: nothing else in the
+// codebase may name the carrier.
+
+use "pkg:mail/parse.mote"
+use "pkg:mail/auth.mote"
+
+// ── What the program says ─────────────────────────────────────────────────────────────────
+
+// An address's mailbox (PROTOCOL §6.1, §7.2): its id, its address, the account that owns it
+// (for the reply-or-not hash below), and the receiving keys mail is sealed to, all from the
+// handle's checked `mailbox` record.
+shape MailboxKeys
+  mailbox: string
+  addr: string
+  account: string
+  x: bytes
+  ek: bytes
+
+// What arrival hands on: the two sealed objects, and what the store may know of them.
+shape Arrival
+  mailbox: string
+  addr: string
+  account: string
+  envId: string
+  env: bytes
+  msgId: string
+  msg: bytes
+  size: number
+  at: number
+  // H("os/v1/known " ‖ account ‖ " " ‖ sender): who it came from, by hash, so the mail back end can
+  // tell a reply from a first message without knowing who wrote (PLAN.md §7.2.1).
+  from: string
+  // A preview sealed to each device of the mailbox's members that asked to be told (PROTOCOL
+  // §7.5): {device, sealed}.
+  previews: json[]
+
+// A device's preview key: its Mote push device id and X25519 public key.
+shape PreviewKey
+  device: string
+  pk: bytes
+
+wants fn mailPreviewKeys(mailbox: string): PreviewKey[] = []
+wants fn mailboxOf(address: string): MailboxKeys? = none
+wants fn mailKeep(a: Arrival): bool = false
+
+// ── In ────────────────────────────────────────────────────────────────────────────────────
+
+shape Arrived
+  // As SMTP would say it: 250 taken; 550 no such mailbox; 552 too large; 451 try again.
+  code: number
+  why: string
+  // The checks' verdicts ({spf, dkim, dmarc}), for the log: nothing of the message itself.
+  auth: json
+
+fn mailMax(): number = env("MAIL_MAX") == "" ? 26214400 : Number(env("MAIL_MAX"))
+
+// HTML's text, roughly: tags and the insides of style and script dropped. (Only for the snippet:
+// the reader shows the HTML itself, cleaned, in a frame.)
+fn textOfHtml(html: string): string
+  let out: string[] = []
+  let i = 0
+  let lower = html.toLowerCase()
+  while i < html.length
+    if lower.startsWith("<style", i) || lower.startsWith("<script", i)
+      let closing = lower.startsWith("<style", i) ? "</style>" : "</script>"
+      let close = lower.indexOf(closing, i)
+      i = close < 0 ? html.length : close + closing.length
+      continue
+    if html[i] == "<"
+      let end = html.indexOf(">", i)
+      i = end < 0 ? html.length : end + 1
+      out.push(" ")
+      continue
+    out.push(html[i])
+    i += 1
+  return out.join("")
+
+fn snippetOf(text: string, html: string): string
+  let plain = text != "" ? text : textOfHtml(html)
+  return plain.split(" ").join(" ").split("\n").join(" ").split("\r").join(" ").split("\t").join(" ").split(" ").filter(w => w != "").join(" ").slice(0, 200)
+
+fn addrOf(a: json): json = {name: `${a.name ?? ""}`, addr: `${a.address ?? ""}`.toLowerCase()}
+
+// The envelope (PLAN.md §22.4) of a raw message, with the checks' results.
+fn envelopeOf(raw: bytes, id: string, auth: json): json
+  let m = mailParse(fs.open(raw)?)?
+  let attach = m.parts.filter(p => p.disposition == "attachment" && !p.container).map(p => ({name: p.name, type: p.type, size: p.end - p.start}))
+  let list = {id: mailHeader(m.headers, "List-Id"), unsub: mailHeader(m.headers, "List-Unsubscribe")}
+  return {v: 1, id, from: m.from.length > 0 ? addrOf(m.from[0]) : {name: "", addr: ""}, to: m.to.map(a => addrOf(a)), cc: m.cc.map(a => addrOf(a)), subject: m.subject, date: m.date, snippet: snippetOf(m.text ?? "", m.html ?? ""), attach, msgid: m.messageId, inReplyTo: m.inReplyTo.length > 0 ? m.inReplyTo[0] : "", refs: m.references, list, auth, sealed: false, spam: 0, labels: {}, labelsModel: "", fields: {}, size: raw.length}
+
+// A tag's value in a `tag=value; tag=value` field ("" when it has none).
+fn tagIn(value: string, tag: string): string
+  for part in value.split(";")
+    let t = part.trim()
+    if t.toLowerCase().startsWith(`${tag}=`)
+      return t.slice(tag.length + 1).trim()
+  return ""
+
+// A verdict's word after `spf=` in an Authentication-Results text ("" when it has none).
+fn spfIn(results: string): string
+  let at = results.toLowerCase().indexOf("spf=")
+  if at < 0 return ""
+  let word: string[] = []
+  for c in results.slice(at + 4).split("")
+    if !"abcdefghijklmnopqrstuvwxyz".includes(c.toLowerCase()) break
+    word.push(c.toLowerCase())
+  return word.join("")
+
+shape ArcSaid
+  spf: string
+  by: string
+  arc: string
+  // The word the sealer wrote after `spf=`, as it wrote it (for the log).
+  said: string
+
+// The carrier's SPF verdict from the ARC set it sealed (RFC 8617), when it does not hand it over
+// itself (Cloudflare's Email Worker is not given its own Received-SPF). Taken only when the whole
+// chain verifies and the newest set's sealer is one of MAIL_ARC_TRUSTED: a sender can write a
+// Received-SPF line, but cannot seal as the carrier.
+fn arcSpf(raw: bytes): ArcSaid
+  let arc = mailArcVerify(fs.open(raw)?) else err => none
+  if arc == none || arc?.result != "pass" return {spf: "none", by: "", arc: arc?.result ?? "error", said: ""}
+  let m = mailParse(fs.open(raw)?)?
+  let seal = mailHeaderAll(m.headers, "ARC-Seal").find(v => tagIn(v, "i") == `${arc?.sets ?? 0}`) ?? ""
+  let by = tagIn(seal, "d").toLowerCase()
+  let trusted = env("MAIL_ARC_TRUSTED").split(",").map(d => d.trim().toLowerCase()).filter(d => d != "")
+  let said = spfIn(arc?.results ?? "")
+  let known = ["pass", "fail", "softfail", "neutral", "none"].includes(said) ? said : "none"
+  return {spf: trusted.includes(by) ? known : "none", by, arc: "pass", said}
+
+// A message from outside, for one recipient. `spf` is the carrier's word for SPF (`pass`,
+// `fail`, `softfail`, `neutral`, `none`): only the carrier saw the connecting server.
+fn arrive(raw: bytes, sender: string, recipient: string, spf: string): Arrived
+  let box = mailboxOf(recipient.trim().toLowerCase())?
+  if box == none return {code: 550, why: "5.1.1 no such mailbox", auth: none}
+  if raw.length > mailMax() return {code: 552, why: "5.3.4 message too large", auth: none}
+  // (Each check reads the message from its start, with a reader of its own.)
+  let dkim: MailDkimResult[] = mailDkimVerify(fs.open(raw)?) else err => []
+  let given = ["pass", "fail", "softfail", "neutral"].includes(spf) ? spf : ""
+  let arcSaid: ArcSaid = given == "" ? (arcSpf(raw) else err => {spf: "none", by: "", arc: "error", said: ""}) : {spf: given, by: "", arc: "", said: given}
+  let spfSaid = arcSaid.spf
+  let dmarc = mailDmarc(fs.open(raw)?, {result: spfSaid, domain: sender.split("@").at(-1) ?? "", why: "", lookups: 0}, dkim) else err => none
+  let dkimSaid = dkim.length == 0 ? "none" : (dkim.some(d => d.result == "pass") ? "pass" : "fail")
+  let auth = {spf: spfSaid == "pass" ? "pass" : (spfSaid == "none" ? "none" : "fail"), dkim: dkimSaid, dmarc: dmarc?.result == "pass" ? "pass" : (dmarc == none || dmarc?.result == "none" ? "none" : "fail")}
+  let logged = {...auth, arc: arcSaid.arc, arcBy: arcSaid.by, arcSpf: arcSaid.said}
+  let envId = crypto.randomBytes(16)
+  let msgId = crypto.randomBytes(16)
+  let env = envelopeOf(raw, b32(msgId), auth)?
+  let k: MailboxKeys = box ?? {mailbox: "", addr: "", account: "", x: bytes.new(0), ek: bytes.new(0)}
+  let sealedEnv = osSealTo(k.x, k.ek, "env", envId, bytes(JSON.stringify(env)))?
+  let sealedMsg = osSealToLarge(k.x, k.ek, "msg", msgId, raw)?
+  let fromHash = b64u(sha([bytes("os/v1/known "), bytes(k.account), bytes(" "), bytes(`${env.from.addr}`.trim().toLowerCase())])?)
+  let previews: json[] = []
+  for pk in mailPreviewKeys(k.mailbox) else err => []
+    let who = `${env.from.name}` != "" ? `${env.from.name}` : `${env.from.addr}`
+    previews.push({device: pk.device, sealed: osNotifySeal(pk.pk, {from: who, subject: `${env.subject}`.slice(0, 120)})?})
+  let kept = mailKeep({mailbox: k.mailbox, addr: k.addr, account: k.account, envId: b32(envId), env: sealedEnv, msgId: b32(msgId), msg: sealedMsg, size: osPaddedSize(raw.length), at: now(), from: fromHash, previews}) else err => false
+  if !kept return {code: 451, why: "4.3.0 try again later", auth: logged}
+  return {code: 250, why: "2.0.0 taken", auth: logged}
+

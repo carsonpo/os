@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout os
+        uses: actions/checkout@v4
+        with:
+          path: os
+
+      - name: Checkout mote compiler
+        uses: actions/checkout@v4
+        with:
+          repository: carsonpo/mote
+          token: ${{ secrets.MOTE_REPO_TOKEN || github.token }}
+          path: mote
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo & Mote compiler
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mote/compiler -> target
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Build mote compiler
+        run: cargo build --release --manifest-path mote/compiler/Cargo.toml
+
+      - name: Check all OS apps & container disk readiness
+        working-directory: os
+        env:
+          MOTE: ${{ github.workspace }}/mote/compiler/target/release/mote
+        run: |
+          for app in www id mail carrier vault store chat messenger code climb; do
+            echo "=== mote check $app ==="
+            "$MOTE" check "apps/$app/app.mote"
+          done
+
+      - name: Run all Mote unit tests
+        working-directory: os
+        env:
+          MOTE: ${{ github.workspace }}/mote/compiler/target/release/mote
+        run: |
+          for target in apps/id/app.mote apps/mail/app.mote apps/chat/app.mote apps/vault/app.mote apps/messenger/app.mote apps/code/app.mote apps/climb/app.mote test/crypto/app.mote; do
+            echo "=== mote test $target ==="
+            "$MOTE" test "$target"
+          done
+
+      - name: Run os-daemon unit tests
+        working-directory: os/daemon
+        run: |
+          bun install --frozen-lockfile || bun install
+          bun test src/daemon.test.ts
+
+      - name: Build & JS-parse-verify all OS apps
+        working-directory: os
+        env:
+          MOTE: ${{ github.workspace }}/mote/compiler/target/release/mote
+        run: |
+          for app in www id mail carrier vault store chat messenger code climb; do
+            "$MOTE" build "apps/$app/app.mote" --out "/tmp/os-ci/$app" >/dev/null
+            bun -e '
+              import { existsSync, readFileSync } from "node:fs";
+              const app = process.argv[1], dir = `/tmp/os-ci/${app}`;
+              const tr = new Bun.Transpiler({ loader: "js" });
+              if (existsSync(`${dir}/index.html`)) {
+                const html = readFileSync(`${dir}/index.html`, "utf8");
+                for (const m of html.matchAll(/<script([^>]*)>([\s\S]*?)<\/script>/g)) {
+                  if (/application\/json/.test(m[1])) continue;
+                  tr.scan(m[2]);
+                }
+              }
+              if (existsSync(`${dir}/server/main.js`)) {
+                tr.scan(readFileSync(`${dir}/server/main.js`, "utf8"));
+              }
+              console.log(`[ci build+parse ok] ${app}`);
+            ' "$app"
+          done

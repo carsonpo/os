@@ -1,0 +1,115 @@
+name: Deploy to Cloudflare Containers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Single app to deploy, or 'all' / 'changed'"
+        required: true
+        default: "changed"
+        type: choice
+        options:
+          - changed
+          - all
+          - www
+          - id
+          - mail
+          - carrier
+          - chat
+          - code
+          - climb
+          - vault
+          - store
+          - messenger
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      apps: ${{ steps.pick.outputs.apps }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Determine changed apps
+        id: pick
+        run: |
+          REQ="${{ github.event.inputs.app || 'changed' }}"
+          ALL='["www","id","mail","carrier","chat","code","climb","vault","store","messenger"]'
+          if [ "$REQ" = "all" ]; then
+            echo "apps=$ALL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REQ" != "changed" ]; then
+            echo "apps=[\"$REQ\"]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "")
+          # Shared package or worker change -> deploy all apps cleanly.
+          if echo "$CHANGED" | grep -qE '^(packages/|deploy/containers/worker\.js|mote\.toml)'; then
+            echo "apps=$ALL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          LIST=""
+          for a in www id mail carrier chat code climb vault store messenger; do
+            if echo "$CHANGED" | grep -qE "^(apps/$a/|deploy/containers/$a/)"; then
+              LIST="${LIST:+$LIST,}\"$a\""
+            fi
+          done
+          echo "apps=[$LIST]" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: plan
+    if: needs.plan.outputs.apps != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        app: ${{ fromJson(needs.plan.outputs.apps) }}
+    steps:
+      - name: Checkout os
+        uses: actions/checkout@v4
+        with:
+          path: os
+
+      - name: Checkout mote compiler
+        uses: actions/checkout@v4
+        with:
+          repository: carsonpo/mote
+          token: ${{ secrets.MOTE_REPO_TOKEN || github.token }}
+          path: mote
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo & Mote compiler
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mote/compiler -> target
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install Wrangler
+        run: bun add -g wrangler@4
+
+      - name: Build mote compiler
+        run: cargo build --release --manifest-path mote/compiler/Cargo.toml
+
+      - name: Build, verify & deploy ${{ matrix.app }}
+        working-directory: os
+        env:
+          MOTE_BIN: ${{ github.workspace }}/mote/compiler/target/release/mote
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: sh deploy/containers/deploy.sh "${{ matrix.app }}"

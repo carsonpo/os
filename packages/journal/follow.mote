@@ -1,0 +1,218 @@
+// A journal followed in the page (docs/PROTOCOL.md §7.1): its entries read as they come, each
+// checked whole against what this device has seen (the mark, and the last entry's bytes, which
+// the next names), opened and folded into `folded`; this device's ops written as the next entry,
+// after another device's if it got there first. And the folded state cached in the site's
+// private files, sealed under a key the program gives. Lifted from mail (PLAN.md §24.5.7 step 12).
+//
+// The program says how to fold and when it may:
+//   journalFold(state, entry)  one entry's ops applied to the state (ops it does not know passed over)
+//   journalEmpty()             the state before any entry
+//   journalOn()                whether the keys are open (nothing is read or written otherwise)
+//   journalSealKey()           the followed journal's key
+// and starts it with `journalBegin(id, cached)`, then syncs. The program watches `journalHead`
+// (live: how many entries there are) and syncs when it moves, in an action of its own that does
+// whatever follows a sync for it:
+//
+//   watch journalHead
+//     if journalOn()
+//       syncJournal()          (the program's: journalSync(), then its own steps)
+//
+// (Not watched here: what follows a sync may write, and a write moves the head.) When the
+// journal does not check out, or a write could not be made, `journalTrouble` says so in words
+// for the person.
+//
+//   use "pkg:journal/follow.mote"      (in the page; the back end takes pkg:journal/store.mote)
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/os.mote"
+
+wants fn journalFold(state: json, e: OsEntry): json
+wants fn journalEmpty(): json
+wants fn journalOn(): bool
+wants fn journalSealKey(): bytes
+
+// The state folded from the journal.
+state folded: json = none
+// What this device has checked of the journal: the mark, and the last entry's stored bytes.
+state journalMark: OsJournalMark? = none
+state journalLast: bytes? = none
+state journalSyncing = false
+// Sync lifecycle: "idle" | "syncing" | "ready" | "reauth" | "offline" | "error".
+state journalStatus = "idle"
+// Set when the back end answers 401 (signin): the app's session lapsed and needs re-auth.
+state journalNeedAuth = false
+// True once at least one sync has succeeded (or cache was loaded): separates loading from empty.
+state journalSyncedOnce = false
+// The followed journal: its id, and in b32 (what the back end is asked by).
+state journalIdNow: bytes? = none
+state journalFollowed = ""
+state journalTrouble = ""
+// The journal did not check out: nothing is written until the page starts it again.
+state journalBroken = false
+// Whether the last journalTryWrite made its entry.
+state journalWrote = false
+
+shape EntryFetch
+  ok: bool
+  kind: string
+  items: bytes[]
+
+shape AppendTry
+  ok: bool
+  kind: string
+  wrote: bool
+
+fn fetchEntries(jid: string, from: number): EntryFetch
+  return {ok: true, kind: "", items: entries(jid, from)?}
+
+fn tryAppend(jid: string, n: number, entry: bytes): AppendTry
+  return {ok: true, kind: "", wrote: append(jid, n, entry)?}
+
+// This device's id, made once and kept: it names its cache key and its journal entries.
+fn journalDeviceId(): string
+  let kept = db.get("device-id") else none
+  if kept != none return `${kept}`
+  let made = b32(crypto.randomBytes(16))
+  db.set("device-id", made)?
+  return made
+
+// ── The cache ─────────────────────────────────────────────────────────────────────────────
+
+// The folded state, the mark, the last entry and the program's own `extra`, sealed as one large
+// object of kind `file` under `key`, at `path` in the site's private files.
+fn journalCacheSave(path: string, key: bytes, extra: json): bool
+  if folded == none || journalMark == none return false
+  let plain = bytes(JSON.stringify({v: 2, state: folded, mark: journalMark, last: b64u(journalLast ?? bytes.new(0)), extra}))
+  fs.write(path, osSealLarge(key, "file", unb32(journalDeviceId()?)?, plain, none, none)?)?
+  return true
+
+// The cache as it was kept: {state, mark, last, extra}, or none (none kept, or another version).
+fn journalCacheLoad(path: string, key: bytes): json
+  let stored = fs.bytes(path) else none
+  if stored == none return none
+  let plain = osOpenLarge(key, "file", unb32(journalDeviceId()?)?, stored ?? bytes.new(0))?
+  if plain == none return none
+  let c: json = JSON.parse(plain?.text() ?? "null") else none
+  return c == none || c.v != 2 ? none : c
+
+// ── Following ─────────────────────────────────────────────────────────────────────────────
+
+live journalHead: number = head(journalFollowed) else 0
+
+// Follow the journal `id`, from what was cached (journalCacheLoad's answer, or none). The
+// program syncs after.
+action journalBegin(id: bytes, cached: json)
+  journalIdNow = id
+  journalFollowed = b32(id)
+  journalTrouble = ""
+  journalBroken = false
+  journalNeedAuth = false
+  if cached == none
+    folded = journalEmpty()
+    journalMark = none
+    journalLast = none
+    journalSyncedOnce = false
+    journalStatus = "syncing"
+  else
+    folded = cached.state
+    journalMark = cached.mark
+    journalLast = unb64u(`${cached.last}`) else none
+    journalSyncedOnce = true
+    journalStatus = "ready"
+
+// Stop following (a lock, a sign-out): nothing of the state is kept in the page.
+action journalEnd
+  journalIdNow = none
+  journalFollowed = ""
+  folded = none
+  journalMark = none
+  journalLast = none
+  journalNeedAuth = false
+  journalSyncedOnce = false
+  journalStatus = "idle"
+
+// The entries after the mark, checked whole and folded in.
+// (A sync already running is waited for, then this one reads what came since: an entry this
+// page has just written must be in the state when this returns.)
+action journalSync
+  let waited = 0
+  while journalSyncing && waited < 200
+    time.sleep(25)
+    waited += 1
+  let id = journalIdNow
+  if !journalOn() || journalSyncing || id == none return
+  journalSyncing = true
+  journalStatus = "syncing"
+  let jid = id ?? bytes.new(16)
+  let jkey = journalSealKey()?
+  let from = (journalMark?.n ?? 0) + 1
+  let more = true
+  while more
+    let res = fetchEntries(b32(jid), from) else err => {ok: false, kind: err.kind, items: []}
+    if !res.ok
+      journalSyncing = false
+      if res.kind == "signin" || res.kind == "refused"
+        journalNeedAuth = true
+        journalStatus = "reauth"
+      else if res.kind == "offline" || res.kind == "timeout"
+        journalStatus = "offline"
+      else
+        journalStatus = "error"
+      return
+    let got = res.items
+    if got.length == 0
+      more = false
+    else
+      let checked = osJournalCheck(jkey, jid, from, got, journalLast, journalMark) else err => none
+      if checked == none
+        journalSyncing = false
+        journalBroken = true
+        journalStatus = "error"
+        journalTrouble = "This journal doesn't check out against what this device has seen. Nothing will be written until it does."
+        return
+      let next = folded ?? journalEmpty()
+      for e in checked ?? []
+        next = journalFold(next, e)
+      folded = next
+      journalLast = got[got.length - 1]
+      journalMark = osJournalMarkOf(from + got.length - 1, got[got.length - 1])?
+      from = from + got.length
+  journalNeedAuth = false
+  journalSyncedOnce = true
+  journalStatus = "ready"
+  journalSyncing = false
+
+// Ops written as the next entry, once: `journalWrote` says whether it was made (another device
+// may have written that number first; a sync follows either way).
+action journalTryWrite(ops: json[])
+  journalWrote = false
+  let id = journalIdNow
+  if !journalOn() || ops.length == 0 || id == none || journalBroken return
+  let jid = id ?? bytes.new(16)
+  let n = (journalMark?.n ?? 0) + 1
+  let entry = osEntrySeal(journalSealKey()?, jid, n, journalLast, now(), journalDeviceId()?, ops, none)?
+  let res = tryAppend(b32(jid), n, entry) else err => {ok: false, kind: err.kind, wrote: false}
+  if !res.ok
+    if res.kind == "signin" || res.kind == "refused"
+      journalNeedAuth = true
+      journalStatus = "reauth"
+    else if res.kind == "offline" || res.kind == "timeout"
+      journalStatus = "offline"
+    return
+  journalWrote = res.wrote
+  journalSync()
+
+// Ops written as the next entry: after a sync, and again after another if another device (or
+// this one, a moment ago) wrote that entry first. A sync already running is waited for, not
+// skipped: otherwise the entry's number would be stale. The state follows from the journal.
+action journalWrite(ops: json[])
+  if !journalOn() || ops.length == 0 return
+  for attempt in [1, 2, 3, 4]
+    let waited = 0
+    while journalSyncing && waited < 100
+      time.sleep(50)
+      waited += 1
+    journalSync()
+    journalTryWrite(ops)
+    if journalWrote
+      return
+  journalTrouble = "That change couldn't be saved. Try again."

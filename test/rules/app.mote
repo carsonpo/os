@@ -1,0 +1,74 @@
+// The rules package (packages/rules/rule.mote): its checks, its interpreter, its words.
+// `mote test test/rules/app.mote`.
+app "Rules test"
+
+use "pkg:rules/rule.mote"
+
+fn t(field: string, match: string, value: string): RuleTest = {field, match, value, header: ""}
+
+fn food(): Rule = {name: "Food orders", when: [{not: false, any: [t("from", "brand", "Uber Eats"), t("from", "brand", "DoorDash")]}, {not: false, any: [t("subject", "regex", "\\border\\b")]}, {not: true, any: [t("subject", "contains", "% off")]}], do: [{action: "move", value: "Food"}], tests: {match: ["Your order is on the way"], skip: ["20% off your next order"]}}
+
+fn msg(from: string, subject: string, body: string): RuleFacts = {fromAddr: from, fromName: "", to: ["ada@os.email"], cc: [], subject, body, headers: {}, attach: [], list: false, auth: "pass", labels: {}}
+
+test "a well-made rule has no problems; a bad one is told what is wrong, in words"
+  expect ruleProblems(food()).length == 0
+  let bad: Rule = {name: "", when: [{not: false, any: [t("subject", "regex", "(unclosed"), t("from", "contains", "x"), t("smell", "is", "bad")]}], do: [{action: "delete", value: ""}, {action: "move", value: " "}], tests: {match: [], skip: []}}
+  let p = ruleProblems(bad)
+  expect p.includes("It has no name.")
+  expect p.some(s => s.startsWith("The pattern (unclosed can't be used"))
+  expect p.includes("A from test can't \"contains\".")
+  expect p.includes("\"smell\" is not something a rule can look at.")
+  expect p.includes("A rule can't delete.")
+  expect p.includes("\"move\" says not where.")
+
+test "brands match their domains and subdomains; the rest of the rule must hold too"
+  let r = food()
+  let hit = ruleRun(r, msg("noreply@uber.com", "Your order is on the way", ""))
+  expect hit.matched
+  expect hit.why == "sender is Uber Eats; subject matches a pattern; not: subject mentions \"% off\""
+  expect ruleRun(r, msg("orders@mail.doordash.com", "Order #123 confirmed", "")).matched
+  expect !ruleRun(r, msg("noreply@uber.com", "20% off your next order", "")).matched
+  expect !ruleRun(r, msg("noreply@notuber.com", "Your order is on the way", "")).matched
+  expect !ruleRun(r, msg("noreply@uber.com", "Recorder settings", "")).matched
+
+test "a rule's own examples are checked"
+  expect ruleMisses(food()).length == 0
+  let wrong: Rule = {...food(), tests: {match: ["Your order is on the way"], skip: ["Your order has arrived"]}}
+  expect ruleMisses(wrong) == ["should not match \"Your order has arrived\""]
+
+test "amounts: the one by the total, else the largest"
+  let f = msg("billing@stripe.com", "Receipt", "Item $4.00\nTax $0.40\nTotal: $1,204.40\nTip $300")
+  expect amountOf(f) == 1204.4
+  expect amountOf(msg("a@b.c", "Two things", "$12 and $30.50")) == 30.5
+  expect amountOf(msg("a@b.c", "Nothing", "no money here")) == -1
+  let big: Rule = {name: "Big receipts", when: [{not: false, any: [t("amount", "gt", "1000")]}], do: [{action: "star", value: ""}], tests: {match: [], skip: []}}
+  expect ruleRun(big, f).matched
+  expect !ruleRun(big, msg("a@b.c", "Two things", "$12 and $30.50")).matched
+
+test "attachments, lists, headers and authentication"
+  let f: RuleFacts = {...msg("scans@office.example", "Scan", ""), attach: [{name: "Scan 2026-11.PDF", type: "application/pdf"}], list: true, headers: {"x-mailer": "ScanBox 3"}}
+  expect ruleRun({...food(), when: [{not: false, any: [t("attachment", "ext", "pdf")]}]}, f).matched
+  expect ruleRun({...food(), when: [{not: false, any: [t("attachment", "type", "application/pdf")]}]}, f).matched
+  expect !ruleRun({...food(), when: [{not: false, any: [t("attachment", "none", "")]}]}, f).matched
+  expect ruleRun({...food(), when: [{not: false, any: [t("list", "is", "yes")]}]}, f).matched
+  expect ruleRun({...food(), when: [{not: false, any: [{field: "header", match: "contains", value: "scanbox", header: "X-Mailer"}]}]}, f).matched
+  expect !ruleRun({...food(), when: [{not: false, any: [t("auth", "is", "fail")]}]}, f).matched
+
+test "what a match does is journal ops that say which rule and why; a new folder is made first"
+  let ops = ruleOps(food(), "r1", "m1", "sender is Uber Eats", {inbox: {}, archive: {}})
+  expect ops.length == 2
+  expect ops[0].op == "folder.add" && ops[0].id == "food"
+  expect ops[1].op == "msg.move" && ops[1].folder == "food" && ops[1].rule == "r1" && ops[1].why == "sender is Uber Eats"
+  expect ruleOps(food(), "r1", "m1", "", {food: {}}).length == 1
+  expect folderIdOf("  Receipts & Bills 2026 ") == "receipts-bills-2026"
+
+test "chips are drawn from the rule"
+  let c = ruleChips(food())
+  expect c.when == ["sender is Uber Eats or sender is DoorDash", "subject matches a pattern", "not subject mentions \"% off\""]
+  expect c.do == ["move to Food"]
+
+test "the schema the compiler is held to has no recursion and closes every object"
+  let s = ruleSchema()
+  expect s.additionalProperties == false
+  expect s.properties.when.items.properties.any.items.additionalProperties == false
+  expect !s.properties.when.items.properties.any.items.properties.field.enum.includes("label")

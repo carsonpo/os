@@ -1,0 +1,111 @@
+// Global encrypted API keys & preferences (OpenRouter, Firecrawl, Exa.ai, Artificial Analysis,
+// custom secrets) and the public Artificial Analysis Intelligence Index cache.
+//
+// Zero-knowledge guarantee: this server NEVER sees a plaintext API key or provider preference.
+// The page encrypts the master document under HKDF(AK_id, "osid/v1", "integrations-master") and
+// writes scoped per-app ciphertexts sealed under HKDF(AK_app, "osid/v1", "integrations").
+
+model AccountSecrets
+  account: string key
+  rev: number = 1
+  ct: bytes
+  at: time = now
+
+model AppSecrets
+  // `${account}/${app}`
+  key: string key
+  account: string
+  app: string
+  rev: number = 1
+  ct: bytes
+  at: time = now
+  index account
+
+shape AppSecretPut
+  app: string
+  ct: bytes
+
+shape AppSecretSeen
+  rev: number
+  ct: bytes
+
+server fn myIntegrationsMaster(): AppSecretSeen? requires signedIn
+  let a = mine()?
+  let row = AccountSecrets.get(a.id)?
+  if row == none return none
+  return {rev: row?.rev ?? 0, ct: row?.ct ?? bytes.new(0)}
+
+server fn integrationsSave(masterCt: bytes, projections: AppSecretPut[]): number requires signedIn limit 60 per hour
+  let a = mine()?
+  if masterCt.length < 29 || masterCt.length > 262144 fail("That encrypted bundle is not well formed.", {kind: "invalid"})?
+  for p in projections
+    if !osidApps().includes(p.app) || p.app == "id" fail(`No app called ${p.app}.`, {kind: "invalid"})?
+    if p.ct.length < 29 || p.ct.length > 262144 fail("A scoped bundle is not well formed.", {kind: "invalid"})?
+  let nextRev = 1
+  atomic
+    let cur = AccountSecrets.get(a.id)?
+    nextRev = (cur?.rev ?? 0) + 1
+    if cur == none
+      AccountSecrets.add({account: a.id, rev: nextRev, ct: masterCt, at: now()})?
+    else
+      AccountSecrets.set(a.id, {rev: nextRev, ct: masterCt, at: now()})?
+    for p in projections
+      let k = `${a.id}/${p.app}`
+      let ex = AppSecrets.get(k)?
+      if ex == none
+        AppSecrets.add({key: k, account: a.id, app: p.app, rev: nextRev, ct: p.ct, at: now()})?
+      else
+        AppSecrets.set(k, {rev: nextRev, ct: p.ct, at: now()})?
+  return nextRev
+
+// Peer-only read of an app's scoped opaque ciphertext (called by chat, mail, code, climb back ends).
+server fn appSecretsOf(account: string, app: string): AppSecretSeen? requires peer
+  let row = AppSecrets.get(`${account}/${app}`)?
+  if row == none return none
+  return {rev: row?.rev ?? 0, ct: row?.ct ?? bytes.new(0)}
+
+// ── Public Artificial Analysis Intelligence Index Cache ──────────────────────────────────
+// Non-user public benchmark metadata fetched periodically when AA_API_KEY is configured,
+// falling back cleanly to the curated snapshot in packages/openrouter/pricing.mote.
+
+model AaIndexCache
+  id: string key
+  body: string
+  at: time = now
+
+fn aaFallbackJson(): string
+  let models = orAaFallback().map(f => ({id: f.match, intelligenceIndex: f.iq, codingIndex: f.coding, mathIndex: f.math, speedTokPerSec: f.speed, ttftSec: f.ttft}))
+  return JSON.stringify({version: "curated", updatedAt: now(), models})
+
+fn aaRefreshNow(): bool
+  let key = secret("AA_API_KEY", "")
+  if key == "" return false
+  let res = net.send("GET", "https://artificialanalysis.ai/api/v2/language/models", {headers: {"x-api-key": key}, timeout: 15000}) else err => none
+  if res == none || !res.ok return false
+  let raw: json = res.json ?? {}
+  let list: json[] = raw.data ?? []
+  if list.length == 0 return false
+  let normalized = list.map(m => ({
+    id: `${m.slug ?? m.id ?? ""}`,
+    name: `${m.name ?? ""}`,
+    intelligenceIndex: orNum(m.evaluations?.artificial_analysis_intelligence_index),
+    codingIndex: orNum(m.evaluations?.artificial_analysis_coding_index),
+    mathIndex: orNum(m.evaluations?.artificial_analysis_math_index),
+    speedTokPerSec: orNum(m.median_output_tokens_per_second),
+    ttftSec: orNum(m.median_time_to_first_token_seconds)
+  }))
+  let body = JSON.stringify({version: `${raw.intelligence_index_version ?? "v2"}`, updatedAt: now(), models: normalized})
+  if AaIndexCache.get("latest")? == none
+    AaIndexCache.add({id: "latest", body, at: now()})?
+  else
+    AaIndexCache.set("latest", {body, at: now()})?
+  return true
+
+// Refresh public AA benchmark cache every 6 hours when configured.
+server every 21600000
+  aaRefreshNow() else false
+
+server route GET "/v1/aa-index"(req) requires anyone cors="*"
+  let row = AaIndexCache.get("latest") else none
+  let body = row == none ? aaFallbackJson() : (row?.body ?? aaFallbackJson())
+  return {status: 200, text: body, headers: {"content-type": "application/json", "cache-control": "public, max-age=3600"}}

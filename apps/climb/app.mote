@@ -1,0 +1,50 @@
+// climb.os.software: general-purpose autonomous hill-climbing studio with LLM-Assisted
+// Climb Architect, OptChat v3, pluggable cloud connectors, custom tools/MCP, and budgets.
+app "Climb" "Autonomous hill-climbing studio" accent=#ea580c routes=paths policy=strict update=ask connect="https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://id.os.software http://localhost:4877"
+
+use "pkg:ui/ui.mote"
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/journal.mote"
+use "pkg:crypto/device.mote"
+use "pkg:session/keep.mote"
+use "pkg:session/relay.mote"
+use "pkg:session/member.mote"
+use "pkg:session/appsignin.mote"
+use "pkg:session/integrations.mote"
+use "pkg:openrouter/pricing.mote"
+use "pkg:openrouter/explorer.mote"
+use "pkg:optchat/optchat.mote"
+use "pkg:optchat/panel.mote"
+use "pkg:journal/store.mote"
+use "pkg:journal/follow.mote"
+use "pkg:ui/scrub.mote"
+use "./back.mote"
+use "./session.mote"
+use "./architect.mote"
+use "./screens.mote"
+use "./tests.mote"
+
+UpdateBar
+
+route "/architect"
+  if unlocked()
+    ArchitectPage
+  else
+    Door
+route "/c/:id"
+  if unlocked()
+    ClimbHome
+  else
+    Door
+route "/c"
+  if unlocked()
+    ClimbHome
+  else
+    Door
+route "*"
+  if unlocked()
+    ClimbHome
+  else
+    Door

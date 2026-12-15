@@ -1,0 +1,123 @@
+mote schema 9
+# Written by mote; keep it with the source. It is what the last build made of the models,
+# and every step a database takes to get there. Do not edit it: change the models.
+model GrantRelay key state
+  field state s must
+  field answer s must
+  field until n must
+  index GrantRelay_x_until plain until
+model Entry key key
+  field key s must
+  field journal s must
+  field n n must
+  field body y must
+  index Entry_x_journal plain journal
+model AiSpend key id
+  field id s must
+  field user s must
+  field day s must
+  field calls n must
+  field input n must
+  field output n must
+  field dollars n must
+  index AiSpend_x_user plain user
+model AiCached key key
+  field key s must
+  field reply j must
+  field at i must
+  index AiCached_x_at plain at
+model Member key account
+  field account s must
+  field user s must
+  field address s must
+  field keyring y opt
+  field made i must
+  index Member_x_user plain user
+model Mailbox key id
+  field id s must
+  field addr s must
+  field kind s must
+  field made i must
+  index Mailbox_u_addr unique addr
+model MailboxMember key key
+  field key s must
+  field mailbox s must
+  field account s must
+  field role s must
+  index MailboxMember_x_account plain account
+  index MailboxMember_x_mailbox plain mailbox
+model Obj key id
+  field id s must
+  field mailbox s must
+  field kind s must
+  field data y must
+  field made i must
+  index Obj_x_mailbox plain mailbox
+model Waiting key msgId
+  field msgId s must
+  field mailbox s must
+  field envId s must
+  field size n must
+  field at i must
+  field taken b must
+  index Waiting_x_mailbox plain mailbox
+model NotifyKey key key
+  field key s must
+  field account s must
+  field device s must
+  field pk y must
+  index NotifyKey_x_account plain account
+model AppChallenge key hash
+  field hash s must
+  field account s must
+  field until i must
+  field used b must
+  index AppChallenge_x_until plain until
+model Sender key account
+  field account s must
+  field tier n must
+  field strikes n must
+  field suspended b must
+  field why s must
+model SentOut key key
+  field key s must
+  field account s must
+  field rcpt s must
+  field at i must
+  index SentOut_x_account plain account
+  index SentOut_x_at plain at
+model Known key hash
+  field hash s must
+step 2 server CREATE TABLE IF NOT EXISTS "MailSuppressed" ("address" TEXT PRIMARY KEY, "why" TEXT, "detail" TEXT DEFAULT '', "at" INTEGER)
+step 3 server ALTER TABLE "Member" ADD COLUMN "keyring" BLOB
+step 4 server DROP TABLE IF EXISTS "MailSuppressed"
+step 5 server ALTER TABLE "Member" ADD COLUMN "made" INTEGER
+step 5 server UPDATE "Member" SET "made" = CAST(strftime('%s','now') AS INTEGER) * 1000
+step 5 server CREATE TABLE IF NOT EXISTS "Sender" ("account" TEXT PRIMARY KEY, "tier" REAL DEFAULT -1, "strikes" REAL DEFAULT 0, "suspended" INTEGER DEFAULT 0, "why" TEXT DEFAULT '')
+step 5 server CREATE TABLE IF NOT EXISTS "SentOut" ("key" TEXT PRIMARY KEY, "account" TEXT, "rcpt" TEXT, "at" INTEGER)
+step 5 server CREATE INDEX IF NOT EXISTS "SentOut_x_account" ON "SentOut"("account")
+step 5 server CREATE INDEX IF NOT EXISTS "SentOut_x_at" ON "SentOut"("at")
+step 5 server CREATE TABLE IF NOT EXISTS "Known" ("hash" TEXT PRIMARY KEY)
+step 6 server CREATE TABLE IF NOT EXISTS "NotifyKey" ("key" TEXT PRIMARY KEY, "account" TEXT, "device" TEXT, "pk" BLOB)
+step 6 server CREATE INDEX IF NOT EXISTS "NotifyKey_x_account" ON "NotifyKey"("account")
+step 6 server CREATE TABLE IF NOT EXISTS "AppChallenge" ("hash" TEXT PRIMARY KEY, "account" TEXT, "until" INTEGER, "used" INTEGER DEFAULT 0)
+step 6 server CREATE INDEX IF NOT EXISTS "AppChallenge_x_until" ON "AppChallenge"("until")
+step 7 server CREATE TABLE IF NOT EXISTS "AiSpend" ("id" TEXT PRIMARY KEY, "user" TEXT, "day" TEXT, "calls" REAL DEFAULT 0, "input" REAL DEFAULT 0, "output" REAL DEFAULT 0, "dollars" REAL DEFAULT 0)
+step 7 server CREATE INDEX IF NOT EXISTS "AiSpend_x_user" ON "AiSpend"("user")
+step 7 server CREATE TABLE IF NOT EXISTS "AiCached" ("key" TEXT PRIMARY KEY, "reply" TEXT, "at" INTEGER)
+step 7 server CREATE INDEX IF NOT EXISTS "AiCached_x_at" ON "AiCached"("at")
+step 8 server CREATE TABLE IF NOT EXISTS "Mailbox" ("id" TEXT PRIMARY KEY, "addr" TEXT, "kind" TEXT DEFAULT 'personal', "made" INTEGER)
+step 8 server CREATE UNIQUE INDEX IF NOT EXISTS "Mailbox_u_addr" ON "Mailbox"("addr")
+step 8 server CREATE TABLE IF NOT EXISTS "MailboxMember" ("key" TEXT PRIMARY KEY, "mailbox" TEXT, "account" TEXT, "role" TEXT DEFAULT 'owner')
+step 8 server CREATE INDEX IF NOT EXISTS "MailboxMember_x_account" ON "MailboxMember"("account")
+step 8 server CREATE INDEX IF NOT EXISTS "MailboxMember_x_mailbox" ON "MailboxMember"("mailbox")
+step 8 server DROP INDEX IF EXISTS "Obj_x_account"
+step 8 server ALTER TABLE "Obj" DROP COLUMN "account"
+step 8 server ALTER TABLE "Obj" ADD COLUMN "mailbox" TEXT DEFAULT ''
+step 8 server CREATE INDEX IF NOT EXISTS "Obj_x_mailbox" ON "Obj"("mailbox")
+step 8 server DROP INDEX IF EXISTS "Waiting_x_account"
+step 8 server ALTER TABLE "Waiting" DROP COLUMN "account"
+step 8 server ALTER TABLE "Waiting" ADD COLUMN "mailbox" TEXT DEFAULT ''
+step 8 server CREATE INDEX IF NOT EXISTS "Waiting_x_mailbox" ON "Waiting"("mailbox")
+step 9 server CREATE TABLE IF NOT EXISTS "GrantRelay" ("state" TEXT PRIMARY KEY, "answer" TEXT, "until" REAL)
+step 9 server CREATE INDEX IF NOT EXISTS "GrantRelay_x_until" ON "GrantRelay"("until")

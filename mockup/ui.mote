@@ -1,0 +1,88 @@
+// The mockup's own frame: the rail of every app and the tab bar, and people drawn from the
+// invented data. The shared look and parts are packages/ui.
+use "pkg:ui/ui.mote"
+
+// Every icon the mockup names through a value, so that its drawing ships.
+fn glyphs(): string[] = [
+  icon("archive"), icon("at-sign"), icon("audio-lines"), icon("badge-check"), icon("bold"), icon("building-2"), icon("check"), icon("circle-check"),
+  icon("circle-dashed"), icon("circle-user-round"), icon("clock"), icon("copy"), icon("ellipsis"), icon("eye"), icon("eye-off"), icon("file-key-2"),
+  icon("file-pen"), icon("file-text"), icon("file-warning"), icon("fingerprint"), icon("folder-lock"), icon("globe"), icon("image"), icon("inbox"),
+  icon("info"), icon("italic"), icon("key-round"), icon("laptop"), icon("life-buoy"), icon("link"), icon("list"), icon("lock"),
+  icon("lock-keyhole"), icon("log-out"), icon("mail"), icon("menu"), icon("message-circle"), icon("mic"), icon("mic-off"), icon("minus"),
+  icon("monitor"), icon("monitor-up"), icon("moon"), icon("package"), icon("paperclip"), icon("pen-line"), icon("pencil"), icon("phone"),
+  icon("plus"), icon("quote"), icon("send"), icon("share-2"), icon("shield-alert"), icon("shield-check"), icon("shield-question"), icon("smartphone"),
+  icon("square-pen"), icon("star"), icon("sticky-note"), icon("tag"), icon("terminal"), icon("timer"), icon("trash-2"), icon("triangle-alert"),
+  icon("usb"), icon("video"), icon("video-off"), icon("x"), icon("users"), icon("search"), icon("phone-off"), icon("chevron-left"),
+  icon("arrow-right"), icon("send-horizontal")
+
+]
+
+fn area(): string = route.path.split("/")[1] ?? ""
+
+component Frame
+  column height=100dvh min-height=0 overflow=hidden background=bg color=fg
+    row flex=1 min-height=0
+      if !screen.phone
+        Rail
+      column flex=1 min-width=0 min-height=0
+        slot
+    if screen.phone
+      TabBar
+
+component Rail
+  column width=56 flex-shrink=0 align-items=center gap=2 padding="14px 0" border-right="1px solid" border-color=line
+    link "os" href="/" aria-label="Home" text-decoration=none color=fg font-weight=700 font-size=15 letter-spacing="-0.04em" height=32 display=flex align-items=center margin-bottom=10
+    RailItem label="Mail" to="mail" glyph="mail" unread=true
+    RailItem label="Chat" to="chat" glyph="message-circle" unread=true
+    RailItem label="Vault" to="vault" glyph="key-round" unread=false
+    RailItem label="Docs (later)" to="soon" glyph="file-text" unread=false
+    RailItem label="Photos (later)" to="soon" glyph="image" unread=false
+    view flex=1
+    RailItem label="Organization" to="org" glyph="building-2" unread=false
+    link href="/account" aria-label="Account" title="Account" text-decoration=none margin-top=8
+      Face id="me" size=28
+
+component RailItem(label: string, to: string, glyph: string, unread: bool)
+  let on = area() == to
+  link href=`/${to}` aria-label=label title=label text-decoration=none display=flex align-items=center justify-content=center width=36 height=36 border-radius=8 color=(on ? "fg" : "dim") background=(on ? "card" : "transparent") opacity=(to == "soon" ? 0.45 : 1) position=relative
+    hover color=fg
+    icon glyph size=18 stroke-width=1.75
+    if unread
+      view position=absolute top=7 right=7 width=6 height=6 border-radius=50% background=fg box-shadow="0 0 0 2px var(--bg)"
+
+component TabBar
+  row flex-shrink=0 justify-content=space-around border-top="1px solid" border-color=line background=bg padding-bottom="max(6px, env(safe-area-inset-bottom))" padding-top=6
+    TabItem label="Mail" to="mail" glyph="mail"
+    TabItem label="Chat" to="chat" glyph="message-circle"
+    TabItem label="Vault" to="vault" glyph="key-round"
+    TabItem label="Account" to="account" glyph="circle-user-round"
+
+component TabItem(label: string, to: string, glyph: string)
+  let on = area() == to
+  link href=`/${to}` text-decoration=none display=flex flex-direction=column align-items=center gap=3 min-width=64 padding="4px 0" color=(on ? "fg" : "dim")
+    icon glyph size=21 stroke-width=1.75
+    text label font-size=10.5 font-weight=500
+
+// A person: initials on grey. No colour.
+
+component Face(id: string, size: number)
+  let p = person(id)
+  view position=relative width=size height=size flex-shrink=0
+    view width=size height=size border-radius=50% display=flex align-items=center justify-content=center background=card color=dim font-weight=500 font-size=(size * 0.38) letter-spacing="-0.01em" user-select=none
+      text initials(p.name)
+    if size >= 28 && p.presence == "here"
+      view position=absolute right=-1 bottom=-1 width=(size * 0.26) height=(size * 0.26) box-sizing=border-box border-radius=50% border="2px solid" border-color=bg background=ok
+
+component Faces(ids: string[], size: number)
+  row
+    for id, i in ids.slice(0, 3) key=id
+      view margin-left=(i == 0 ? 0 : -(size * 0.3)) border-radius=50% box-shadow="0 0 0 2px var(--bg)"
+        Face id=id size=size
+
+// A short fact with a small icon: plain text, no box. tone: ok, warn, danger.
+
+component Soon
+  Frame
+    column flex=1 align-items=center justify-content=center gap=6 padding=24 text-align=center
+      text "Not built yet" font-size=15 font-weight=600
+      text "Docs and Photos come after mail, chat and the vault." color=dim font-size=13.5

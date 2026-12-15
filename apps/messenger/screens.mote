@@ -1,0 +1,179 @@
+// The messenger's screens: the door, the conversations beside the one open (the kit's chat parts),
+// a new conversation, and each person's key fingerprint to compare. Plain, as mail and chat.
+
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("chevron-left"), icon("shield-alert"), icon("shield-check"), icon("message-circle")]
+// (Called so that the build keeps it: MOTE_PROMPT item 25.)
+state glyphsNamed: string[] = glyphs()
+
+fn openConv(): string = route.path.startsWith("/m/") && route.path != "/m/new" ? route.path.slice(3) : ""
+
+// The open conversation's journal (b32), set as the address changes.
+state openJid = ""
+
+watch route.path
+  setOpenJid()
+
+action setOpenJid
+  let c = entryOf(openConv())
+  openJid = c == none ? "" : b32(convJid(c)?)
+  if c != none
+    convSync(openConv())
+    markRead(openConv())
+
+live openHead: number = head(openJid) else 0
+
+watch openHead
+  if unlocked() && openConv() != ""
+    convSync(openConv())
+    markRead(openConv())
+
+// What has been read: the conversation's entries up to n, in the own list.
+action markRead(conv: string)
+  let c = entryOf(conv)
+  let n = readOf(conv).n
+  if c != none && n > Number(c.read ?? 0)
+    journalWrite([{op: "conv.read", conv, n}])
+
+// Every conversation's count, now and then, for the unread dots.
+state heads: json = {}
+
+every 10000
+  if unlocked()
+    refreshHeads()
+
+action refreshHeads
+  let list = listed()
+  if list.length == 0 return
+  let jids: string[] = []
+  for c in list
+    jids.push(b32(convJid(c)?))
+  let ns = headsOf(jids) else err => []
+  let next: json = {}
+  for c in list
+    let i = list.findIndex(x => x.id == c.id)
+    next[`${c.id}`] = i < ns.length ? ns[i] : 0
+  heads = next
+
+fn unread(c: json): bool = Number(heads[`${c.id}`] ?? 0) > Number(c.read ?? 0)
+
+// ---- The door
+
+component Door
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box
+    phone justify-content=flex-start padding="56px 20px 24px"
+    column width=340 max-width=100% gap=22
+      text "Messenger" font-weight=600 font-size=20 letter-spacing="-0.02em"
+      if !appDeviceRead
+        text ""
+      else if appDevice != none
+        column gap=6
+          text "Locked" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          text `${appDevice?.address ?? ""}. This device opens Messenger with a passkey.` font-size=14 color=dim line-height=1.5
+        Button "Unlock with passkey" press=appUnlock width=100% size="lg"
+        row gap=8
+          Button "Sign in with OS instead" press=appSignInWithOs variant="ghost" size="sm"
+          Button "Forget this device" press=appForget variant="ghost" size="sm"
+      else
+        column gap=6
+          text "Write to anyone with an OS address" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          text "Opens with your OS account. Every message is encrypted to the people in the conversation and signed by whoever wrote it." font-size=14 color=dim line-height=1.5
+        Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      text `${mSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13.5 color=danger line-height=1.5 id="said"
+
+// ---- The list beside the conversation
+
+component Conversations
+  let open = openConv()
+  row height=100dvh min-height=0
+    OsRail active="messenger"
+    if !screen.phone || (open == "" && route.path != "/m/new")
+      column width=(screen.phone ? "100%" : "300px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
+        row flex-shrink=0 gap=6 align-items=center height=52 box-sizing=border-box padding="0 10px 0 16px" border-bottom="1px solid" border-color=line
+          text "Messages" font-weight=600 font-size=14.5 flex=1
+          IconBtn glyph="plus" label="New conversation" press={go("/m/new")}
+          IconBtn glyph="lock" label="Lock" press=lock
+        column flex=1 overflow-y=auto padding="6px 0" id="convs"
+          if listed().length == 0
+            text "No conversations yet." color=dim font-size=13.5 padding="24px 16px"
+          for c in listed().toSorted((a, b) => Number(b.at) - Number(a.at)) key=c.id
+            a href=`/m/${c.id}` display=flex gap=8 align-items=center padding="10px 16px" text-decoration=none color=fg background=(c.id == open ? "card" : "transparent") font-size=14 font-weight=(unread(c) ? 600 : 400)
+              hover background=card
+              text othersOf(c) flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+              if unread(c)
+                view width=7 height=7 border-radius=999 background=fg class="unread"
+        text mAddress font-size=12.5 color=dim padding="10px 16px 12px"
+    if !screen.phone || open != "" || route.path == "/m/new"
+      column flex=1 min-width=0 min-height=0
+        if route.path == "/m/new"
+          NewConversation
+        else if open == ""
+          OsEmpty words="Choose a conversation, or start one."
+        else if entryOf(open) == none
+          OsEmpty words="That conversation isn't here."
+        else
+          Talk conv=open
+
+component NewConversation
+  column flex=1
+    PaneHead title="New conversation" back="/m"
+    Page width=560
+      column gap=12 padding="16px 0"
+        text "Who to write to: one OS address, or several with commas between." font-size=13.5 color=dim
+        OsField value=newTo placeholder="name@os.email"
+        row
+          Button "Start" press=startConversation size="sm" id="start"
+        text (failure(startConversation) ?? "") color=danger font-size=13 id="said"
+
+state draft = ""
+state atEnd = true
+state showKeys = false
+
+action prompted(p: {text: string, files: {id: string, name: string, type: string, url: string?, size: number?}[]})
+  say(openConv(), p.text)
+
+component Talk(conv: string)
+  let c = entryOf(conv)
+  let r = readOf(conv)
+  column flex=1 min-height=0
+    row flex-shrink=0 gap=8 align-items=center height=52 box-sizing=border-box padding="0 12px" border-bottom="1px solid" border-color=line
+      if screen.phone
+        IconBtn glyph="chevron-left" label="Back" press={go("/m")}
+      text othersOf(c) font-weight=600 font-size=14.5 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis id="title"
+      button type=button press={showKeys = !showKeys} border=none background=transparent color=dim font=inherit font-size=12.5 cursor=pointer display=inline-flex gap=5 align-items=center
+        icon "shield-alert" size=13
+        text "Not yet verified"
+    if showKeys
+      column gap=8 padding="12px 20px" border-bottom="1px solid" border-color=line font-size=13 id="keys"
+        text "Compare these with each person, in person or on a call. If they match, nobody is in between." color=dim
+        for m in c.members ?? [] key=m.account
+          column gap=2
+            text `${m.addr}${m.account == mAccount ? " (you)" : ""}` font-weight=500
+            text (people[`${m.addr}`]?.fingerprint ?? "…") font-family=mono() font-size=12.5 color=dim
+    if r.trouble != ""
+      text r.trouble color=danger font-size=13 padding="8px 20px"
+    view flex=1 min-height=0 id="messages"
+      Chat stuck=atEnd
+        column width="min(720px, 100%)" margin="0 auto" gap=14
+          if (r.msgs ?? []).length == 0
+            text "No messages yet." color=dim font-size=14 padding="40px 0" text-align=center
+          for m in r.msgs ?? [] key=m.id
+            MessageScrollerItem messageId=`${m.id}`
+              view class=`msg ${m.from == mAccount ? "mine" : "theirs"}`
+                Message from=(m.from == mAccount ? "user" : "assistant")
+                  MessageContent
+                    if m.from != mAccount
+                      MessageHeader
+                        text `${(c.members ?? []).find(x => x.account == m.from)?.addr ?? "someone"}`
+                    if m.ok
+                      Bubble align=(m.from == mAccount ? "end" : "start") variant=(m.from == mAccount ? "muted" : "outline")
+                        BubbleContent
+                          text `${m.text}` white-space=pre-wrap
+                    else
+                      text "A message here didn't check out: it was not signed by who it says." color=danger font-size=13
+    column flex-shrink=0 padding="8px 20px 14px"
+      view width="min(720px, 100%)" margin="0 auto" id="composer"
+        PromptInput value=draft placeholder="Message" submit=prompted
+          PromptInputFooter
+            PromptInputTools
+            PromptInputSubmit
+      text (failure(say) ?? failure(prompted) ?? "") color=danger font-size=13 text-align=center id="said"

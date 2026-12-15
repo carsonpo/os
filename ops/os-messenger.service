@@ -1,0 +1,23 @@
+# messenger.os.software: messenger (messenger). Installed as /etc/systemd/system/os-messenger.service.
+# Messages between people: the back end keeps members, sealed keys and sealed journals. Its secrets, in /etc/os/messenger.env (root only): MOTE_PEER_SECRET (the same as id's) and MOTE_SQL (os_messenger).
+[Unit]
+Description=OS messenger (messenger.os.software)
+After=network.target
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/messenger/current
+# (start.sh sets MOTE_SQL_CA for PlanetScale, then runs the build.)
+ExecStart=/srv/os/start.sh 4908
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/messenger.env
+Environment=MOTE_DATA=/srv/os/messenger/data
+Environment=MOTE_PROXY=1
+Environment=ID_BACKEND=http://127.0.0.1:4900
+
+[Install]
+WantedBy=multi-user.target

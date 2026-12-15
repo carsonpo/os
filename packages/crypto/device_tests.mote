@@ -1,0 +1,64 @@
+// Tests of device.mote, run with `mote test apps/vault/app.mote`.
+
+// What an authenticator makes of a salt (WebAuthn's PRF over CTAP2 hmac-secret):
+// HMAC-SHA-256(the credential's secret, SHA-256("WebAuthn PRF" ‖ 0x00 ‖ salt)).
+fn pretendPrf(credential: bytes, salt: bytes): bytes = crypto.hmac(credential, bytes.hex(crypto.hash(bytes.join([bytes("WebAuthn PRF"), bytes.new(1), salt]))?)?)?
+
+// hex(salt) of two accounts (the salt of PROTOCOL 3.3).
+fn saltOne(): string = "abababababababababababababababab"
+fn saltOther(): string = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+
+test "device: the device record round-trips: two passkeys, either unlocks, with and without the further keys"
+  let face = crypto.randomBytes(32)
+  let yubikey = crypto.randomBytes(32)
+  let prfSalt = crypto.randomBytes(32)
+  let accountKey = crypto.randomBytes(16)
+  let loc = crypto.randomBytes(32)
+  let enc = crypto.randomBytes(32)
+  for quick in [false, true]
+    let first = deviceNew("osid/v1", "face-id", "platform", pretendPrf(face, prfSalt)?, prfSalt, accountKey, quick ? loc : none, enc, saltOne())?
+    let both = deviceAdd("osid/v1", first, "yubikey-id", "security-key", pretendPrf(yubikey, prfSalt)?, enc, saltOne())?
+    // Kept as the device keeps it (JSON), and read back.
+    let kept = JSON.stringify(both)
+    let record: DeviceRecord = JSON.parse(kept)?
+    expect [record.passkeys.map(p => `${p.id} ${p.kind}`).join(", "), record.quick] == ["face-id platform, yubikey-id security-key", quick]
+    // (Nothing of what it protects is in what is kept.)
+    expect [kept.includes(accountKey.base64()), kept.includes(accountKey.hex()), kept.includes(enc.base64())] == [false, false, false]
+    let salt = bytes.base64(record.prfSalt)?
+    for answer in [["face-id", face.hex()], ["yubikey-id", yubikey.hex()]]
+      let open = deviceUnlocked("osid/v1", record, answer[0], pretendPrf(bytes.hex(answer[1])?, salt)?, saltOne())?
+      expect open != none
+      expect open?.accountKey?.hex() == accountKey.hex()
+      expect [open?.loc?.hex() ?? "", open?.enc?.hex() ?? ""] == (quick ? [loc.hex(), enc.hex()] : ["", ""])
+    // A passkey's lock opens with its own authenticator only; another salt of the PRF is another key.
+    expect deviceUnlocked("osid/v1", record, "face-id", pretendPrf(yubikey, salt)?, saltOne()) == none
+    expect deviceUnlocked("osid/v1", record, "face-id", pretendPrf(face, crypto.randomBytes(32))?, saltOne()) == none
+    expect deviceUnlocked("osid/v1", record, "nobody's", pretendPrf(face, salt)?, saltOne()) == none
+    // Bound to the account's salt.
+    expect deviceUnlocked("osid/v1", record, "face-id", pretendPrf(face, salt)?, saltOther()) == none
+
+test "device: the escrow needs the account's key; removing a passkey takes only its copy"
+  let dk = crypto.randomBytes(32)
+  let enc = crypto.randomBytes(32)
+  let lock = deviceEscrow("osid/v1", enc, dk, saltOne())?
+  expect deviceRecover("osid/v1", enc, lock, saltOne())?.hex() == dk.hex()
+  expect deviceRecover("osid/v1", crypto.randomBytes(32), lock, saltOne()) == none
+  expect deviceRecover("osid/v1", enc, lock, saltOther()) == none
+  let prfSalt = crypto.randomBytes(32)
+  let a = crypto.randomBytes(32)
+  let b = crypto.randomBytes(32)
+  let accountKey = crypto.randomBytes(16)
+  let one = deviceNew("osid/v1", "a", "platform", pretendPrf(a, prfSalt)?, prfSalt, accountKey, none, enc, saltOne())?
+  // (Without the vault key, no passkey is added.)
+  expect deviceAdd("osid/v1", one, "b", "security-key", pretendPrf(b, prfSalt)?, crypto.randomBytes(32), saltOne()) == none
+  let two = deviceAdd("osid/v1", one, "b", "security-key", pretendPrf(b, prfSalt)?, enc, saltOne())?
+  let left: DeviceRecord = {...two, passkeys: two?.passkeys?.filter(p => p.id != "a") ?? []}
+  expect deviceUnlocked("osid/v1", left, "a", pretendPrf(a, prfSalt)?, saltOne()) == none
+  expect deviceUnlocked("osid/v1", left, "b", pretendPrf(b, prfSalt)?, saltOne())?.accountKey?.hex() == accountKey.hex()
+
+test "device: the layers are apart: one secret opens no other layer's record"
+  let x = crypto.randomBytes(32)
+  let wrapped = deviceWrapKey("osid/v1", x, crypto.randomBytes(32), saltOne())?
+  expect deviceUnwrapKey("osid/v1", x, wrapped, saltOne()) != none
+  expect deviceRecover("osid/v1", x, wrapped, saltOne()) == none
+  expect deviceOpen("osid/v1", x, wrapped, saltOne()) == none

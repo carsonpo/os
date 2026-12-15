@@ -1,0 +1,24 @@
+# mail.os.software: mail (apps/mail). Installed as /etc/systemd/system/os-mail.service; built by
+# ops/deploy.sh mail. Its secrets, in /etc/os/mail.env (root only): MOTE_PEER_SECRET (the same as
+# id's and the carrier's), OPERATOR_PK, and RULES_AI_KEY when rules may be written from a sentence. It never sees mail in the clear: apps/carrier does (os-carrier.service).
+[Unit]
+Description=OS mail (mail.os.software)
+After=network.target os-id.service
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/mail/current
+ExecStart=/usr/local/bin/bun server/main.js --port 4901
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/mail.env
+Environment=MOTE_DATA=/srv/os/mail/data
+Environment=MOTE_PROXY=1
+Environment=ID_BACKEND=http://127.0.0.1:4900
+Environment=CARRIER_BACKEND=http://127.0.0.1:4902
+
+[Install]
+WantedBy=multi-user.target

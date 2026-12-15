@@ -1,0 +1,158 @@
+// Signing in to mail (PLAN.md §4.4, §4.5): the identity app hands this page AK_mail and a one-time
+// token, sealed to a one-time key made here; the back end redeems the token and hands back this
+// app's keyring, sealed under AK_mail, which only this page can open. Keys live in these states,
+// in memory, until the page is closed.
+
+data idOrigins: json from "./id-origins.json"
+
+// Where the identity app is: compiled in; the development one only while this page is on localhost.
+fn idOrigin(): string = route.url.startsWith("http://localhost:") ? `${idOrigins.development}` : `${idOrigins.production}`
+
+state mAccount = ""
+// The open mailbox's address (today the personal one's), its id, and its key MBK.
+state mAddress = ""
+state mMailbox = ""
+state mMbk: bytes? = none
+state mAk: bytes? = none
+// The account's own mail signing key: this app's sign-in after the first (PROTOCOL §3.3).
+state aSign: bytes? = none
+// The open mailbox's keys: X25519 private key, ML-KEM seed, signing seed.
+state mX: bytes? = none
+state mKem: bytes? = none
+state mSign: bytes? = none
+state mSaid = ""
+
+fn mailSignedIn(): bool = mAk != none
+
+// To the identity app, with a one-time key pair; its private half kept in IndexedDB for the round
+// trip and deleted on the way back. An installed app's window may stay where it is while the
+// identity app opens in the system's browser (PROTOCOL §4.4 step 5): it then waits, five minutes
+// at most, for the answer relayed by its state, or for a session the browser's own window of this
+// origin kept where the two share storage.
+state mWaiting = false
+
+action signInWithOs
+  let pair = crypto.x25519.keyPair()?
+  let state = b32(crypto.randomBytes(16))
+  // (Kept in the clear for the round trip on purpose, and deleted on arrival: said so to H460.)
+  db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state}))?
+  go(`${idOrigin()}/#${osidGrantRequest("mail", pair.public, state)?}`)
+  time.sleep(1500)
+  mWaiting = true
+  for i in Array.from({length: 150}, (_, k) => k)
+    if mailSignedIn() || !mWaiting
+      mWaiting = false
+      return
+    let answer = relayTake(state) else ""
+    if answer != ""
+      mWaiting = false
+      takeAnswer(answer)
+      return
+    if keepOpen("mail") != none
+      mWaiting = false
+      openKeptMail()
+      return
+    time.sleep(2000)
+  mWaiting = false
+
+// Back from the identity app: the answer taken out of the address before anything else.
+task arriveFromId
+  let f = route.takeFragment()
+  if f.startsWith("take1.")
+    takeAnswer(f)
+
+// The answer opened, the token redeemed, the keyring opened. One this window holds no key for is
+// passed on to the window that asked (§4.4 step 5).
+action takeAnswer(f: string)
+  let kept: json = db.get("grant") else none
+  let st = osidGrantStateOf(f)
+  if kept == none || `${kept.state}` != st
+    let passed = st == "" ? false : (relayPut(st, f) else false)
+    mSaid = passed ? "Signed in. Go back to Mail's window: you can close this one." : "That sign-in was not started here. Try again."
+    return
+  db.del("grant") else false
+  let sk = bytes.base64url(`${kept.sk}`)?
+  let opened = osidGrantOpen(f, "mail", sk, route.origin, `${kept.state}`)?
+  if opened == none
+    mSaid = "That sign-in did not open. Try again."
+    return
+  let ak = opened?.akApp ?? bytes.new(32)
+  let r = signInWith(opened?.token ?? bytes.new(0), bytes.base64url(`${kept.pk}`)?) else err => none
+  if r == none
+    mSaid = "The mail server didn't take that sign-in. Try again."
+    return
+  let plain = osOpenSmall(ak, "kr", unb32(r?.account ?? "")?, r?.keyring ?? bytes.new(0))?
+  if plain == none
+    mSaid = "Your mail keys couldn't be opened."
+    return
+  let ring: json = JSON.parse(plain?.text() ?? "{}")
+  if ring.v != 2 || (ring.mailboxes ?? []).length == 0
+    mSaid = "Your mail keys couldn't be opened."
+    return
+  openRing(ring, r?.account ?? "", ak)
+  keepMail()
+  startMailbox()
+
+// The mail keyring (PROTOCOL §7.2): the account's own mail keys, then its mailboxes' rings. The
+// first mailbox is the one open (until there is more than one: PLAN.md §24.5.9).
+action openRing(ring: json, account: string, ak: bytes)
+  let first = (ring.mailboxes ?? [])[0]
+  aSign = unb64u(`${ring.sign}`)?
+  mX = unb64u(`${first.x}`)?
+  mKem = unb64u(`${first.kem}`)?
+  mSign = unb64u(`${first.sign}`)?
+  mMbk = unb64u(`${first.mbk}`)?
+  mMailbox = `${first.mailbox}`
+  mAddress = `${first.addr}`
+  mAccount = account
+  mAk = ak
+
+// What this page keeps sealed on the device while signed in (packages/session): AK_mail and the
+// keyring's contents.
+fn mailSecrets(): bytes = bytes(JSON.stringify({ak: b64uSecret(mAk ?? bytes.new(32)), ring: {v: 2, sign: b64uSecret(aSign ?? bytes.new(32)), mailboxes: [{mailbox: mMailbox, addr: mAddress, mbk: b64uSecret(mMbk ?? bytes.new(32)), x: b64uSecret(mX ?? bytes.new(32)), kem: b64uSecret(mKem ?? bytes.new(64)), sign: b64uSecret(mSign ?? bytes.new(32))}]}}))
+
+action keepMail
+  if mAk == none || mAccount == "" return
+  keepSave("mail", mAccount, mailSecrets(), true) else false
+
+// Back from this device's kept session after a reload, with no touch.
+// Open the local sealed cache immediately so mail renders at once, then verify/renew the server
+// session BEFORE syncing the journal so an expired cookie never looks like an empty mailbox.
+action openKeptMail
+  let k = keepOpen("mail")
+  if k == none return
+  let s: json = JSON.parse(k?.secrets?.text() ?? "{}")
+  openRing(s.ring, k?.account ?? "", unb64u(`${s.ak}`)?)
+  loadMailboxCache()
+  ensureSession()
+  syncJournal()
+  takeArrivals()
+
+every 15000
+  if mailSignedIn() && screen.visible
+    keepTouch("mail")
+
+watch screen.visible
+  if screen.visible && mailSignedIn()
+    ensureSession()
+    syncJournal()
+    takeArrivals()
+
+watch net.online
+  if net.online && mailSignedIn()
+    ensureSession()
+    syncJournal()
+    takeArrivals()
+
+// Lock: the keys leave this page and this device's kept session; the mail device record stays,
+// so one passkey touch opens it again.
+action lockMail
+  keepDrop("mail")
+  mAk = none
+  mX = none
+  mKem = none
+  mSign = none
+  mMbk = none
+  aSign = none
+  journalEnd()
+  go("/")

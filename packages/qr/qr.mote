@@ -1,0 +1,306 @@
+// VENDORED from Mote (~/mote/extensions/totp/qr.mote), unchanged below this header, so the OS
+// apps need no checkout of Mote beside them. To update: copy the file again. Used by apps/id's
+// Emergency Kit.
+
+// QR codes, written (ISO/IEC 18004): text in byte mode, error correction at level M, the
+// smallest of versions 1 to 10 it fits (up to 213 bytes: an otpauth:// address is about a
+// hundred), the mask of the least penalty. Ordinary Mote, for the page and the back end alike:
+// `qrGrid(text)` is the modules, `qrSvg(text, scale)` an SVG of them, `qrUrl(text)` that SVG as
+// an address for `image`. The steps are those of Project Nayuki's generator, written out here.
+// (Mote's reader, batteries/scan, is the other half: tests/all.sh real_totp_qr reads back what
+// this writes, with it and with the browser's own.)
+
+shape QrGrid
+  size: number
+  // Row by row, true for a dark module.
+  dark: bool[]
+
+// Error-correction codewords in a block, and how many blocks, for level M, versions 1 to 10.
+fn qrEccPerBlock(ver: number): number = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26][ver]
+fn qrBlocks(ver: number): number = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5][ver]
+
+// How many modules of a version hold data (all but the patterns and the format and version bits).
+fn qrRawModules(ver: number): number
+  let n = (16 * ver + 128) * ver + 64
+  if ver >= 2
+    let align = Math.floor(ver / 7) + 2
+    n = n - ((25 * align - 10) * align - 55)
+    if ver >= 7
+      n = n - 36
+  return n
+
+fn qrDataCodewords(ver: number): number = Math.floor(qrRawModules(ver) / 8) - qrEccPerBlock(ver) * qrBlocks(ver)
+
+// Multiplication in GF(2^8) modulo x^8 + x^4 + x^3 + x^2 + 1.
+fn qrMul(x: number, y: number): number
+  let z = 0
+  let i = 7
+  while i >= 0
+    z = ((z << 1) ^ ((z >>> 7) * 0x11d)) & 255
+    z = z ^ (((y >>> i) & 1) * x)
+    i -= 1
+  return z
+
+// The Reed–Solomon divisor of a degree, and the remainder of data by it.
+fn qrDivisor(degree: number): number[]
+  let out: number[] = []
+  while out.length < degree - 1
+    out.push(0)
+  out.push(1)
+  let root = 1
+  for i in out
+    for j in out.map((_, k) => k)
+      out[j] = qrMul(out[j], root)
+      if j + 1 < degree
+        out[j] = out[j] ^ out[j + 1]
+    root = qrMul(root, 2)
+  return out
+
+fn qrRemainder(data: number[], divisor: number[]): number[]
+  let out = divisor.map(_ => 0)
+  for b in data
+    let factor = b ^ out[0]
+    out = [...out.slice(1), 0]
+    for i in out.map((_, k) => k)
+      out[i] = out[i] ^ qrMul(divisor[i], factor)
+  return out
+
+// The modules, being made: dark or light, and which are the patterns' (no mask on them).
+shape QrDraw
+  size: number
+  dark: bool[]
+  fixed: bool[]
+
+fn qrSet(d: QrDraw, x: number, y: number, dark: bool): QrDraw
+  let at = y * d.size + x
+  let dk = d.dark.slice()
+  let fx = d.fixed.slice()
+  dk[at] = dark
+  fx[at] = true
+  return {size: d.size, dark: dk, fixed: fx}
+
+fn qrAlignAt(ver: number): number[]
+  if ver == 1 return []
+  let count = Math.floor(ver / 7) + 2
+  let size = ver * 4 + 17
+  let step = Math.ceil((ver * 4 + 4) / (count * 2 - 2)) * 2
+  let out: number[] = [6]
+  let pos = size - 7
+  while out.length < count
+    out.splice(1, 0, pos)
+    pos -= step
+  return out
+
+fn qrBit(x: number, i: number): bool = ((x >>> i) & 1) != 0
+
+// The patterns: timing, the three finders, the alignments, the format bits (as for mask 0,
+// written again once the mask is chosen), the version bits.
+fn qrPatterns(ver: number): QrDraw
+  let size = ver * 4 + 17
+  let dark: bool[] = []
+  let fixed: bool[] = []
+  while dark.length < size * size
+    dark.push(false)
+    fixed.push(false)
+  let d: QrDraw = {size, dark, fixed}
+  for i in dark.map((_, k) => k).slice(0, size)
+    d = qrSet(d, 6, i, i % 2 == 0)
+    d = qrSet(d, i, 6, i % 2 == 0)
+  for c in [[3, 3], [size - 4, 3], [3, size - 4]]
+    for dy in [-4, -3, -2, -1, 0, 1, 2, 3, 4]
+      for dx in [-4, -3, -2, -1, 0, 1, 2, 3, 4]
+        let far = Math.max(Math.abs(dx), Math.abs(dy))
+        let x = c[0] + dx
+        let y = c[1] + dy
+        if x >= 0 && x < size && y >= 0 && y < size
+          d = qrSet(d, x, y, far != 2 && far != 4)
+  let at = qrAlignAt(ver)
+  let last = at.length - 1
+  for i in at.map((_, k) => k)
+    for j in at.map((_, k) => k)
+      if !((i == 0 && j == 0) || (i == 0 && j == last) || (i == last && j == 0))
+        for dy in [-2, -1, 0, 1, 2]
+          for dx in [-2, -1, 0, 1, 2]
+            d = qrSet(d, at[i] + dx, at[j] + dy, Math.max(Math.abs(dx), Math.abs(dy)) != 1)
+  d = qrFormat(d, 0)
+  if ver >= 7
+    let rem = ver
+    for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+      rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25)
+    let bits = (ver << 12) | rem
+    for i in dark.map((_, k) => k).slice(0, 18)
+      let a = size - 11 + i % 3
+      let b = Math.floor(i / 3)
+      d = qrSet(d, a, b, qrBit(bits, i))
+      d = qrSet(d, b, a, qrBit(bits, i))
+  return d
+
+// The format bits for level M and a mask, in both places, and the one dark module.
+fn qrFormat(given: QrDraw, mask: number): QrDraw
+  let data = mask
+  let rem = data
+  for i in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    rem = (rem << 1) ^ ((rem >>> 9) * 0x537)
+  let bits = ((data << 10) | rem) ^ 0x5412
+  let size = given.size
+  let d = given
+  for i in [0, 1, 2, 3, 4, 5]
+    d = qrSet(d, 8, i, qrBit(bits, i))
+  d = qrSet(d, 8, 7, qrBit(bits, 6))
+  d = qrSet(d, 8, 8, qrBit(bits, 7))
+  d = qrSet(d, 7, 8, qrBit(bits, 8))
+  for i in [9, 10, 11, 12, 13, 14]
+    d = qrSet(d, 14 - i, 8, qrBit(bits, i))
+  for i in [0, 1, 2, 3, 4, 5, 6, 7]
+    d = qrSet(d, size - 1 - i, 8, qrBit(bits, i))
+  for i in [8, 9, 10, 11, 12, 13, 14]
+    d = qrSet(d, 8, size - 15 + i, qrBit(bits, i))
+  d = qrSet(d, 8, size - 8, true)
+  return d
+
+// The text's codewords, with their error correction, interleaved as the code has them.
+fn qrCodewords(data: bytes, ver: number): number[]
+  let bits: number[] = []
+  let put = (value: number, count: number) => bits.push(...[...Array(count).keys()].map(k => (value >>> (count - 1 - k)) & 1))
+  put(4, 4)
+  put(data.length, ver < 10 ? 8 : 16)
+  for b in data
+    put(b, 8)
+  let capacity = qrDataCodewords(ver) * 8
+  put(0, Math.min(4, capacity - bits.length))
+  put(0, (8 - bits.length % 8) % 8)
+  let words: number[] = []
+  let at = 0
+  while at < bits.length
+    let w = 0
+    for k in [0, 1, 2, 3, 4, 5, 6, 7]
+      w = (w << 1) | bits[at + k]
+    words.push(w)
+    at += 8
+  let pad = 0xec
+  while words.length < qrDataCodewords(ver)
+    words.push(pad)
+    pad = pad == 0xec ? 0x11 : 0xec
+  let count = qrBlocks(ver)
+  let ecc = qrEccPerBlock(ver)
+  let raw = Math.floor(qrRawModules(ver) / 8)
+  let short = count - raw % count
+  let shortLen = Math.floor(raw / count)
+  let divisor = qrDivisor(ecc)
+  let blocks: number[][] = []
+  let k = 0
+  for i in [...Array(count).keys()]
+    let len = shortLen - ecc + (i < short ? 0 : 1)
+    let dat = words.slice(k, k + len)
+    k += len
+    let tail = qrRemainder(dat, divisor)
+    if i < short
+      dat.push(0)
+    blocks.push([...dat, ...tail])
+  let out: number[] = []
+  for i in [...Array(blocks[0].length).keys()]
+    for j in [...Array(blocks.length).keys()]
+      if i != shortLen - ecc || j >= short
+        out.push(blocks[j][i])
+  return out
+
+fn qrMasked(mask: number, x: number, y: number): bool
+  if mask == 0 return (x + y) % 2 == 0
+  if mask == 1 return y % 2 == 0
+  if mask == 2 return x % 3 == 0
+  if mask == 3 return (x + y) % 3 == 0
+  if mask == 4 return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 == 0
+  if mask == 5 return (x * y) % 2 + (x * y) % 3 == 0
+  if mask == 6 return ((x * y) % 2 + (x * y) % 3) % 2 == 0
+  return ((x + y) % 2 + (x * y) % 3) % 2 == 0
+
+// The penalty of a grid (the four rules): what the mask with the least of it is chosen by.
+fn qrPenalty(size: number, dark: bool[]): number
+  let score = 0
+  let darkCount = dark.filter(v => v).length
+  for line in [0, 1]
+    for a in [...Array(size).keys()]
+      let run = 0
+      let prev = false
+      let seen: bool[] = []
+      for b in [...Array(size).keys()]
+        let v = line == 0 ? dark[a * size + b] : dark[b * size + a]
+        seen.push(v)
+        if b > 0 && v == prev
+          run += 1
+          if run == 5
+            score += 3
+          else if run > 5
+            score += 1
+        else
+          run = 1
+        prev = v
+      // A finder's look (1:1:3:1:1) with four light modules on a side.
+      let text = seen.map(v => v ? "1" : "0").join("")
+      let edged = `0000${text}0000`
+      for look in ["10111010000", "00001011101"]
+        let i = edged.indexOf(look)
+        while i >= 0
+          score += 40
+          i = edged.indexOf(look, i + 1)
+  for y in [...Array(size - 1).keys()]
+    for x in [...Array(size - 1).keys()]
+      let c = dark[y * size + x]
+      if c == dark[y * size + x + 1] && c == dark[(y + 1) * size + x] && c == dark[(y + 1) * size + x + 1]
+        score += 3
+  let total = size * size
+  let k = Math.ceil(Math.abs(darkCount * 20 - total * 10) / total) - 1
+  return score + Math.max(0, k) * 10
+
+// The modules of the QR code of `text`. Fails for text longer than version 10 holds.
+fn qrGrid(text: string): QrGrid
+  let data = bytes(text)
+  let ver = 1
+  while ver <= 10 && 4 + (ver < 10 ? 8 : 16) + data.length * 8 > qrDataCodewords(ver) * 8
+    ver += 1
+  if ver > 10 fail(`That is too long for a QR code here (${data.length} bytes; 213 at most).`)?
+  let base = qrPatterns(ver)
+  let words = qrCodewords(data, ver)
+  let size = base.size
+  let dark = base.dark.slice()
+  let i = 0
+  let right = size - 1
+  while right >= 1
+    if right == 6
+      right = 5
+    for vert in [...Array(size).keys()]
+      for j in [0, 1]
+        let x = right - j
+        let upward = ((right + 1) & 2) == 0
+        let y = upward ? size - 1 - vert : vert
+        if !base.fixed[y * size + x] && i < words.length * 8
+          dark[y * size + x] = ((words[i >>> 3] >>> (7 - (i & 7))) & 1) == 1
+          i += 1
+    right -= 2
+  let best: QrGrid = {size, dark}
+  let least = -1
+  for mask in [0, 1, 2, 3, 4, 5, 6, 7]
+    let masked = dark.map((v, at) => base.fixed[at] ? v : (v != qrMasked(mask, at % size, Math.floor(at / size))))
+    let shown = qrFormat({size, dark: masked, fixed: base.fixed}, mask)
+    let p = qrPenalty(size, shown.dark)
+    if least < 0 || p < least
+      least = p
+      best = {size, dark: shown.dark}
+  return best
+
+// An SVG of the code: `scale` pixels a module, a quiet zone of four modules round it.
+fn qrSvg(text: string, scale: number): string
+  let g = qrGrid(text)?
+  let side = (g.size + 8) * scale
+  let parts: string[] = []
+  for at in [...Array(g.dark.length).keys()]
+    if g.dark[at]
+      parts.push(`M${(at % g.size + 4) * scale} ${(Math.floor(at / g.size) + 4) * scale}h${scale}v${scale}h-${scale}z`)
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${side}" height="${side}" viewBox="0 0 ${side} ${side}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path fill="#000" d="${parts.join("")}"/></svg>`
+
+// The same, as an address an `image` shows.
+fn qrUrl(text: string): string = `data:image/svg+xml;base64,${bytes(qrSvg(text, 4)?).base64()}`
+
+// A QR code for a person to read with their phone (an authenticator app's otpauth:// address).
+component TotpQr(uri: string, size: number?)
+  image (qrUrl(uri) else "") width=(size ?? 200) height=(size ?? 200) alt="A QR code for the authenticator app"

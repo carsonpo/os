@@ -1,0 +1,77 @@
+// Link shares (docs/PROTOCOL.md §8.6). A link is `{origin}/#l1.{hour}.{b32(s)}`; the secret is
+// only ever in the fragment, which browsers do not send to servers. Shares to a person (by their
+// handle's vault keys) are not built yet (PLAN.md §24.5.9).
+
+shape ShareRef
+  path: string
+  locator: bytes
+  token: bytes
+
+fn shareRef(s: bytes, hour: number, i: number): ShareRef
+  let l = vaultLocate(vaultShareLoc(s)?, vaultLabelShare(i))?
+  return {path: `e/${hour}/${l.name}`, locator: l.locator, token: l.token}
+
+// Writes the envelope: head (0x11) at 0, data (0x12) at 1..n. Gives n.
+fn shareWrite(st: VaultStore, s: bytes, hour: number, item: json, burn: bool): number
+  let enc = vaultShareEnc(s)?
+  let raw = zip.deflate(bytes(JSON.stringify(item)))?
+  let chunks = vaultChunksOf(raw, 1)
+  let head = bytes(JSON.stringify({v: 1, n: chunks.length, len: raw.length, exp: hour, burn, from: none}))
+  let r0 = shareRef(s, hour, 0)?
+  if !storePutBlock(st, r0.path, vaultSealBlock(enc, r0.locator, 17, head, none)?)? fail("share locator collision")?
+  for c, i in chunks
+    let r = shareRef(s, hour, i + 1)?
+    if !storePutBlock(st, r.path, vaultSealBlock(enc, r.locator, 18, c, none)?)? fail("share locator collision")?
+  return chunks.length
+
+shape ShareRead
+  meta: json
+  item: json
+
+// Reads an envelope. Fails with words a person can read.
+fn shareRead(st: VaultStore, s: bytes, hour: number): ShareRead
+  let enc = vaultShareEnc(s)?
+  let h = shareRef(s, hour, 0)?
+  let hb = storeGetBlock(st, h.path)?
+  if hb == none fail("This share has expired or was revoked.")?
+  let ho = vaultOpenBlock(enc, h.locator, hb ?? bytes.new(0)) else err => {kind: -1, payload: bytes.new(0)}
+  if ho.kind != 17 fail("This share link is invalid.")?
+  let meta: json = JSON.parse(ho.payload.text())
+  if meta.exp != hour fail("This share link is invalid.")?
+  let pieces: bytes[] = []
+  for i in [...Array(Number(meta.n)).keys()]
+    let r = shareRef(s, hour, i + 1)?
+    let b = storeGetBlock(st, r.path)?
+    let o = vaultOpenBlock(enc, r.locator, b ?? bytes.new(0)) else err => {kind: -1, payload: bytes.new(0)}
+    if o.kind != 18 fail("This share is damaged.")?
+    pieces.push(o.payload)
+  let raw = cat(pieces)
+  if raw.length != meta.len fail("This share is damaged.")?
+  // (A shared item opened: meant to be shown to whoever holds the link, said so to H460.)
+  return crypto.reveal({meta, item: JSON.parse(zip.inflate(raw)?.text())})
+
+// Deletes every block of a share; tries them all, and fails if any could not be deleted
+// (one already gone counts as deleted). A revoke is complete only when all are gone.
+fn shareDelete(st: VaultStore, s: bytes, hour: number, n: number): number
+  let failed = 0
+  for i in [...Array(n + 1).keys()]
+    let r = shareRef(s, hour, i)?
+    let ok = storeDelBlock(st, r.path, r.token) else err => none
+    if ok == none failed += 1
+  if failed > 0 fail(`${failed} of ${n + 1} parts of the share couldn't be deleted from the server. Try again.`)?
+  return n + 1
+
+fn shareLink(origin: string, hour: number, s: bytes): string = `${origin}/#l1.${hour}.${b32(s)}`
+
+shape ShareLinkParts
+  hour: number
+  s: bytes
+
+// "l1.{hour}.{b32(s)}", from a fragment.
+fn shareParse(fragment: string): ShareLinkParts
+  let parts = fragment.split(".")
+  if parts.length != 3 || parts[0] != "l1" fail("This share link is invalid.")?
+  let hour = Number(parts[1])
+  let s = unb32(parts[2]) else bytes.new(0)
+  if !(hour > 0) || s.length != 32 fail("This share link is invalid.")?
+  return {hour, s}

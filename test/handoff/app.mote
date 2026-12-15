@@ -1,0 +1,102 @@
+// A throwaway app for testing the hand-off of an app's key (PROTOCOL §4.4) and an app's first
+// sign-in (PLAN.md §4.5). It plays "mail" or "chat" (APP_NAME), at its own origin, as the real
+// apps will: it asks id.os.software for its key, takes the answer out of the address, opens it,
+// and has its own back end redeem the token with the identity back end.
+//   APP_NAME=mail ID_BACKEND=http://localhost:4878 mote dev test/handoff/app.mote --port 4883
+//   APP_NAME=chat ID_BACKEND=http://localhost:4878 mote dev test/handoff/app.mote --port 4873
+// (Under `mote dev`, the two back ends share Mote's fixed MOTE_PEER_SECRET.)
+app "Handoff test" routes=paths policy=strict
+
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+
+shape Redeemed
+  account: string
+  address: string
+  keyring: bytes
+
+shape Config
+  app: string
+  idOrigin: string
+
+extern server fn redeem(token: bytes, app: string, appPk: bytes): Redeemed at env("ID_BACKEND")
+
+// This app's own accounts, one for each OS account that has signed in here.
+model Member
+  account: string key
+  user: string
+  address: string
+
+server fn config(): Config requires anyone
+  return {app: env("APP_NAME"), idOrigin: env("ID_ORIGIN") == "" ? "http://localhost:4877" : env("ID_ORIGIN")}
+
+// The first sign-in on a device: the token, redeemed; this app's account for that OS account.
+server fn signInWith(token: bytes, appPk: bytes): string requires anyone limit 20 per minute by ip
+  let r = redeem(token, env("APP_NAME"), appPk)?
+  let found = Member.get(r.account)?
+  let user = found?.user ?? ""
+  if found == none
+    user = auth.create()?.id
+    Member.add({account: r.account, user, address: r.address})?
+  auth.signInAs(user, {second: true})?
+  return r.address
+
+// For the test only: the same token, redeemed a second time.
+server fn redeemAgain(token: bytes, appPk: bytes): string requires anyone
+  return redeem(token, env("APP_NAME"), appPk)?.address
+
+
+state cfg: json = none
+state said = ""
+state keyPrint = ""
+state lastToken = ""
+state lastPk = ""
+state again = ""
+
+task load
+  cfg = config()?
+
+// Arriving back: the answer is taken out of the address first, then opened with the one-time key
+// kept in IndexedDB for the round trip (and deleted now, whatever happens).
+task arrive
+  let f = route.takeFragment()
+  if !f.startsWith("take1.") return
+  let c = config()?
+  let kept: json = db.get("grant") else none
+  db.del("grant") else false
+  if kept == none
+    said = "no grant was asked for here"
+    return
+  let sk = bytes.base64url(`${kept.sk}`)?
+  let opened = osidGrantOpen(f, c.app, sk, route.origin, `${kept.state}`)?
+  if opened == none
+    said = "the answer did not open"
+    return
+  keyPrint = sha([opened?.akApp ?? bytes.new(0)])?.slice(0, 8).hex()
+  lastToken = (opened?.token ?? bytes.new(0)).base64url()
+  lastPk = `${kept.pk}`
+  let address = signInWith(opened?.token ?? bytes.new(0), bytes.base64url(lastPk)?) else err => `refused: ${err}`
+  said = `signed in as ${address}`
+
+action start
+  let c = config()?
+  let pair = crypto.x25519.keyPair()?
+  let st = b32(crypto.randomBytes(5))
+  // (The one-time private key is kept in IndexedDB for the round trip to the identity app and
+  // deleted on the way back: meant, so said to Mote's key-bytes check.)
+  db.set("grant", {sk: crypto.reveal(pair.private).base64url(), pk: pair.public.base64url(), state: st})?
+  go(`${c.idOrigin}/#${osidGrantRequest(c.app, pair.public, st)?}`)
+
+action tryAgain
+  again = redeemAgain(bytes.base64url(lastToken)?, bytes.base64url(lastPk)?) else err => `refused: ${err.kind}`
+
+column gap=10 padding=24
+  text `app: ${cfg?.app ?? ""}` id="app"
+  button "Sign in with OS" press=start
+  text said id="said"
+  text keyPrint id="key"
+  button "Redeem again" press=tryAgain
+  text again id="again"
+  text `${failure(start) ?? ""}` id="failure"

@@ -1,0 +1,50 @@
+// chat.os.software: AI chat (PLAN.md §24.5.7). It opens with the OS account; the person's own
+// OpenRouter key stays on their devices and the page talks to OpenRouter itself; conversations are
+// one journal of the account's, sealed under AK_chat. Run: sh test/dev/up.sh id chat
+app "Chat" "Chat with any model" accent=#7c3aed routes=paths policy=strict update=ask connect="https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://id.os.software http://localhost:4877 http://localhost:4889"
+
+use "pkg:ui/ui.mote"
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/journal.mote"
+use "pkg:crypto/device.mote"
+use "pkg:session/keep.mote"
+use "pkg:session/relay.mote"
+use "pkg:session/member.mote"
+use "pkg:session/appsignin.mote"
+use "pkg:session/integrations.mote"
+use "pkg:openrouter/pricing.mote"
+use "pkg:openrouter/explorer.mote"
+use "pkg:journal/store.mote"
+use "pkg:journal/follow.mote"
+use "./back.mote"
+use "./session.mote"
+use "./fold.mote"
+use "./talk.mote"
+use "./screens.mote"
+use "./tests.mote"
+
+// A new version, when one waits (packages/ui).
+UpdateBar
+
+route "/c/:id"
+  if unlocked()
+    Chats
+  else
+    Door
+route "/c"
+  if unlocked()
+    Chats
+  else
+    Door
+route "/settings"
+  if unlocked()
+    Settings
+  else
+    Door
+route "*"
+  if unlocked()
+    Chats
+  else
+    Door

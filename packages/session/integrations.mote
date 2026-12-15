@@ -1,0 +1,54 @@
+// Per-app consumer of encrypted global API keys & shared preferences from id.os.software.
+// Decrypts the app's scoped projection under HKDF(AK_app, "osid/v1", "integrations") in memory
+// and caches the ciphertext locally for offline boot. Zero plaintext ever reaches OS servers.
+//
+// Expects the app to use `pkg:session/member.mote` (which provides `myAppSecrets`) and define:
+//   appName(): string
+
+state sharedSecretsRev = 0
+state sharedOpenRouterKey = ""
+state sharedFirecrawlKey = ""
+state sharedExaKey = ""
+state sharedAaKey = ""
+state sharedOrConfig: json = {}
+state sharedCustomSecrets: json[] = []
+state sharedSecretsLoaded = false
+
+action loadSharedSecrets(ak: bytes, account: string)
+  let row = myAppSecrets() else err => none
+  let sealed: bytes? = row?.ct
+  if sealed != none
+    db.set(`shared-secrets:${appName()}`, crypto.reveal({rev: row?.rev ?? 0, ct: (sealed ?? bytes.new(0)).base64url()})) else false
+    sharedSecretsRev = row?.rev ?? 0
+  else
+    let cached: json = db.get(`shared-secrets:${appName()}`) else none
+    if cached != none
+      sealed = bytes.base64url(`${cached.ct}`) else none
+      sharedSecretsRev = Number(cached.rev ?? 0)
+  if sealed == none
+    sharedSecretsLoaded = true
+    return
+  let doc = osidIntAppOpen(ak, appName(), account, sealed ?? bytes.new(0)) else err => none
+  if doc == none
+    sharedSecretsLoaded = true
+    return
+  let keys = doc.keys ?? {}
+  sharedOpenRouterKey = `${keys.openrouter?.key ?? ""}`
+  sharedFirecrawlKey = `${keys.firecrawl?.key ?? ""}`
+  sharedExaKey = `${keys.exa?.key ?? ""}`
+  sharedAaKey = `${keys.artificial_analysis?.key ?? ""}`
+  sharedOrConfig = doc.openrouterConfig ?? {}
+  sharedCustomSecrets = doc.custom ?? []
+  if doc.prefs?.keptLimitMs != none
+    keepSetLimit(Number(doc.prefs.keptLimitMs))
+  sharedSecretsLoaded = true
+
+action clearSharedSecrets
+  sharedSecretsRev = 0
+  sharedOpenRouterKey = ""
+  sharedFirecrawlKey = ""
+  sharedExaKey = ""
+  sharedAaKey = ""
+  sharedOrConfig = {}
+  sharedCustomSecrets = []
+  sharedSecretsLoaded = false

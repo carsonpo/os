@@ -1,0 +1,105 @@
+// Journals (docs/PROTOCOL.md §7.1): a mailbox's or a conversation's state as an append-only run
+// of entries, each sealed under the journal's key and naming the hash of the one before, each
+// made once at its number. Pure fns; checked against test/vectors/osid-v1.json.
+
+shape OsEntry
+  n: number
+  prev: string
+  at: number
+  device: string
+  ops: json[]
+
+// What a device remembers of a journal: the highest entry it has checked, and that entry's hash.
+shape OsJournalMark
+  n: number
+  hash: string
+
+fn osStoredHash(stored: bytes): string = b64u(sha([stored])?)
+
+fn osJournalMarkOf(n: number, stored: bytes): OsJournalMark = {n, hash: osStoredHash(stored)?}
+
+// Entry n, sealed: `prevStored` is entry n − 1's stored bytes (none for entry 1). `nonce`: vectors
+// only. An entry's plaintext is at most 65532 bytes; a writer with more ops writes more entries.
+fn osEntrySeal(jkey: bytes, journal: bytes, n: number, prevStored: bytes?, at: number, device: string, ops: json[], nonce: bytes?): bytes
+  if n < 1 || Math.floor(n) != n fail("an entry's number is a whole number from 1", {kind: "journal"})?
+  if (n == 1) != (prevStored == none) fail("entry 1 names no entry before it; every later one does", {kind: "journal"})?
+  let value = {v: 1, n, prev: n == 1 ? "" : osStoredHash(prevStored ?? bytes.new(0))?, at, device, ops}
+  return osSealSmall(jkey, "j", osEntryId(journal, n)?, bytes(JSON.stringify(value)), nonce)?
+
+fn journalNo(why: string): bool
+  fail(why, {kind: "journal"})?
+  return false
+
+// Entry n opened and checked: that it opens under this journal's key at this number, and names
+// the entry before it. Fails, kind "journal", with what did not hold.
+fn osEntryOpen(jkey: bytes, journal: bytes, n: number, stored: bytes, prevStored: bytes?): OsEntry
+  let plain = osOpenSmall(jkey, "j", journal.length == 16 ? osEntryId(journal, n)? : bytes.new(16), stored)?
+  if plain == none journalNo(`entry ${n} does not open as entry ${n} of this journal`)?
+  let e: json = JSON.parse(plain?.text() ?? "{}") else none
+  if e == none || e.v != 1 || Number(e.n) != n journalNo(`entry ${n} is not entry ${n}`)?
+  let want = n == 1 ? "" : (prevStored == none ? "?" : osStoredHash(prevStored ?? bytes.new(0))?)
+  if `${e.prev}` != want journalNo(`entry ${n} does not name the entry before it`)?
+  if !Array.isArray(e.ops) journalNo(`entry ${n} has no ops`)?
+  return {n, prev: `${e.prev}`, at: Number(e.at), device: `${e.device}`, ops: e.ops}
+
+// A run of entries from `from`, as the store gave them, checked: each opens at its number and
+// names the one before (so one dropped, reordered or given twice is caught), and none of it goes
+// behind what this device has seen (`mark`): a journal that ends before the mark, or whose entry
+// at the mark is not the one seen, is a rollback (kind "rollback"). `before` is entry from − 1's
+// stored bytes, none when `from` is 1.
+fn osJournalCheck(jkey: bytes, journal: bytes, from: number, stored: bytes[], before: bytes?, mark: OsJournalMark?): OsEntry[]
+  if mark != none
+    let m: OsJournalMark = mark ?? {n: 0, hash: ""}
+    let last = from + stored.length - 1
+    if last < m.n fail(`the journal ends at ${last}, before entry ${m.n}, which this device has seen`, {kind: "rollback"})?
+    if m.n >= from && osStoredHash(stored[m.n - from])? != m.hash fail(`entry ${m.n} is not the one this device saw`, {kind: "rollback"})?
+    if m.n == from - 1 && before != none && osStoredHash(before ?? bytes.new(0))? != m.hash fail(`entry ${m.n} is not the one this device saw`, {kind: "rollback"})?
+  let out: OsEntry[] = []
+  let prev = before
+  for s, i in stored
+    out.push(osEntryOpen(jkey, journal, from + i, s, prev)?)
+    prev = s
+  return out
+
+// Two entries' order when their ops are merged: by `at`, then by `device` as text.
+fn osEntryBefore(a: OsEntry, b: OsEntry): bool = a.at < b.at || (a.at == b.at && a.device < b.device)
+
+// ── Checkpoints ───────────────────────────────────────────────────────────────────────────
+
+shape OsCheckpointPart
+  part: string
+  id: string
+  hash: string
+  stored: bytes
+
+// One part of a checkpoint (for a mailbox, one month of it): the folded state, as a large object
+// under the journal's key, and what the entry that names it says of it.
+fn osCheckpointId(journal: bytes, upTo: number, part: string): bytes = sha([bytes("os/v1/ckpt"), journal, u64be(upTo)?, bytes(part)])?.slice(0, 16)
+
+fn osCheckpointSeal(jkey: bytes, journal: bytes, upTo: number, part: string, state: json, nonces: bytes[]?): OsCheckpointPart
+  let id = osCheckpointId(journal, upTo, part)?
+  let stored = osSealLarge(jkey, "ckpt", id, bytes(JSON.stringify(state)), none, nonces)?
+  return {part, id: b32(id), hash: osStoredHash(stored)?, stored}
+
+// The op an entry carries to name a checkpoint's parts.
+fn osCheckpointOp(upTo: number, parts: OsCheckpointPart[]): json = {op: "ckpt", upTo, parts: parts.map(p => ({part: p.part, id: p.id, hash: p.hash}))}
+
+// A part opened: its bytes must be the ones the entry named, and open as that part.
+fn osCheckpointOpen(jkey: bytes, journal: bytes, upTo: number, named: json, stored: bytes): json
+  if osStoredHash(stored)? != `${named.hash}` journalNo(`checkpoint part ${named.part} is not the one the journal names`)?
+  let plain = osOpenLarge(jkey, "ckpt", osCheckpointId(journal, upTo, `${named.part}`)?, stored)?
+  if plain == none journalNo(`checkpoint part ${named.part} does not open`)?
+  return JSON.parse(plain?.text() ?? "null")
+
+// The id of a mailbox's journal, from the mailbox's id (PROTOCOL §7.2).
+fn osMailboxJournalId(mailbox: bytes): bytes
+  if mailbox.length != 16 fail("a mailbox id is 16 bytes")?
+  return sha([bytes("os/v1/mailbox"), mailbox])?.slice(0, 16)
+
+// The id of a journal an app names for an account (PROTOCOL §7.1): chat's is named "chat".
+fn osNamedJournalId(app: string, account: bytes, name: string): bytes
+  if account.length != 16 fail("an account id is 16 bytes")?
+  return sha([bytes("os/v1/journal"), bytes(app), bytes.new(1), account, bytes.new(1), bytes(name)])?.slice(0, 16)
+
+// A mailbox's journal key, from its mailbox key MBK.
+fn osMailboxJournalKey(mbk: bytes, mailbox: bytes): bytes = osJournalKey(mbk, osMailboxJournalId(mailbox)?)?

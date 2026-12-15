@@ -1,0 +1,25 @@
+# id.os.software: the OS account (apps/id). Installed as /etc/systemd/system/os-id.service; built
+# by ops/deploy.sh id. Its secrets are in /etc/os/id.env (root only): FAKE_SECRET, OPERATOR_SEED,
+# MOTE_PEER_SECRET.
+[Unit]
+Description=OS identity (id.os.software)
+After=network.target
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/id/current
+ExecStart=/usr/local/bin/bun server/main.js --port 4900
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/id.env
+Environment=MOTE_DATA=/srv/os/id/data
+Environment=MOTE_PROXY=1
+Environment=ID_RP_ID=os.software
+Environment=ID_ORIGINS=https://id.os.software
+Environment=SIGNUP_POW_BITS=20
+
+[Install]
+WantedBy=multi-user.target

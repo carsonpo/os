@@ -1,0 +1,107 @@
+// Conversations (PLAN.md §7.5): messages grouped on the device, as other mail programs group them.
+// Two messages are in one conversation when one names the other (Message-ID, In-Reply-To,
+// References), or, failing that, when they have the same subject (without "Re:" and the like) and
+// someone other than this mailbox wrote or received both: a reply to mail sent through a service
+// that gives it a Message-ID of its own names an id this mailbox never saw.
+//
+// A conversation's id is its first message's id. It is in a folder while any of its messages is.
+
+fn normSubject(s: string): string
+  let t = s.trim().toLowerCase()
+  let more = true
+  while more
+    more = false
+    for p in ["re:", "fwd:", "fw:", "aw:", "sv:", "vs:", "re :", "fwd :"]
+      if t.startsWith(p)
+        t = t.slice(p.length).trim()
+        more = true
+  return t.split(" ").filter(w => w != "").join(" ")
+
+fn idKey(x: string): string = x.trim().replaceAll("<", "").replaceAll(">", "").toLowerCase()
+
+// The root of a key in the forest (no path shortening: the forest is rebuilt from the mailbox).
+fn rootOf(parent: json, k: string): string
+  let r = k
+  while parent[r] != none && parent[r] != r
+    r = `${parent[r]}`
+  return r
+
+// Every message's conversation, and each conversation's messages, oldest first.
+fn threadIndex(state: json, me: string): json
+  if state == none return {of: {}, members: {}}
+  let parent: json = {}
+  let msgs = Object.values(state.msgs ?? {}).filter(m => m != none)
+  for m in msgs
+    let node = `m:${m.id}`
+    let keys: string[] = []
+    let env = m.env ?? {}
+    for x in [`${env.msgid ?? ""}`, `${env.inReplyTo ?? ""}`, ...(env.refs ?? []).map(r => `${r}`)]
+      if idKey(x) != ""
+        keys.push(`i:${idKey(x)}`)
+    let subj = normSubject(`${env.subject ?? ""}`)
+    if subj.length >= 3
+      let people = [`${env.from?.addr ?? ""}`, ...(env.to ?? []).map(t => `${t.addr}`), ...(env.cc ?? []).map(t => `${t.addr}`)].map(a => a.toLowerCase()).filter(a => a != "" && a != me)
+      for p in people
+        keys.push(`s:${subj}|${p}`)
+    for k in keys
+      let a = rootOf(parent, node)
+      let b = rootOf(parent, k)
+      if parent[b] == none
+        parent[b] = b
+      if a != b
+        parent[a] = b
+  let groups: json = {}
+  for m in msgs
+    let r = rootOf(parent, `m:${m.id}`)
+    groups[r] = [...(groups[r] ?? []), m]
+  let of: json = {}
+  let members: json = {}
+  for r in Object.keys(groups)
+    let list = (groups[r] ?? []).sort((a, b) => newestFirst(b, a))
+    let tid = `${list[0].id}`
+    members[tid] = list.map(m => `${m.id}`)
+    for m in list
+      of[`${m.id}`] = tid
+  return {of, members}
+
+derive threads = threadIndex(folded, mAddress.toLowerCase())
+
+fn threadOf(id: string): string = `${threads.of[id] ?? id}`
+
+// A conversation's messages, oldest first.
+fn threadMsgs(tid: string): json[] = (threads.members[tid] ?? [tid]).map(id => msgOf(`${id}`)).filter(m => m != none)
+
+// A conversation as a row of a list: shown by its newest message in `where` (a folder, or "" for
+// any), with who is in it, how many, and whether any is unread or starred.
+fn threadRow(tid: string, where: string): json
+  let all = threadMsgs(tid)
+  let here = where == "" ? all : all.filter(m => m.folder == where)
+  let latest = (here.length > 0 ? here : all)[(here.length > 0 ? here : all).length - 1]
+  let names: string[] = []
+  for m in all
+    let n = `${m.env?.from?.addr ?? ""}`.toLowerCase() == mAddress.toLowerCase() ? "me" : fromName(m).split(" ")[0]
+    if !names.includes(n)
+      names.push(n)
+  return {id: tid, latest, count: all.length, unread: all.some(m => m.flags?.read != true), starred: all.some(m => m.flags?.starred == true), attach: all.some(m => (m.env?.attach ?? []).length > 0), names}
+
+// The conversations with a message in a folder, newest first.
+fn threadsIn(where: string): json[]
+  let seen: json = {}
+  let rows: json[] = []
+  for m in inFolder(folded, where)
+    let tid = threadOf(`${m.id}`)
+    if seen[tid] != true
+      seen[tid] = true
+      rows.push(threadRow(tid, where))
+  return rows
+
+// The rows for a set of messages (search, Starred): one per conversation, in the order given.
+fn threadsOfMsgs(ms: json[]): json[]
+  let seen: json = {}
+  let rows: json[] = []
+  for m in ms
+    let tid = threadOf(`${m.id}`)
+    if seen[tid] != true
+      seen[tid] = true
+      rows.push(threadRow(tid, ""))
+  return rows

@@ -1,0 +1,34 @@
+// Chat's back end (PLAN.md §24.5.7): who is signed in (packages/session/member.mote), the account's
+// conversations journal (packages/journal/store.mote), and, if the person asks for it, their
+// OpenRouter key sealed under their chat key so their other devices can have it. It never sees a
+// prompt, an answer or a key: the page talks to OpenRouter itself.
+//
+// Settings: ID_BACKEND (the identity back end), MOTE_PEER_SECRET (shared with it).
+
+fn memberApp(): string = "chat"
+
+// The one journal of an account's chat (PROTOCOL §7.1): its conversations and messages.
+fn chatJournalOf(account: string): string = b32(osNamedJournalId("chat", unb32(account)?, "chat")?)
+
+fn journalOwner(journal: string): bool = chatJournalOf(me()?.account)? == journal
+
+// The model API's key, for the account's other devices: sealed in the page under
+// osUnder(AK_chat, "secret", account); here only as bytes it cannot open.
+model SyncedKey
+  account: string key
+  sealed: bytes
+
+server fn syncedKey(): bytes? requires signedIn
+  let row = SyncedKey.get(me()?.account)?
+  return row?.sealed
+
+server fn syncedKeyPut(sealed: bytes): bool requires signedIn limit 30 per hour
+  if sealed.length < 29 || sealed.length > 1024 fail("That is not a sealed key.", {kind: "invalid"})?
+  let account = me()?.account
+  SyncedKey.del(account)?
+  SyncedKey.add({account, sealed})?
+  return true
+
+server fn syncedKeyDrop(): bool requires signedIn
+  SyncedKey.del(me()?.account)?
+  return true

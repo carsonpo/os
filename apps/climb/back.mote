@@ -1,0 +1,143 @@
+// climb.os.software back end (NEXT_UP_PLAN §7):
+// Member auth (pkg:session/member.mote), encrypted climbs/ledger journal (pkg:journal/store.mote),
+// and the E2EE os-daemon relay (PROTOCOL §9). Zero plaintext secrets, code, or metrics on server.
+
+fn memberApp(): string = "climb"
+
+fn climbJournalOf(account: string): string = b32(osNamedJournalId("climb", unb32(account)?, "climb")?)
+fn journalOwner(journal: string): bool = climbJournalOf(me()?.account)? == journal
+
+model ClimbPair
+  id: string key
+  body: string
+  until: time
+  index until
+
+model ClimbDaemon
+  id: string key
+  account: string
+  name: string
+  signPk: string
+  xPk: string
+  record: bytes
+  seen: time = now
+  index account
+
+model ClimbFrame
+  id: string key
+  daemon: string
+  account: string
+  dir: string
+  ct: bytes
+  at: time = now
+  index daemon, dir, at
+
+shape ClimbDaemonSeen
+  id: string
+  name: string
+  signPk: string
+  xPk: string
+  seen: time
+
+server fn climbPairPut(id: string, body: string): bool requires anyone limit 30 per minute by ip
+  if id.length < 16 || id.length > 64 || body.length < 10 || body.length > 4096 fail("Invalid pairing record.", {kind: "invalid"})?
+  if ClimbPair.get(id)? != none fail("Pairing id already exists.", {kind: "taken"})?
+  ClimbPair.add({id, body, until: now() + 600000})?
+  return true
+
+server fn climbPairGet(id: string): string? requires signedIn limit 30 per minute
+  let row = ClimbPair.get(id)?
+  if row == none || (row?.until ?? 0) < now() return none
+  return row?.body
+
+server fn climbDaemonLink(id: string, name: string, signPk: string, xPk: string, record: bytes): bool requires signedIn limit 20 per hour
+  let m = me()?
+  if id.length < 12 || name.trim() == "" || record.length < 16 fail("Malformed daemon record.", {kind: "invalid"})?
+  let clean = name.trim().slice(0, 60)
+  let ex = ClimbDaemon.get(id)?
+  if ex != none && ex?.account != m.account fail("That daemon belongs to another account.", {kind: "refused"})?
+  if ex == none
+    ClimbDaemon.add({id, account: m.account, name: clean, signPk, xPk, record, seen: now()})?
+  else
+    ClimbDaemon.set(id, {name: clean, signPk, xPk, record, seen: now()})?
+  return true
+
+server live fn myClimbDaemons(): ClimbDaemonSeen[] requires signedIn
+  let m = me()?
+  return ClimbDaemon.find({account: m.account}, {order: "seen desc"})?.map(d => ({id: d.id, name: d.name, signPk: d.signPk, xPk: d.xPk, seen: d.seen}))
+
+server fn climbFrameSend(daemonId: string, dir: string, ct: bytes): string requires signedIn limit 600 per minute
+  let m = me()?
+  let d = ClimbDaemon.get(daemonId)?
+  if d == none || d?.account != m.account fail("Not your daemon.", {kind: "refused"})?
+  if (dir != "c2d" && dir != "d2c") || ct.length < 28 || ct.length > 524288 fail("Invalid frame.", {kind: "invalid"})?
+  let fid = b32(crypto.randomBytes(12))
+  ClimbFrame.add({id: fid, daemon: daemonId, account: m.account, dir, ct, at: now()})?
+  ClimbDaemon.set(daemonId, {seen: now()})?
+  return fid
+
+server fn climbFramePoll(daemonId: string, dir: string): bytes[] requires signedIn limit 600 per minute
+  let m = me()?
+  let d = ClimbDaemon.get(daemonId)?
+  if d == none || d?.account != m.account fail("Not your daemon.", {kind: "refused"})?
+  let rows = ClimbFrame.find({daemon: daemonId, dir}, {order: "at", limit: 50})?
+  for r in rows
+    ClimbFrame.del(r.id) else 0
+  return rows.map(r => r.ct)
+
+server every 600000
+  ClimbPair.del({until: before(now())})?
+  ClimbFrame.del({at: before(now() - 3600000)})?
+
+// ── Signed HTTP Relay Endpoints for `os-daemon` CLI ──────────────────────────────────────
+
+fn verifyClimbDaemonReq(daemonId: string, msg: string, ts: number, sigB64u: string): ClimbDaemon?
+  if Math.abs(now() - ts) > 60000 return none
+  let d = ClimbDaemon.get(daemonId) else none
+  if d == none return none
+  let pk = bytes.base64url(d?.signPk ?? "") else bytes.new(0)
+  let sig = bytes.base64url(sigB64u) else bytes.new(0)
+  if pk.length != 32 || sig.length != 64 return none
+  let ok = crypto.ed25519.verify(pk, bytes(msg), sig) else false
+  return ok ? d : none
+
+server route POST "/v1/daemon/pair"(req) requires anyone limit 30 per minute by ip
+  let j: json = req.json() else {}
+  let id = `${j.id ?? ""}`
+  let body = `${j.body ?? ""}`
+  if id.length < 16 || id.length > 64 || body.length < 10 || body.length > 4096
+    return {status: 400, json: {error: "Invalid pairing record."}}
+  if (ClimbPair.get(id) else none) != none
+    return {status: 409, json: {error: "Pairing id already exists."}}
+  let saved = ClimbPair.add({id, body, until: now() + 600000}) else none
+  if saved == none return {status: 500, json: {error: "Store error."}}
+  return {status: 200, json: {ok: true}}
+
+server route POST "/v1/daemon/send"(req) requires anyone limit 600 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let ctB64u = `${j.ctB64u ?? ""}`
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-send|${daemonId}|${ts}|${ctB64u}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let ct = bytes.base64url(ctB64u) else bytes.new(0)
+  if ct.length < 28 || ct.length > 524288 return {status: 400, json: {error: "Invalid frame size."}}
+  let fid = b32(crypto.randomBytes(12))
+  let saved = ClimbFrame.add({id: fid, daemon: daemonId, account: d?.account ?? "", dir: "d2c", ct, at: now()}) else none
+  if saved == none return {status: 500, json: {error: "Store error."}}
+  ClimbDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {ok: true, id: fid}}
+
+server route POST "/v1/daemon/poll"(req) requires anyone limit 600 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-poll|${daemonId}|${ts}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let rows = ClimbFrame.find({daemon: daemonId, dir: "c2d"}, {order: "at", limit: 50}) else []
+  for r in rows
+    ClimbFrame.del(r.id) else 0
+  ClimbDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {frames: rows.map(r => r.ct.base64url())}}

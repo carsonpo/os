@@ -1,0 +1,402 @@
+// climb.os.software Command Center screens (NEXT_UP_PLAN §7.4):
+// Glance in 5s -> Diagnose in 30s -> Steer in 1 sentence -> Approve/Merge with total confidence.
+// Responsive across Desktop (3-pane), Foldable/Tablet (2-pane), and Mobile (5-tab bottom bar).
+
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("play"), icon("pause"), icon("sparkles"), icon("trending-up"), icon("layers"), icon("cpu"), icon("book-open"), icon("git-merge"), icon("shield-alert"), icon("sliders-horizontal"), icon("send"), icon("wrench"), icon("check"), icon("x"), icon("chevron-left"), icon("link"), icon("folder"), icon("folder-plus"), icon("globe"), icon("upload"), icon("terminal"), icon("rotate-ccw"), icon("shield")]
+state glyphsNamed: string[] = glyphs()
+
+fn openClimbId(): string = route.path.startsWith("/c/") ? route.path.slice(3) : ""
+
+fn climbsAll(): json[] = Object.values(folded?.climbs ?? {}).filter(c => c != none).toSorted((a, b) => Number(b.at) - Number(a.at))
+fn climbOf(id: string): json = folded?.climbs == none ? none : folded.climbs[id]
+fn expsOf(cid: string): json[] = folded?.exps == none || folded.exps[cid] == none ? [] : Object.values(folded.exps[cid]).filter(x => x != none).toSorted((a, b) => Number(b.at) - Number(a.at))
+fn pointsOf(cid: string): json[] = folded?.points == none ? [] : (folded.points[cid] ?? [])
+fn nodesOf(cid: string): json[] = folded?.nodes == none || folded.nodes[cid] == none ? [] : Object.values(folded.nodes[cid]).filter(n => n != none)
+fn approvalsOf(cid: string): json[] = folded?.approvals == none || folded.approvals[cid] == none ? [] : Object.values(folded.approvals[cid]).filter(a => a != none && a.state == "pending")
+fn feedOf(cid: string): json[] = folded?.feed == none ? [] : (folded.feed[cid] ?? [])
+
+fn totalSpendOf(cid: string): {llm: number, compute: number}
+  let exps = expsOf(cid)
+  let llm = exps.reduce((s, e) => s + Number(e.llmUsd ?? 0), 0)
+  let compute = exps.reduce((s, e) => s + Number(e.computeUsd ?? 0), 0)
+  return {llm, compute}
+
+// ---- UI State ----
+state centerTab = "Chart"
+state boardFilter = "all"
+state selectedExp = ""
+state steerText = ""
+state atEnd = true
+state mobileTab = "Climb"
+state climbOrOpen = false
+state climbOrRole = "main"
+state proposeOpen = false
+state propTitle = ""
+state propLane = "kernels"
+state propHyp = ""
+state propPred = ""
+state clLinkOpen = false
+state clPairCode = ""
+state clPairName = ""
+state clLinkSaid = ""
+
+action linkClimbMachine
+  let code = clPairCode.trim().toLowerCase().replaceAll("-", "")
+  if code.length != 16
+    clLinkSaid = "Enter the 16-character pairing code printed by `os-daemon link` (e.g. abcd-efgh-ijkl-mnop)."
+    return
+  let rawSecret = unb32(code) else bytes.new(0)
+  if rawSecret.length != 10
+    clLinkSaid = "Pairing code must be 16 base32 characters (a-z, 2-7)."
+    return
+  let pairHash = sha([bytes("os/v1/daemon-pair"), rawSecret]) else bytes.new(0)
+  let pairId = pairHash.length >= 16 ? b32(pairHash.slice(0, 16)) : ""
+  let got = pairId != "" ? (climbPairGet(pairId) else none) : none
+  if got == none
+    clLinkSaid = "Pairing code not found or expired (codes expire after 10 minutes). Re-run `os-daemon link` on your hub or workstation."
+    return
+  let bundle: json = JSON.parse(got ?? "{}") else {}
+  let bid = `${bundle.id ?? ""}`
+  let bname = `${bundle.name ?? ""}`
+  let signPk = `${bundle.signPk ?? ""}`
+  let xPk = `${bundle.xPk ?? ""}`
+  let tag = `${bundle.tag ?? ""}`
+  let signRaw = bytes.base64url(signPk) else bytes.new(0)
+  let xRaw = bytes.base64url(xPk) else bytes.new(0)
+  let checkMac = crypto.hmac(rawSecret, cat([bytes("os/v1/daemon-pair"), signRaw, xRaw, bytes(bname)])) else bytes.new(0)
+  if bid == "" || signRaw.length != 32 || xRaw.length != 32 || checkMac.hex() != tag
+    clLinkSaid = "Pairing tag verification failed. Check the 16-character code and try again."
+    return
+  let label = clPairName.trim() == "" ? bname : clPairName.trim()
+  let rec = bytes(JSON.stringify({v: 1, id: bid, name: label, signPk, xPk, at: now()}))
+  let ok = climbDaemonLink(bid, label, signPk, xPk, rec) else err => false
+  if !ok
+    clLinkSaid = "Couldn't link machine. Try again."
+    return
+  clPairCode = ""
+  clPairName = ""
+  clLinkSaid = ""
+  clLinkOpen = false
+
+action toggleClimbState(c: json)
+  let next = `${c.state}` == "paused" ? "climbing" : "paused"
+  journalWrite([
+    {op: "climb.put", id: c.id, state: next},
+    {op: "feed.add", climbId: c.id, id: b32(crypto.randomBytes(6)), kind: "sys", text: next == "paused" ? "Climb paused by owner. Active gates finish; idle nodes will be reaped." : "Climb resumed by owner.", at: now()}
+  ])
+
+action sendSteer(p: {text: string, files: {id: string, name: string, type: string, url: string?, size: number?}[]})
+  let cid = openClimbId()
+  let text = p.text.trim()
+  if cid == "" || text == "" return
+  steerText = ""
+  let ops: json[] = [{op: "feed.add", climbId: cid, id: b32(crypto.randomBytes(6)), kind: "user", text, at: now()}]
+  if text.toLowerCase() == "pause"
+    ops.push({op: "climb.put", id: cid, state: "paused"})
+  else if text.toLowerCase().startsWith("idea:")
+    let eid = `E${String(expsOf(cid).length + 1).padStart(4, "0")}`
+    ops.push({op: "exp.put", climbId: cid, id: eid, title: text.slice(5).trim(), lane: "user-idea", hypothesis: text.slice(5).trim(), prediction: "Pending master sizing", state: "proposed", deltaPct: 0, llmUsd: 0, computeUsd: 0, at: now()})
+  journalWrite(ops)
+
+action addManualExperiment(cid: string)
+  if propTitle.trim() == "" return
+  let eid = `E${String(expsOf(cid).length + 1).padStart(4, "0")}`
+  journalWrite([
+    {op: "exp.put", climbId: cid, id: eid, title: propTitle.trim(), lane: propLane, hypothesis: propHyp.trim(), prediction: propPred.trim(), state: "queued", deltaPct: 0, llmUsd: 0, computeUsd: 0, at: now()},
+    {op: "feed.add", climbId: cid, id: b32(crypto.randomBytes(6)), kind: "sys", text: `Queued experiment ${eid}: ${propTitle.trim()}`, at: now()}
+  ])
+  propTitle = ""
+  propHyp = ""
+  propPred = ""
+  proposeOpen = false
+
+action updateClimbOptChat(nextCfg: Oc3Config)
+  let cid = openClimbId()
+  if cid == "" return
+  journalWrite([{op: "climb.put", id: cid, optchat: nextCfg}])
+
+action openClimbExplorer(role: string)
+  climbOrRole = role
+  climbOrOpen = true
+
+action pickClimbModel(modelId: string)
+  let c = climbOf(openClimbId())
+  if c == none return
+  let cur: Oc3Config = c.optchat ?? oc3DefaultConfig()
+  let next: Oc3Config = climbOrRole == "subagent" ? {...cur, subagentModel: modelId} : (climbOrRole == "compactor" ? {...cur, compactorModel: modelId} : {...cur, mainModel: modelId})
+  updateClimbOptChat(next)
+
+action decideClimbApproval(cid: string, id: string, state: string)
+  let ap = approvalsOf(cid).find(a => a.id == id)
+  if ap == none return
+  journalWrite([
+    {op: "approval.put", climbId: cid, id, title: ap.title, detail: ap.detail, costUsd: ap.costUsd, state},
+    {op: "feed.add", climbId: cid, id: b32(crypto.randomBytes(6)), kind: "sys", text: `Owner ${state} approval: ${ap.title}`, at: now()}
+  ])
+
+// ---- Door ----
+
+component Door
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box
+    column width=340 max-width=100% gap=22
+      text "Climb" font-weight=600 font-size=20 letter-spacing="-0.02em"
+      if !appDeviceRead
+        text ""
+      else if appDevice != none
+        column gap=6
+          text "Locked" font-size=20 font-weight=600
+          text `${appDevice?.address ?? ""}. Touch your passkey to monitor and steer your climbs.` font-size=14 color=dim line-height=1.5
+        Button "Unlock with passkey" press=appUnlock width=100% size="lg"
+        row gap=8
+          Button "Sign in with OS instead" press=appSignInWithOs variant="ghost" size="sm"
+          Button "Forget this device" press=appForget variant="ghost" size="sm"
+      else
+        column gap=6
+          text "Autonomous hill-climbing" font-size=20 font-weight=600
+          text "Optimize any measurable North Star with OpenRouter agents, custom tools, MCP servers, pluggable cloud compute, and hard budget caps." font-size=14 color=dim line-height=1.5
+        Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      text `${clSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13 color=danger
+
+component ClimbLinkDialog
+  Dialog open=clLinkOpen title="Link & Set Up os-daemon (Climb Hub)" description="Pair your workstation or cloud CPU/GPU hub to climb.os.software over an end-to-end encrypted outbound relay." width=640 max-width="95vw"
+    column gap=14 max-height="78vh" overflow-y=auto
+      DaemonSetupSteps relayUrl=(local() ? "http://localhost:4879" : "https://climb.os.software") machineExample="gpu-hub"
+      column gap=8
+        text "Enter pairing code" font-size=13 font-weight=600
+        OsField value=clPairCode placeholder="abcd-efgh-ijkl-mnop" code=true
+        OsField value=clPairName placeholder="Display name override (optional — defaults to hostname)"
+        if clLinkSaid != ""
+          text clLinkSaid color=danger font-size=12.5 line-height=1.45
+        row gap=8 justify-content=flex-end
+          Button "Close" press={clLinkOpen = false} variant="ghost" size="sm"
+          Button "Verify & Link machine" press=linkClimbMachine size="sm"
+      if climbDaemons.length > 0
+        column gap=6 padding-top=8 border-top="1px solid" border-color=line
+          text `Linked Climb daemons (${climbDaemons.length})` font-size=12.5 font-weight=600 color=dim
+          for d in climbDaemons key=d.id
+            row gap=8 align-items=center padding="6px 10px" background=card border-radius=7
+              icon "cpu" size=14 color=ok
+              column flex=1 min-width=0 gap=1
+                text d.name font-size=13 font-weight=500
+                text d.id font-family=mono() font-size=11 color=dim
+
+// ---- Climb Command Center ----
+
+component ClimbHome
+  let all = climbsAll()
+  let cid = openClimbId() != "" ? openClimbId() : (all.length > 0 ? `${all[0].id}` : "")
+  let climb = cid == "" ? none : climbOf(cid)
+  let exps = cid == "" ? [] : expsOf(cid)
+  let pts = cid == "" ? [] : pointsOf(cid)
+  let spend = cid == "" ? {llm: 0, compute: 0} : totalSpendOf(cid)
+  let aps = cid == "" ? [] : approvalsOf(cid)
+  let cfg: Oc3Config = climb?.optchat ?? oc3DefaultConfig()
+  let activeModel = climbOrRole == "subagent" ? cfg.subagentModel : (climbOrRole == "compactor" ? cfg.compactorModel : cfg.mainModel)
+  let startVal = pts.length > 0 ? Number(pts[0].value) : 0
+  let curVal = pts.length > 0 ? Number(pts[pts.length - 1].value) : 0
+  let totalDelta = startVal > 0 ? ((curVal - startVal) / startVal) * 100 : 0
+  let filteredExps = boardFilter == "all" ? exps : exps.filter(e => `${e.state}` == boardFilter)
+  let selExpObj = exps.find(e => e.id == selectedExp)
+
+  row height=100dvh min-height=0 background=bg color=fg
+    OsRail active="climb"
+    column flex=1 min-width=0 min-height=0
+      // ── Persistent Top Command Strip ──
+      row flex-shrink=0 gap=10 align-items=center height=52 padding="0 14px" border-bottom="1px solid" border-color=line flex-wrap=wrap
+        if all.length > 0
+          select value=cid change={go(`/c/${it}`)} height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13.5 font-weight=600
+            for c in all key=c.id
+              option `${c.name}` value=`${c.id}`
+        else
+          text "Climb" font-weight=600 font-size=15
+        if climb != none
+          Badge (climb.state == "paused" ? "Paused" : "Climbing") variant=(climb.state == "paused" ? "outline" : "secondary")
+          text `${climb.objective?.label ?? "North Star"}: ${curVal} ${climb.objective?.unit ?? ""} (${totalDelta >= 0 ? "+" : ""}${totalDelta.toFixed(1)}%)` font-size=13 font-weight=500 font-variant-numeric=tabular-nums
+          text `· $${(spend.llm + spend.compute).toFixed(2)} spent` font-size=12.5 color=dim font-variant-numeric=tabular-nums
+        view flex=1
+        if aps.length > 0
+          Badge `${aps.length} approval${aps.length == 1 ? "" : "s"}` variant="destructive"
+        if climb != none
+          Button (climb.state == "paused" ? "Resume" : "Pause") press={toggleClimbState(climb)} variant="outline" size="xs"
+        ScrubGuardButton
+        Button (climbDaemons.length > 0 ? `Daemon (${climbDaemons.length})` : "Setup Daemon") press={clLinkOpen = true} variant="outline" size="xs"
+          icon "link" size=12
+        Button "+ New Climb" press={go("/architect")} size="xs"
+        IconBtn glyph="lock" label="Lock" press=lock
+      // Session & Approval Banners
+      if appSessionStatus == "expired"
+        row gap=8 align-items=center padding="8px 14px" background=card border-bottom="1px solid" border-color=line font-size=12.5
+          text "Session timed out." color=warn flex=1
+          Button "Reconnect" press=appSignInWithOs variant="outline" size="xs"
+      for ap in aps key=ap.id
+        row gap=10 align-items=center padding="10px 14px" background=card border-bottom="1px solid" border-color=line flex-wrap=wrap
+          icon "shield-alert" size=16 color=warn
+          column flex=1 min-width=180 gap=1
+            text `${ap.title}` font-size=13 font-weight=600
+            text `${ap.detail} · est. $${Number(ap.costUsd ?? 0).toFixed(2)}` font-size=12 color=dim
+          Button "Approve" press={decideClimbApproval(cid, `${ap.id}`, "approved")} size="xs"
+          Button "Deny" press={decideClimbApproval(cid, `${ap.id}`, "denied")} variant="outline" size="xs"
+      // ── Empty Onboarding State ──
+      if climb == none
+        column flex=1 align-items=center justify-content=center gap=14 padding=32 text-align=center
+          icon "trending-up" size=32 color=dim
+          text "Start your first autonomous climb" font-size=18 font-weight=600
+          text "Use the LLM-Assisted Climb Architect to define your North Star metric, measurement ladder, custom profiler tools, MCP servers, cloud compute connectors, and hard budget caps." font-size=14 color=dim max-width=480 line-height=1.55
+          row gap=10 flex-wrap=wrap justify-content=center
+            Button "Launch Climb Architect" press={go("/architect")} size="lg"
+            Button "Setup & Link os-daemon" press={clLinkOpen = true} variant="outline" size="lg"
+      else
+        // ── Main 3-Pane Desktop / Responsive Mobile Body ──
+        row flex=1 min-height=0
+          // Left Pane: Experiment Board
+          if !screen.phone || mobileTab == "Board"
+            column width=(screen.phone ? "100%" : "290px") flex-shrink=0 min-height=0 border-right=(screen.phone ? "none" : "1px solid") border-color=line
+              row gap=6 align-items=center padding="10px 12px" border-bottom="1px solid" border-color=line
+                text "Experiments" font-size=13.5 font-weight=600 flex=1
+                Button "+ Propose" press={proposeOpen = true} variant="outline" size="xs"
+              row gap=4 padding="8px 10px" overflow-x=auto flex-shrink=0 border-bottom="1px solid" border-color=line
+                for st in ["all", "running", "candidate", "accepted", "rejected"] key=st
+                  Button st press={boardFilter = st} variant=(boardFilter == st ? "default" : "ghost") size="xs"
+              column flex=1 overflow-y=auto padding="6px 0"
+                if filteredExps.length == 0
+                  text "No experiments in this state yet. Send an `idea: …` in the steering composer or click + Propose." color=dim font-size=12.5 padding="20px 14px" line-height=1.5
+                for e in filteredExps key=e.id
+                  let on = e.id == selectedExp
+                  column gap=3 padding="10px 12px" border-bottom="1px solid" border-color=line background=(on ? "card" : "transparent") cursor=pointer press={selectedExp = `${e.id}`; centerTab = "Inspector"; mobileTab = "Climb"}
+                    hover background=card
+                    row justify-content=space-between align-items=center gap=6
+                      text `${e.id} · ${e.lane}` font-family=mono() font-size=11.5 color=dim
+                      Badge `${e.state}` variant=(e.state == "accepted" ? "default" : "outline")
+                    text `${e.title}` font-size=13.5 font-weight=500
+                    row justify-content=space-between font-size=11.5 color=dim
+                      text `${Number(e.deltaPct ?? 0) != 0 ? `${Number(e.deltaPct) > 0 ? "+" : ""}${Number(e.deltaPct).toFixed(2)}%` : `${e.prediction}`}`
+                      text `$${(Number(e.llmUsd ?? 0) + Number(e.computeUsd ?? 0)).toFixed(2)}`
+          // Center Pane: Telemetry, Inspector, Fleet & Spend, Tools/MCP, Merge
+          if !screen.phone || mobileTab == "Climb" || mobileTab == "Fleet" || mobileTab == "More"
+            column flex=1 min-width=0 min-height=0
+              row flex-shrink=0 gap=4 align-items=center height=44 padding="0 12px" border-bottom="1px solid" border-color=line overflow-x=auto
+                Tabs value=centerTab options=["Chart", "Inspector", "Fleet & $", "Tools & MCP", "Models & OptChat", "Merge"]
+              column flex=1 min-height=0 overflow-y=auto padding=18 gap=16
+                if centerTab == "Chart"
+                  // Summary KPI strip
+                  row gap=10 flex-wrap=wrap
+                    column flex=1 min-width=120 padding="12px 14px" border="1px solid" border-color=line border-radius=8 gap=2
+                      text "North Star" font-size=11.5 color=dim
+                      text `${curVal} ${climb.objective?.unit ?? ""}` font-size=18 font-weight=600 font-variant-numeric=tabular-nums
+                    column flex=1 min-width=120 padding="12px 14px" border="1px solid" border-color=line border-radius=8 gap=2
+                      text "Total Gain" font-size=11.5 color=dim
+                      text `${totalDelta >= 0 ? "+" : ""}${totalDelta.toFixed(1)}%` font-size=18 font-weight=600 color=(totalDelta > 0 ? "ok" : "fg") font-variant-numeric=tabular-nums
+                    column flex=1 min-width=120 padding="12px 14px" border="1px solid" border-color=line border-radius=8 gap=2
+                      text "Experiments" font-size=11.5 color=dim
+                      text `${exps.length} total · ${exps.filter(e => e.state == "accepted").length} accepted` font-size=15 font-weight=600
+                    column flex=1 min-width=120 padding="12px 14px" border="1px solid" border-color=line border-radius=8 gap=2
+                      text "Spend (LLM / GPU)" font-size=11.5 color=dim
+                      text `$${spend.llm.toFixed(2)} / $${spend.compute.toFixed(2)}` font-size=15 font-weight=600 font-variant-numeric=tabular-nums
+                  // Stepped North Star chart
+                  column gap=8 padding=14 border="1px solid" border-color=line border-radius=9
+                    text `${climb.objective?.label ?? "North Star"} — Authoritative Trunk Series` font-size=13.5 font-weight=600
+                    LineChart data=pts.map(p => ({x: `${p.label}`, y: Number(p.value)})) x="x" y="y" height=240
+                  // Measurement Ladder Summary
+                  Section title="Measurement Ladder (Deterministic Code Gate)" note=`Constraints: ${climb.objective?.constraintText ?? "none"} · Noise band ±${climb.objective?.noiseBandPct ?? 1.5}% · Protected paths: ${(climb.protectedPaths ?? []).join(", ")}`
+                    for r in climb.rungs ?? [] key=r.id
+                      SetRow glyph="layers"
+                        Two title=`${r.id} · ${r.name} (${r.role})` sub=`${r.command}`
+                else if centerTab == "Inspector"
+                  if selExpObj == none
+                    OsEmpty words="Select an experiment card on the left to inspect its hypothesis, prediction, evidence, and worker feed."
+                  else
+                    column gap=12
+                      row justify-content=space-between align-items=center
+                        column gap=2
+                          text `${selExpObj.id} · ${selExpObj.title}` font-size=17 font-weight=600
+                          text `Lane: ${selExpObj.lane} · State: ${selExpObj.state}` font-size=12.5 color=dim
+                        Badge `${selExpObj.state}` variant="secondary"
+                      column gap=6 padding=12 background=card border-radius=8
+                        text "Hypothesis" font-size=12 font-weight=600 color=dim
+                        text `${selExpObj.hypothesis}` font-size=13.5 line-height=1.5
+                        text "Prediction" font-size=12 font-weight=600 color=dim margin-top=6
+                        text `${selExpObj.prediction}` font-size=13.5
+                else if centerTab == "Fleet & $"
+                  Section title="Active Compute Connectors & Budget Caps" note=`Connectors enabled: ${(climb.connectors ?? []).join(", ")} · Idle reaper: ${climb.budget?.idleReapMin ?? 15} min · Max nodes: ${climb.budget?.maxNodes ?? 2}`
+                    column gap=10 padding="12px 0"
+                      row gap=10 flex-wrap=wrap
+                        column flex=1 min-width=140 padding=12 border="1px solid" border-color=line border-radius=8 gap=2
+                          text "LLM Daily Cap" font-size=12 color=dim
+                          text `$${spend.llm.toFixed(2)} / $${climb.budget?.llmDay ?? 50}` font-size=16 font-weight=600
+                        column flex=1 min-width=140 padding=12 border="1px solid" border-color=line border-radius=8 gap=2
+                          text "Compute Daily Cap" font-size=12 color=dim
+                          text `$${spend.compute.toFixed(2)} / $${climb.budget?.computeDay ?? 150}` font-size=16 font-weight=600
+                        column flex=1 min-width=140 padding=12 border="1px solid" border-color=line border-radius=8 gap=2
+                          text "Total Cap" font-size=12 color=dim
+                          text `$${(spend.llm + spend.compute).toFixed(2)} / $${climb.budget?.total ?? 1000}` font-size=16 font-weight=600
+                      if nodesOf(cid).length == 0
+                        text "No ephemeral cloud nodes currently running ($0.00/hr compute burn)." font-size=13 color=dim padding="8px 0"
+                      for n in nodesOf(cid) key=n.id
+                        SetRow glyph="cpu"
+                          Two title=`${n.id} (${n.connector} · ${n.shape})` sub=`$${Number(n.usdPerHr ?? 0).toFixed(2)}/hr · ${n.region} · ${n.state}`
+                else if centerTab == "Tools & MCP"
+                  Section title="Custom Worker Tools" note="Declarative CLI/profiler wrappers configured for this climb."
+                    for t in climb.tools ?? [] key=t.name
+                      SetRow glyph="wrench"
+                        Two title=`${t.name}` sub=`${t.command}`
+                  Section title="Attached MCP Servers" note="External MCP servers routed through the fail-closed redactor."
+                    if (climb.mcp ?? []).length == 0
+                      text "No external MCP servers attached yet. Re-open Climb Architect to add one." font-size=13 color=dim padding="8px 0"
+                    for s in climb.mcp ?? [] key=s.url
+                      SetRow glyph="layers"
+                        Two title=`${s.name}` sub=`${s.url}`
+                else if centerTab == "Models & OptChat"
+                  OptChatCostPanel cfg=cfg catalog=clCatalog change=updateClimbOptChat pickRole=openClimbExplorer
+                else
+                  Section title="Human-Only Merge Center" note="No agent can push to `main`. Accepted experiments accumulate on `climb/trunk` until you merge or open a PR with passkey confirmation."
+                    column gap=10 padding="12px 0"
+                      for r in climb.repos ?? [] key=r.alias
+                        row gap=10 align-items=center padding=12 border="1px solid" border-color=line border-radius=8
+                          Two title=`${r.alias} (${r.trunkBranch} → ${r.baseBranch})` sub=`${r.path}`
+                          Button "Verify & Open PR" press={clSaid = `Queued rebase + gate verification for ${r.alias}`} variant="outline" size="sm"
+          // Right Pane: Master Feed & Universal Steering Composer
+          if !screen.phone || mobileTab == "Feed"
+            column width=(screen.phone ? "100%" : "350px") flex-shrink=0 min-height=0 border-left=(screen.phone ? "none" : "1px solid") border-color=line
+              row flex-shrink=0 gap=8 align-items=center height=44 padding="0 12px" border-bottom="1px solid" border-color=line
+                text "Master Feed" font-size=13.5 font-weight=600 flex=1
+                text `${feedOf(cid).length} events` font-size=12 color=dim
+              view flex=1 min-height=0
+                Chat stuck=atEnd
+                  column gap=12 padding="8px 10px"
+                    for f in feedOf(cid) key=f.id
+                      if f.kind == "user"
+                        Message from="user"
+                          MessageContent
+                            Bubble align="end" variant="muted"
+                              BubbleContent
+                                text `${f.text}` white-space=pre-wrap
+                      else
+                        column gap=2 padding="8px 10px" background=card border-radius=8 font-size=13
+                          text `${f.kind}` font-family=mono() font-size=11 color=dim
+                          text `${f.text}` line-height=1.45
+              column flex-shrink=0 padding="8px 10px 12px" border-top="1px solid" border-color=line
+                PromptInput value=steerText status="ready" placeholder="Steer master (`idea: …`, `pause`, or plain guidance)…" submit=sendSteer
+                  PromptInputFooter
+                    PromptInputTools
+                      text "Shortcuts: idea: · pause" font-size=11 color=dim
+                    PromptInputSubmit status="ready" press={}
+        // Mobile Bottom Tab Bar (<640px)
+        if screen.phone
+          row flex-shrink=0 height=52 border-top="1px solid" border-color=line background=bg justify-content=space-around align-items=center
+            Button "Climb" press={mobileTab = "Climb"; centerTab = "Chart"} variant=(mobileTab == "Climb" ? "default" : "ghost") size="xs"
+            Button "Board" press={mobileTab = "Board"} variant=(mobileTab == "Board" ? "default" : "ghost") size="xs"
+            Button "Feed" press={mobileTab = "Feed"} variant=(mobileTab == "Feed" ? "default" : "ghost") size="xs"
+            Button "Fleet/$" press={mobileTab = "Fleet"; centerTab = "Fleet & $"} variant=(mobileTab == "Fleet" ? "default" : "ghost") size="xs"
+            Button "More" press={mobileTab = "More"; centerTab = "Models & OptChat"} variant=(mobileTab == "More" ? "default" : "ghost") size="xs"
+    ClimbLinkDialog
+    ScrubGuardModal
+    Dialog open=proposeOpen title="Propose Experiment"
+      column gap=10
+        OsField value=propTitle placeholder="Experiment title (e.g. Fuse RMSNorm into MoE gather)"
+        OsField value=propLane placeholder="Lane (e.g. kernels)"
+        OsField value=propHyp placeholder="Hypothesis (what is slow and why this helps)"
+        OsField value=propPred placeholder="Quantitative prediction (e.g. +3-5% tok/s)"
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={proposeOpen = false} variant="ghost" size="sm"
+          Button "Queue experiment" press={addManualExperiment(cid)} size="sm" disabled=(propTitle.trim() == "")
+    OpenRouterExplorer open=climbOrOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=activeModel config=sharedOrConfig title=`Choose ${climbOrRole} model & providers` select=pickClimbModel saveConfig={clSaid = "Save global provider rules in ID OS · AI & Keys"}

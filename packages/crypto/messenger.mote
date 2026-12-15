@@ -1,0 +1,74 @@
+// Conversations between people (docs/PROTOCOL.md §7.6): a conversation's journal per epoch, the
+// conversation key sealed and signed to each member, and each message signed by its sender.
+
+shape ConvMember
+  account: string
+  addr: string
+
+// What a member opens from the sealed key, once its signature has been checked.
+shape ConvKey
+  conv: string
+  epoch: number
+  ck: bytes
+  members: ConvMember[]
+  from: ConvMember
+  at: number
+
+// Epoch e's journal (16 bytes).
+fn osConvJournalId(conv: bytes, epoch: number): bytes
+  if conv.length != 16 fail("a conversation id is 16 bytes")?
+  return sha([bytes("os/v1/conversation"), conv, u32be(epoch)])?.slice(0, 16)
+
+fn osConvJournalKey(ck: bytes, conv: bytes, epoch: number): bytes = osJournalKey(ck, osConvJournalId(conv, epoch)?)?
+
+// The members as written into the sealed key: what its signature covers.
+fn osConvMembersText(members: ConvMember[]): string = JSON.stringify(members.map(m => ({account: m.account, addr: m.addr})))
+
+fn osConvKeyMessage(conv: bytes, epoch: number, ck: bytes, membersText: string, to: string, at: number): bytes = cat([bytes("os/v1/conversation-key"), conv, u32be(epoch), sha([ck])?, sha([bytes(membersText)])?, bytes(to), bytes.new(1), u64be(at)?])
+
+// The key sealed (kind `ck`) to one member's messenger receiving keys, signed by the sender's
+// messenger signing key (its seed).
+fn osConvKeySeal(signSeed: bytes, from: ConvMember, to: ConvMember, toX: bytes, toEk: bytes, conv: bytes, epoch: number, ck: bytes, members: ConvMember[], at: number): bytes
+  let text = osConvMembersText(members)
+  let sig = crypto.ed25519.sign(signSeed, osConvKeyMessage(conv, epoch, ck, text, to.account, at)?)?
+  let plain = JSON.stringify({v: 1, conv: b32(conv), epoch, ck: b64uSecret(ck), members: JSON.parse(text), from: {account: from.account, addr: from.addr}, to: to.account, at, sig: b64u(sig)})
+  return osSealTo(toX, toEk, "ck", conv, bytes(plain))?
+
+// What was sealed to `me`, opened with my receiving keys: none if it does not open. Its signature
+// is not yet checked: `osConvKeyCheck` does that, with the sender's signing key from their handle.
+fn osConvKeyOpen(xSk: bytes, kemSeed: bytes, conv: bytes, stored: bytes): json
+  let plain = osOpenSealed(xSk, kemSeed, "ck", conv, stored)?
+  if plain == none return none
+  return JSON.parse(plain?.text() ?? "null") else none
+
+// The opened key, checked: signed by `fromSign` (the sender's handle's messenger key), the sender
+// and `me` among the members, and made for `me`. None if any of it fails.
+fn osConvKeyCheck(opened: json, conv: bytes, me: string, fromSign: bytes): ConvKey?
+  if opened == none || opened.v != 1 || `${opened.conv}` != b32(conv) || `${opened.to}` != me return none
+  let members: ConvMember[] = (opened.members ?? []).map(m => ({account: `${m.account}`, addr: `${m.addr}`}))
+  let from: ConvMember = {account: `${opened.from?.account ?? ""}`, addr: `${opened.from?.addr ?? ""}`}
+  if !members.some(m => m.account == me) || !members.some(m => m.account == from.account) return none
+  let ck = unb64u(`${opened.ck}`) else bytes.new(0)
+  let sig = unb64u(`${opened.sig}`) else bytes.new(0)
+  if ck.length != 32 || sig.length != 64 return none
+  let epoch = Number(opened.epoch)
+  let at = Number(opened.at)
+  let msg = osConvKeyMessage(conv, epoch, ck, osConvMembersText(members), me, at)?
+  if !(crypto.ed25519.verify(fromSign, msg, sig) else false) return none
+  return {conv: b32(conv), epoch, ck, members, from, at}
+
+// ── Messages ──────────────────────────────────────────────────────────────────────────────
+
+fn osMessageBytes(conv: bytes, epoch: number, id: string, from: string, text: string, at: number): bytes = cat([bytes("os/v1/message"), conv, u32be(epoch), bytes(id), bytes.new(1), bytes(from), bytes.new(1), sha([bytes(text)])?, u64be(at)?])
+
+// A message op, signed.
+fn osMessageOp(signSeed: bytes, conv: bytes, epoch: number, id: string, from: string, text: string, at: number): json
+  let sig = crypto.ed25519.sign(signSeed, osMessageBytes(conv, epoch, id, from, text, at)?)?
+  return {op: "msg", id, from, text, at, sig: b64u(sig)}
+
+// Whether a message op's signature holds under `fromSign` (the sender's handle's messenger key).
+fn osMessageCheck(op: json, conv: bytes, epoch: number, fromSign: bytes): bool
+  let sig = unb64u(`${op.sig ?? ""}`) else bytes.new(0)
+  if sig.length != 64 return false
+  let msg = osMessageBytes(conv, epoch, `${op.id}`, `${op.from}`, `${op.text ?? ""}`, Number(op.at))?
+  return crypto.ed25519.verify(fromSign, msg, sig) else false

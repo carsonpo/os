@@ -1,0 +1,119 @@
+// A program that takes extensions/passkey and says each thing it may of its passkeys: at
+// most two an account, each asked for a PRF output, attestation asked for (and kept,
+// unchecked), one make and model refused. It runs the extension's tests under that
+// (`mote test`: tests.mote and tests_policy.mote), and is the page tests/all.sh
+// real_passkey_prf drives in Chrome with virtual authenticators that have the PRF
+// (tests/passkey_prf.real.mjs): the PRF output never leaves the page.
+app "Keys"
+use "pkg:passkey/passkey.mote"
+use "pkg:passkey/tests.mote"
+use "pkg:passkey/tests_policy.mote"
+
+fn passkeyMax(user: string): number = 2
+fn passkeyPrf(): bool = true
+fn passkeyAttestation(): string = "direct"
+fn passkeyMay(about: PasskeyAbout): bool = about.aaguid != "bad0bad0-bad0-bad0-bad0-bad0bad0bad0"
+
+server fn whoAmI(): string requires anyone
+  return (auth.me()?)?.email ?? "nobody"
+
+server fn payout(): string requires secondFactor(10)
+  return "paid"
+
+// What reached the back end of what `passkey.create` gave: its fields' names.
+server fn reached(made: json): string requires anyone
+  return Object.keys(made).toSorted().join(" ")
+
+state email = ""
+state who = "nobody"
+state said = ""
+state ids: string[] = []
+state prints: string[] = []
+// (How many actions have ended: what the test waits on.)
+state runs = 0
+
+// (A page that showed a PRF output would have given a secret away: this shows whether a key
+// derived from it is the one derived before.)
+fn printOf(out: bytes?): string = out == none ? "nothing" : (crypto.hkdf(out, {salt: "os/v1", info: "a test's print", length: 16})?).hex()
+
+// The first output of a passkey is its print; every later one is held to it.
+fn same(id: string, out: bytes?): string
+  let at = ids.indexOf(id)
+  return `passkey ${at + 1}, the same key: ${at >= 0 && printOf(out)? == prints[at]}`
+
+task look
+  who = whoAmI() else "nobody"
+
+action join
+  auth.signUp(email, "a password of theirs")?
+  look()
+  runs += 1
+
+action leave
+  auth.signOut()?
+  look()
+  runs += 1
+
+// A passkey made with the back end's options (its salt among them) and checked there; what
+// the PRF gave stays here. An authenticator that gives nothing as it is made is asked once more.
+action add
+  let begun = passkeyRegisterBegin()?
+  let made = passkey.create(begun.options)?
+  passkeyRegisterFinish(begun.handle, made, "")?
+  let sent = reached(made)?
+  let out = made.prf.first
+  if out == none
+    let again = passkeySignInBegin()?
+    let got = passkey.get({...again.options, allowCredentials: [{id: made.id}]})?
+    passkeyCheck(again.handle, got)?
+    out = got.prf.first
+  ids = [...ids, made.id]
+  prints = [...prints, printOf(out)?]
+  said = `passkey ${ids.length} kept: prf ${made.prf.enabled}, a key from it: ${out != none}, attachment ${made.attachment}, aaguid ${made.aaguid}; the back end was sent: ${sent}`
+  runs += 1
+
+// The password, which owes a second factor; then one touch of either passkey pays it, and
+// gives the page its key.
+action enter
+  let first = auth.signIn(email, "a password of theirs") else err => none
+  let begun = passkeySignInBegin()?
+  let got = passkey.get(begun.options)?
+  passkeyCheck(begun.handle, got)?
+  look()
+  said = `the password, then ${same(got.id, got.prf.first)?}`
+  runs += 1
+
+// With no name given: any passkey of the site's on the device. Who it is is not known until
+// it answers, so no salt is asked; signed in, a second touch has the key.
+action enterAny
+  let begun = passkeySignInBegin()?
+  let got = passkey.get(begun.options)?
+  passkeySignInFinish(begun.handle, got)?
+  look()
+  let again = passkeySignInBegin()?
+  let more = passkey.get(again.options)?
+  passkeyCheck(again.handle, more)?
+  said = `with no name: a salt asked ${begun.options.extensions != none}, a key ${got.prf.first != none}; then ${same(more.id, more.prf.first)?}`
+  runs += 1
+
+action list
+  said = (passkeyList()?).map(p => `${p.aaguid} backup ${p.backup} ${p.transports}`).join("; ")
+  runs += 1
+
+action pay
+  said = payout() else err => `${err.kind}: ${err}`
+  runs += 1
+
+column gap=8 padding=16
+  input value=email id="email"
+  text who id="who"
+  text said id="said"
+  text `${runs}` id="runs"
+  text `${failure(join) ?? ""}${failure(add) ?? ""}${failure(enter) ?? ""}${failure(enterAny) ?? ""}${failure(list) ?? ""}` id="failed"
+  button "Join" press=join id="join"
+  button "Leave" press=leave id="leave"
+  button "Add a passkey" press=add id="add"
+  button "Sign in" press=enter id="enter"
+  button "Sign in with a passkey" press=enterAny id="any"
+  button "Passkeys" press=list id="list"
+  button "Pay" press=pay id="pay"

@@ -1,0 +1,164 @@
+// OpenRouter pricing, Artificial Analysis Intelligence Index matching, provider routing
+// payloads, and live OptChat cost estimation (Main, Subagent, and Compactor).
+// Shared across id, chat, mail, code, and climb.
+
+shape OrWorkload
+  id: string
+  name: string
+  inputTokens: number
+  cacheHit: number
+  outputTokens: number
+  reasoningTokens: number
+
+shape OrProviderRule
+  only: string[]
+  order: string[]
+  allowFallbacks: bool
+  zdrOnly: bool
+
+fn orWorkloads(): OrWorkload[] = [
+  {id: "chat", name: "Quick Chat", inputTokens: 2000, cacheHit: 0, outputTokens: 600, reasoningTokens: 0},
+  {id: "doc", name: "Long Doc / RAG", inputTokens: 40000, cacheHit: 0.5, outputTokens: 1500, reasoningTokens: 500},
+  {id: "agent", name: "Coding Agent (OptChat)", inputTokens: 64000, cacheHit: 0.85, outputTokens: 1200, reasoningTokens: 1500},
+  {id: "compactor", name: "OptChat Compactor", inputTokens: 48000, cacheHit: 0.92, outputTokens: 250, reasoningTokens: 400}
+]
+
+fn orWorkloadById(id: string): OrWorkload
+  let found = orWorkloads().find(w => w.id == id)
+  return found ?? orWorkloads()[0]
+
+fn orNum(v: json): number
+  let n = Number(v ?? 0)
+  return Number.isFinite(n) && n >= 0 ? n : 0
+
+// Normalized per-token pricing (USD per 1 token) from an OpenRouter model or provider endpoint.
+fn orPricingOf(item: json): json
+  let p = item?.pricing ?? item ?? {}
+  let prompt = orNum(p.prompt)
+  let completion = orNum(p.completion)
+  let cacheRead = p.input_cache_read != none ? orNum(p.input_cache_read) : (p.inputCacheRead != none ? orNum(p.inputCacheRead) : -1)
+  let cacheWrite = p.input_cache_write != none ? orNum(p.input_cache_write) : (p.inputCacheWrite != none ? orNum(p.inputCacheWrite) : -1)
+  let hasCache = cacheRead >= 0 && cacheRead < prompt
+  return {prompt, completion, cacheRead: hasCache ? cacheRead : prompt, cacheWrite: cacheWrite >= 0 ? cacheWrite : prompt, hasCache}
+
+// Estimated USD cost for one request under workload `w`.
+fn orEstimateRequest(item: json, w: OrWorkload): number
+  let pr = orPricingOf(item)
+  let hit = pr.hasCache ? Math.max(0, Math.min(0.99, w.cacheHit)) : 0
+  let cachedTok = w.inputTokens * hit
+  let freshTok = w.inputTokens * (1 - hit)
+  let outTok = w.outputTokens + w.reasoningTokens
+  return cachedTok * pr.cacheRead + freshTok * pr.cacheWrite + outTok * pr.completion
+
+// OptChat v3 cost breakdown across Main Agent, Subagent, and Compactor (all USD).
+shape OptChatCostEst
+  mainStep: number
+  mainFold: number
+  subagentTask: number
+  compactorPerMsg: number
+  estHour: number
+  viewTokens: number
+
+fn orEstimateOptChat(mainItem: json, subItem: json, compItem: json, viewKb: number, workingK: number, stepsPerSub: number): OptChatCostEst
+  // ~0.42 tokens per UTF-8 byte on dense technical English/code summaries.
+  let viewTok = Math.round(viewKb * 1024 * 0.42)
+  let sysTok = 3000
+  let avgTailTok = Math.round(workingK * 1000 * 0.45)
+  let stepInput = sysTok + viewTok + avgTailTok
+  let mainStep = orEstimateRequest(mainItem, {id: "s", name: "", inputTokens: stepInput, cacheHit: 0.94, outputTokens: 900, reasoningTokens: 1200})
+  // With OptChat v3 Epoch-Frozen Prefix Compaction, ~78% of view stays cached across folds.
+  let mainFold = orEstimateRequest(mainItem, {id: "f", name: "", inputTokens: sysTok + viewTok + 4000, cacheHit: 0.78, outputTokens: 900, reasoningTokens: 1200})
+  let sameModel = `${mainItem?.id ?? ""}` != "" && `${mainItem?.id ?? ""}` == `${subItem?.id ?? ""}`
+  let subStart = orEstimateRequest(subItem, {id: "ss", name: "", inputTokens: sysTok + viewTok + 1500, cacheHit: sameModel ? 0.78 : 0, outputTokens: 800, reasoningTokens: 900})
+  let subStep = orEstimateRequest(subItem, {id: "st", name: "", inputTokens: sysTok + viewTok + 12000, cacheHit: 0.92, outputTokens: 800, reasoningTokens: 900})
+  let subagentTask = subStart + Math.max(0, stepsPerSub - 1) * subStep
+  // ~1.3 compactor calls per logged message (accounting for ~35% free short nodes).
+  let compCall = orEstimateRequest(compItem, {id: "c", name: "", inputTokens: viewTok + 1500, cacheHit: 0.90, outputTokens: 220, reasoningTokens: 350})
+  let compactorPerMsg = compCall * 1.3
+  // Typical active coding/climbing hour: ~45 main steps, 3 folds, 1 subagent (10 steps), ~90 logged msgs.
+  let estHour = mainStep * 45 + mainFold * 3 + subagentTask + compactorPerMsg * 90
+  return {mainStep, mainFold, subagentTask, compactorPerMsg, estHour, viewTokens: viewTok}
+
+fn orUsd(n: number): string
+  if n <= 0 return "$0.00"
+  if n < 0.0001 return "<$0.0001"
+  if n < 0.01 return `$${n.toFixed(4)}`
+  if n < 1 return `$${n.toFixed(3)}`
+  return `$${n.toFixed(2)}`
+
+fn orPerMillion(perTok: number): string
+  if perTok <= 0 return "free"
+  let m = perTok * 1000000
+  return m < 0.1 ? `$${m.toFixed(3)}` : (m < 10 ? `$${m.toFixed(2)}` : `$${m.toFixed(1)}`)
+
+// Builds the OpenRouter `provider` routing object for a model from saved user preferences.
+fn orProviderObject(modelId: string, config: json): json
+  let rules = config?.providerRules ?? {}
+  let r = rules[modelId]
+  let out: json = {}
+  let hasAny = false
+  if r != none
+    let only: string[] = r.only ?? []
+    let order: string[] = r.order ?? []
+    if only.length > 0
+      out.only = only
+      hasAny = true
+    if order.length > 0
+      out.order = order
+      hasAny = true
+    if r.allowFallbacks == false
+      out.allow_fallbacks = false
+      hasAny = true
+    if r.zdrOnly == true
+      out.data_collection = "deny"
+      hasAny = true
+  if config?.globalZdrOnly == true
+    out.data_collection = "deny"
+    hasAny = true
+  let ignored: string[] = config?.globalIgnoreProviders ?? []
+  if ignored.length > 0
+    out.ignore = ignored
+    hasAny = true
+  return hasAny ? out : none
+
+// Built-in Artificial Analysis Intelligence Index fallback table (merged with live /v1/aa-index).
+// Scores follow AA Intelligence Index scale (0-100) so the explorer is immediately informative even offline.
+fn orAaFallback(): json[] = [
+  {match: "google/gemini-4-neon", iq: 82, coding: 86, math: 88, speed: 95, ttft: 0.7},
+  {match: "anthropic/claude-opus-4.5", iq: 80, coding: 85, math: 82, speed: 58, ttft: 1.1},
+  {match: "anthropic/claude-opus-4", iq: 76, coding: 80, math: 78, speed: 52, ttft: 1.2},
+  {match: "anthropic/claude-sonnet-4.5", iq: 75, coding: 81, math: 74, speed: 84, ttft: 0.6},
+  {match: "anthropic/claude-sonnet-4", iq: 72, coding: 77, math: 71, speed: 78, ttft: 0.7},
+  {match: "anthropic/claude-3.7-sonnet", iq: 68, coding: 73, math: 68, speed: 80, ttft: 0.7},
+  {match: "anthropic/claude-3.5-haiku", iq: 52, coding: 56, math: 48, speed: 125, ttft: 0.4},
+  {match: "anthropic/claude-haiku-4.5", iq: 64, coding: 69, math: 63, speed: 140, ttft: 0.35},
+  {match: "openai/gpt-5.2", iq: 79, coding: 83, math: 85, speed: 74, ttft: 0.8},
+  {match: "openai/gpt-5", iq: 75, coding: 79, math: 82, speed: 78, ttft: 0.7},
+  {match: "openai/gpt-5-mini", iq: 67, coding: 70, math: 74, speed: 115, ttft: 0.45},
+  {match: "openai/o3", iq: 74, coding: 78, math: 86, speed: 62, ttft: 1.4},
+  {match: "openai/o4-mini", iq: 69, coding: 74, math: 81, speed: 110, ttft: 0.6},
+  {match: "openai/gpt-4.1", iq: 65, coding: 69, math: 62, speed: 88, ttft: 0.55},
+  {match: "openai/gpt-4o-mini", iq: 49, coding: 51, math: 47, speed: 110, ttft: 0.4},
+  {match: "google/gemini-2.5-pro", iq: 73, coding: 76, math: 79, speed: 92, ttft: 0.8},
+  {match: "google/gemini-2.5-flash", iq: 64, coding: 65, math: 71, speed: 175, ttft: 0.35},
+  {match: "deepseek/deepseek-v4.1-flash", iq: 69, coding: 74, math: 77, speed: 135, ttft: 0.4},
+  {match: "deepseek/deepseek-r1", iq: 68, coding: 71, math: 80, speed: 48, ttft: 1.1},
+  {match: "deepseek/deepseek-chat", iq: 63, coding: 67, math: 68, speed: 72, ttft: 0.6},
+  {match: "x-ai/grok-4", iq: 74, coding: 77, math: 81, speed: 68, ttft: 0.9},
+  {match: "qwen/qwen3-coder", iq: 66, coding: 75, math: 69, speed: 95, ttft: 0.5},
+  {match: "qwen/qwen3-235b", iq: 68, coding: 71, math: 75, speed: 70, ttft: 0.7},
+  {match: "meta-llama/llama-4-maverick", iq: 61, coding: 62, math: 64, speed: 130, ttft: 0.4}
+]
+
+// Looks up AA benchmark metrics for an OpenRouter model id, checking live index first then fallback.
+fn orAaFor(modelId: string, liveIndex: json[]): json
+  let id = modelId.toLowerCase()
+  for m in liveIndex
+    let key = `${m.id ?? m.match ?? ""}`.toLowerCase()
+    if key != "" && (id == key || id.startsWith(key))
+      return {iq: orNum(m.intelligenceIndex ?? m.iq), coding: orNum(m.codingIndex ?? m.coding), math: orNum(m.mathIndex ?? m.math), speed: orNum(m.speedTokPerSec ?? m.speed), ttft: orNum(m.ttftSec ?? m.ttft)}
+  for f in orAaFallback()
+    let key = `${f.match}`.toLowerCase()
+    if id == key || id.startsWith(key)
+      return f
+  return none

@@ -1,0 +1,8 @@
+mote schema 1
+# Written by mote; keep it with the source. It is what the last build made of the models,
+# and every step a database takes to get there. Do not edit it: change the models.
+model MailSuppressed key address
+  field address s must
+  field why s must
+  field detail s must
+  field at i must

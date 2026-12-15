@@ -1,0 +1,16 @@
+{
+  // os.software & www.os.software: static landing page served directly by Cloudflare Workers Static Assets.
+  "name": "os-www",
+  "account_id": "96e91ad8b31ac3d1d60d9997aba09d73",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "routes": [
+    { "pattern": "os.software", "custom_domain": true },
+    { "pattern": "www.os.software", "custom_domain": true }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "404-page",
+    "html_handling": "drop-trailing-slash"
+  }
+}

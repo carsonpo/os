@@ -1,0 +1,7 @@
+mote schema 1
+# Written by mote; keep it with the source. It is what the last build made of the models,
+# and every step a database takes to get there. Do not edit it: change the models.
+model Member key account
+  field account s must
+  field user s must
+  field address s must

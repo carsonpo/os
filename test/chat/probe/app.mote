@@ -1,0 +1,96 @@
+// PLAN.md §24.5.7 step 11: the one unknown of chat, proved before the app is written. A page under
+// `policy=strict` that lists OpenRouter's models and streams a chat completion from it with
+// `net.stream`, showing the answer as it comes, and stops one midway. Against the stand-in
+// (test/chat/openrouter-standin.mjs, key `test-key`) by default; with the base set to
+// https://openrouter.ai/api/v1 and a real key typed in, against OpenRouter itself.
+//   node test/chat/openrouter-standin.mjs &  mote dev test/chat/probe/app.mote --port 4887
+//   node ~/mote/tests/real.mjs http://localhost:4887/ test/chat/probe.mjs
+app "Chat probe" policy=strict connect="https://openrouter.ai http://localhost:4889"
+
+state base = "http://localhost:4889/api/v1"
+state key = ""
+state model = "openai/gpt-4o-mini"
+state prompt = ""
+state reply = ""
+state pieces = 0
+state usage = ""
+state finish = ""
+state said = ""
+state models: string[] = []
+state stopAsked = false
+state streaming = false
+
+// The text a chunk adds, its finish, its usage and its error (OpenRouter's chunk shape).
+fn pieceOf(c: json): string
+  if c == none || c.choices == none || c.choices.length == 0 return ""
+  let d = c.choices[0].delta
+  return d == none || d.content == none ? "" : `${d.content}`
+
+fn finishOf(c: json): string
+  if c == none || c.choices == none || c.choices.length == 0 return ""
+  let f = c.choices[0].finish_reason
+  return f == none ? "" : `${f}`
+
+action listModels
+  let r: json = net.get(`${base}/models`)?
+  models = r.data.map(m => `${m.id}`)
+
+action send
+  reply = ""
+  pieces = 0
+  usage = ""
+  finish = ""
+  said = ""
+  stopAsked = false
+  streaming = true
+  let s = net.stream("POST", `${base}/chat/completions`, {headers: {authorization: `Bearer ${key}`, "x-openrouter-title": "OS Chat"}, body: {model, messages: [{role: "user", content: prompt}], stream: true}, timeout: 60000})?
+  if !s.ok
+    let body: json = JSON.parse(s.rest()?) else none
+    said = `${s.status}: ${body?.error?.message ?? ""}`
+    streaming = false
+    return
+  while true
+    if stopAsked
+      s.stop()
+      finish = "stopped"
+      break
+    let e = s.event()?
+    if e == none
+      break
+    if e.data == "[DONE]"
+      break
+    let c: json = JSON.parse(e.data) else none
+    if c == none
+      continue
+    if c.error != none
+      said = `${c.error.code}: ${c.error.message}`
+    let p = pieceOf(c)
+    if p != ""
+      reply += p
+      pieces += 1
+    if finishOf(c) != ""
+      finish = finishOf(c)
+    if c.usage != none
+      usage = `${c.usage.prompt_tokens} in, ${c.usage.completion_tokens} out, $${c.usage.cost}`
+  streaming = false
+
+action stop
+  stopAsked = true
+
+column gap=10 padding=16 max-width=640
+  text "Chat probe" font-weight=600
+  input value=base placeholder="Base" id="base"
+  input value=key placeholder="Key" id="key"
+  input value=model placeholder="Model" id="model"
+  input value=prompt placeholder="Say something" id="prompt" submit=send
+  row gap=8
+    button "Send" press=send id="send"
+    button "Stop" press=stop id="stop"
+    button "Models" press=listModels id="models"
+  text reply id="reply" white-space="pre-wrap"
+  text `${pieces}` id="pieces"
+  text finish id="finish"
+  text usage id="usage"
+  text (said != "" ? said : (failure(send) ?? "")) id="said" color=danger
+  text models.join(" ") id="model-list"
+  text (streaming ? "streaming" : "idle") id="state"

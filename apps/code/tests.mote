@@ -1,0 +1,76 @@
+// Unit tests for code.os.software: E2EE daemon isolation, pair expiry, and frame isolation.
+
+test "code relay: daemons and opaque frames are strictly isolated per account and pairs expire"
+  // Pairing record posted before sign-in.
+  expect pairPut("pair1234567890abcdef", "{\"name\":\"mac\"}")? == true
+  expect pairPut("pair1234567890abcdef", "{\"name\":\"mac\"}") fails kind "taken"
+  as "ada@test.example"
+  trusted
+    Member.add({account: "aaaaaaaaaaaaaaaaaaaaaaaaaa", user: auth.me()?.id ?? "", address: "ada@os.email"})?
+  expect pairGet("pair1234567890abcdef")? == "{\"name\":\"mac\"}"
+  let rec = bytes("signed-daemon-record-placeholder")
+  expect daemonLink("daemon-mac-001", "mac-studio", "pk1", "x1", rec)? == true
+  let frame = crypto.randomBytes(64)
+  let fid = frameSend("daemon-mac-001", "c2d", frame)?
+  expect fid.length > 0
+  // Second account cannot hijack, send frames to, poll, or unlink Ada's daemon.
+  as "bob@test.example"
+  trusted
+    Member.add({account: "bbbbbbbbbbbbbbbbbbbbbbbbbb", user: auth.me()?.id ?? "", address: "bob@os.email"})?
+  expect daemonLink("daemon-mac-001", "evil", "pk2", "x2", rec) fails kind "refused"
+  expect frameSend("daemon-mac-001", "c2d", frame) fails kind "refused"
+  expect framePoll("daemon-mac-001", "c2d") fails kind "refused"
+  expect daemonUnlink("daemon-mac-001") fails kind "refused"
+  // Ada polls her own encrypted frame once.
+  as "ada@test.example"
+  let got = framePoll("daemon-mac-001", "c2d")?
+  expect got.length == 1 && got[0].hex() == frame.hex()
+  expect (framePoll("daemon-mac-001", "c2d")?).length == 0
+  // Pair expires after 10 minutes.
+  clock +601 seconds
+  expect pairGet("pair1234567890abcdef")? == none
+
+test "optchat v3 & openrouter pricing: frozen prefix compaction, clause cut, fold trigger, provider routing, and cost calculator"
+  // Clean clause-boundary truncation never cuts mid-word.
+  let cut = oc3ClauseCut("First clause is complete; second clause continues onward with extra words here", 40)
+  expect cut.endsWith(" …")
+  expect cut.includes("First clause is complete")
+
+  // Token-budget sliding fold replaces 20-minute wall timer.
+  expect oc3ShouldFold(50000, 30000, 48000, 200000) == false
+  expect oc3ShouldFold(80000, 30000, 48000, 200000) == true
+  expect oc3ShouldFold(150000, 140000, 48000, 200000) == true
+
+  // Epoch-Frozen Prefix Compaction keeps frozen prefix intact while compacting mutable tail.
+  let nodes: json = {
+    "0:0": {text: "aaaaaaaaaaaaaaaaaaaa", user: "", at: 1000, sig: "", kind: "agent"},
+    "0:1": {text: "bbbbbbbbbbbbbbbbbbbb", user: "", at: 2000, sig: "", kind: "agent"},
+    "0:2": {text: "cccccccccccccccccccc", user: "", at: 3000, sig: "", kind: "agent"},
+    "0:3": {text: "dddddddddddddddddddd", user: "", at: 4000, sig: "", kind: "agent"},
+    "1:0": {text: "ab-merged", user: "", at: 2000, sig: "", kind: "agent"},
+    "1:1": {text: "cd-merged", user: "", at: 4000, sig: "", kind: "agent"}
+  }
+  let st0: Oc3ViewState = {parts: [{l: 0, i: 0}, {l: 0, i: 1}, {l: 0, i: 2}, {l: 0, i: 3}], freezeIdx: 2, rebalances: 0}
+  let st1 = oc3FitFrozen(st0, 4, nodes, 55, 80)
+  // Frozen prefix [0:0, 0:1] stays untouched; mutable tail [0:2, 0:3] compacts to 1:1.
+  expect st1.rebalances == 0
+  expect st1.parts.length == 3
+  expect st1.parts[0].l == 0 && st1.parts[0].i == 0
+  expect st1.parts[1].l == 0 && st1.parts[1].i == 1
+  expect st1.parts[2].l == 1 && st1.parts[2].i == 1
+
+  // OpenRouter provider routing & OptChat cost calculation.
+  let prov = orProviderObject("anthropic/claude-opus-4.6", {
+    globalZdrOnly: true,
+    providerRules: {"anthropic/claude-opus-4.6": {only: ["Anthropic", "Amazon Bedrock"], order: ["Anthropic"], allowFallbacks: false}}
+  })
+  expect prov.data_collection == "deny"
+  expect prov.allow_fallbacks == false
+  expect prov.only.length == 2
+
+  let opus: json = {id: "anthropic/claude-opus-4.6", pricing: {prompt: "0.000005", completion: "0.000025", input_cache_read: "0.0000005", input_cache_write: "0.00000625"}}
+  let flash: json = {id: "deepseek/deepseek-v4.1-flash-1017", pricing: {prompt: "0.0000003", completion: "0.0000009", input_cache_read: "0.00000005", input_cache_write: "0.0000003"}}
+  let est = orEstimateOptChat(opus, opus, flash, 96, 48, 10)
+  expect est.mainStep > 0 && est.mainStep < est.mainFold
+  expect est.compactorPerMsg < est.mainStep
+  expect est.estHour > 0

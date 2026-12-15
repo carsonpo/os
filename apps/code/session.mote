@@ -1,0 +1,187 @@
+// code.os.software session, encrypted workspaces/threads journal, and OptChat v3 state.
+// Multi-folder workspaces and thread configs sync encrypted via pkg:journal/follow.mote;
+// global OpenRouter, Firecrawl, Exa.ai, and custom secrets load from ID OS via integrations.mote.
+
+data idOrigins: json from "./id-origins.json"
+
+fn local(): bool = route.url.startsWith("http://localhost:")
+fn appName(): string = "code"
+fn appIdOrigin(): string = local() ? `${idOrigins.development}` : `${idOrigins.production}`
+fn appRpId(): string = local() ? "localhost" : "os.software"
+fn apiBase(): string = "https://openrouter.ai/api/v1"
+fn aaIndexUrl(): string = `${appIdOrigin()}/v1/aa-index`
+
+state kAk: bytes? = none
+state kAccount = ""
+state kAddress = ""
+state kSaid = ""
+state kCatalog: json[] = []
+
+fn unlocked(): bool = kAk != none
+
+// ---- Encrypted Workspace & Thread Journal ----
+// Ops:
+//   ws.put      {id, name, daemonId, folders: [{alias, path, host, isGit, role}], at}
+//   ws.del      {id}
+//   thread.put  {id, wsId, title, branch, worktree, autoMode, status, optchat, at}
+//   thread.del  {id}
+//   entry.add   {threadId, id, kind, text, tool?, status?, meta?, at}
+//   approval.put {threadId, id, command, folder, reason, state}
+
+fn journalEmpty(): json = {workspaces: {}, threads: {}, entries: {}, approvals: {}, scrub: none}
+
+fn journalFold(state: json, e: OsEntry): json
+  let workspaces: json = {...(state?.workspaces ?? {})}
+  let threads: json = {...(state?.threads ?? {})}
+  let entries: json = {...(state?.entries ?? {})}
+  let approvals: json = {...(state?.approvals ?? {})}
+  let scrub: json = state?.scrub ?? none
+  for op in e.ops
+    let id = `${op.id ?? ""}`
+    if op.op == "ws.put"
+      workspaces[id] = {id, name: `${op.name ?? "Workspace"}`, daemonId: `${op.daemonId ?? ""}`, folders: op.folders ?? [], at: op.at ?? e.at}
+    else if op.op == "ws.del"
+      workspaces[id] = none
+    else if op.op == "thread.put"
+      let prev = threads[id] ?? {}
+      threads[id] = {...prev, id, wsId: `${op.wsId ?? prev.wsId ?? ""}`, title: `${op.title ?? prev.title ?? "Untitled"}`, branch: `${op.branch ?? prev.branch ?? ""}`, worktree: op.worktree != none ? op.worktree == true : prev.worktree != false, autoMode: op.autoMode != none ? op.autoMode == true : prev.autoMode == true, status: `${op.status ?? prev.status ?? "idle"}`, optchat: op.optchat ?? prev.optchat ?? oc3DefaultConfig(), at: op.at ?? prev.at ?? e.at, updated: e.at}
+    else if op.op == "thread.del"
+      threads[id] = none
+    else if op.op == "entry.add"
+      let tid = `${op.threadId ?? ""}`
+      let list: json[] = [...(entries[tid] ?? [])]
+      list.push({id, kind: `${op.kind ?? "talk"}`, text: `${op.text ?? ""}`, tool: `${op.tool ?? ""}`, status: `${op.status ?? "done"}`, meta: op.meta ?? {}, at: op.at ?? e.at})
+      entries[tid] = list
+    else if op.op == "approval.put"
+      approvals[id] = {id, threadId: `${op.threadId ?? ""}`, command: `${op.command ?? ""}`, folder: `${op.folder ?? ""}`, reason: `${op.reason ?? ""}`, state: `${op.state ?? "pending"}`, at: e.at}
+    else if op.op == "scrub.put"
+      scrub = op.data ?? none
+  return {...state, workspaces, threads, entries, approvals, scrub}
+
+fn journalId(): bytes = osNamedJournalId("code", unb32(kAccount)?, "code")?
+fn journalSealKey(): bytes = osJournalKey(kAk ?? bytes.new(32), journalId()?)?
+fn journalOn(): bool = kAk != none
+fn cachePath(): string = `code/${kAccount}.code`
+fn cacheKey(): bytes = osCacheKey(kAk ?? bytes.new(32), unb32(journalDeviceId()?)?)?
+
+live daemons: DaemonSeen[] = myDaemons() else []
+
+watch journalHead
+  if unlocked()
+    syncCode()
+
+action syncCode
+  if !unlocked() || journalSyncing return
+  journalSync()
+  if journalNeedAuth
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      journalSync()
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+
+watch screen.visible
+  if screen.visible && unlocked()
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      syncCode()
+
+watch net.online
+  if net.online && unlocked()
+    appEnsureSession(none)
+    if appSessionStatus == "ok"
+      syncCode()
+
+watch appArrived
+  if appArrived != none && !unlocked()
+    openCode(appArrived?.ak ?? bytes.new(32), appArrived?.account ?? "", appArrived?.address ?? "")
+
+action loadCodeCatalog
+  if kCatalog.length > 0 return
+  let r: json = net.get(`${apiBase()}/models`) else err => none
+  if r != none
+    kCatalog = r.data ?? []
+
+action openCode(ak: bytes, account: string, address: string)
+  kAk = ak
+  kAccount = account
+  kAddress = address
+  appKeep(ak, account, address)
+  appEnsureSession(none)
+  loadSharedSecrets(ak, account)
+  let c = journalCacheLoad(cachePath(), cacheKey()?) else none
+  journalBegin(journalId()?, c)
+  syncCode()
+  loadCodeCatalog()
+  if route.path == "/"
+    go("/t")
+
+task readFragment
+  let f = route.takeFragment()
+  if f.startsWith("take1.")
+    appArrive(f)
+
+every 15000
+  if unlocked() && screen.visible
+    keepTouch("code")
+
+action lock
+  appLocked()
+  clearSharedSecrets()
+  journalEnd()
+  kAk = none
+  kAccount = ""
+  kAddress = ""
+  go("/")
+
+// ---- Forward-Secret E2EE Relay RPC (`os/v1/daemon-rpc`) ----
+
+fn activeCodeDaemon(): DaemonSeen?
+  if daemons.length == 0 return none
+  return daemons[0]
+
+fn codeDaemonRpc(d: DaemonSeen, t: string, payload: json, timeoutMs: number): json
+  let xPk = bytes.base64url(d.xPk) else bytes.new(0)
+  if xPk.length != 32 return {ok: false, error: "Linked daemon is missing a valid X25519 key. Re-link it."}
+  let eph = crypto.x25519.keyPair() else none
+  if eph == none return {ok: false, error: "Could not create ephemeral X25519 key."}
+  let ss = crypto.x25519.shared(eph.private, xPk) else bytes.new(0)
+  let okm = crypto.hkdf(ss, {salt: "os/v1/daemon-rpc", info: cat([bytes(d.id), eph.public]), length: 64}) else bytes.new(0)
+  if okm.length != 64 return {ok: false, error: "Key derivation failed."}
+  let reqKey = okm.slice(0, 32)
+  let resKey = okm.slice(32, 64)
+  let reqId = b32(crypto.randomBytes(6))
+  let nonce = crypto.randomBytes(12)
+  let body = bytes(JSON.stringify({id: reqId, t, payload}))
+  let ct = crypto.aes.seal(reqKey, nonce, body, {aad: bytes(`c2d|${d.id}`)}) else bytes.new(0)
+  if ct.length == 0 return {ok: false, error: "Request encryption failed."}
+  let frame = crypto.reveal(bytes.join([eph.public, nonce, ct]))
+  let sent = frameSend(d.id, "c2d", frame) else err => ""
+  if sent == "" return {ok: false, error: "Relay refused frame (check your OS session)."}
+  let deadline = now() + timeoutMs
+  let ephHex = eph.public.hex()
+  while now() < deadline
+    let frames = framePoll(d.id, "d2c") else err => []
+    for f in frames
+      if f.length >= 60 && f.slice(0, 32).hex() == ephHex
+        let plain = crypto.aes.open(resKey, f.slice(32, 44), f.slice(44), {aad: bytes(`d2c|${d.id}`)}) else none
+        if plain != none
+          let parsed: json = JSON.parse(plain.text()) else {}
+          return parsed
+    time.sleep(350)
+  return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Make sure \`bun run src/index.ts run --relay https://code.os.software\` is running.`}
+
+// Hooks for shared E2EE ScrubGuardModal (`pkg:ui/scrub.mote`)
+fn scrubActiveDaemonName(): string = activeCodeDaemon()?.name ?? ""
+
+fn scrubRpc(t: string, payload: json, timeoutMs: number): json
+  let d = activeCodeDaemon()
+  if d == none return {ok: false, error: "No linked Code os-daemon."}
+  return codeDaemonRpc(d, t, payload, timeoutMs)
+
+fn scrubAttachedFolders(): json[]
+  let all: json[] = Object.values(folded?.workspaces ?? {}).filter(w => w != none)
+  let out: json[] = []
+  for w in all
+    for f in (w.folders ?? [])
+      out.push({alias: `${f.alias ?? "repo"}`, path: `${f.path ?? ""}`})
+  return out

@@ -1,0 +1,5 @@
+{
+  "note": "Where the identity app is, compiled into the chat page: a sign-in is only ever asked of it. `development` counts only while this page is on http://localhost.",
+  "production": "https://id.os.software",
+  "development": "http://localhost:4877"
+}

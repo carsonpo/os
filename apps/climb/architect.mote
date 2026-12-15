@@ -1,0 +1,1186 @@
+// Agentic Climb Architect (/architect):
+// Split-screen conversational studio where the Architect agent can:
+//   1. Inspect 1..N attached folders (via os-daemon `inspect` manifest or local browser file pick)
+//      to discover existing scripts, benchmarks, build targets, protected paths & host CLIs/GPUs.
+//   2. Chat back-and-forth with the user to discern the ideal North Star, constraints & tools.
+//   3. Search the web (Exa.ai / Firecrawl) and scrape docs/GitHub to recommend SOTA profilers & MCPs.
+//   4. Live-patch the Climb Blueprint on the right pane via `propose_climb_patch` tool calls.
+
+// ---- Blueprint State (Synced live with Architect tool calls + manual editing) ----
+state archName = ""
+state archTemplate = "custom"
+state archFolders: json[] = [{alias: "main", path: "/workspace/my-project", role: "primary"}]
+state archAddAlias = ""
+state archAddPath = ""
+state archAddRole = "companion"
+state archMetricName = ""
+state archMetricKey = ""
+state archMetricUnit = ""
+state archDirection = "up"
+state archNoiseBand = 1.5
+state archConstraint = ""
+state archProtected = "harness, tests/goldens"
+state archLanes = "kernels, runtime, schedule"
+state archL0Cmd = ""
+state archL1Cmd = ""
+state archL2Cmd = ""
+state archConnectors: string[] = ["local"]
+state archCustomTools: json[] = []
+state archToolName = ""
+state archToolDesc = ""
+state archToolCmd = ""
+state archMcpServers: json[] = []
+state archMcpName = ""
+state archMcpUrl = ""
+state archLlmDayCap = 50
+state archComputeDayCap = 150
+state archTotalCap = 1000
+state archMaxNodes = 2
+state archIdleReap = 15
+state archOptChat: Oc3Config = oc3DefaultConfig()
+state archOrOpen = false
+state archOrRole = "main"
+state archFlightDone = false
+
+// ---- Discovery State (Multi-Folder & Host Tool Inventory) ----
+// Each scanned folder: {alias, path, role, languages, tree, commands, candidateProtectedPaths, files}
+state archDiscoveredFolders: json[] = []
+state archHostTools: string[] = []
+state archGpuInfo = ""
+state archImportOpen = false
+state archImportJson = ""
+state archImportSaid = ""
+state archScanSummary = ""
+state archScanning = false
+
+// ---- Conversational Agent State ----
+state archMsgs: json[] = []
+state archApiHistory: json[] = []
+state archPrompt = ""
+state archWorking = false
+state archStatus = ""
+state archError = ""
+state archLastPatched = ""
+state archLastChanged: string[] = []
+state archLiveTools: json[] = []
+state archRightTab = "Folders"
+state archMobilePane = "Chat"
+state archChatEnd = true
+state archHydrated = false
+state archLastSavedSig = ""
+state archDraftSavedAt = 0
+
+fn allConnectors(): json[] = [
+  {id: "local", name: "Local / Static SSH", desc: "Your paired os-daemon & SSH/Liaison machines"},
+  {id: "nebius", name: "Nebius", desc: "H100 / B200 preemptible & on-demand nodes"},
+  {id: "sfcompute", name: "SF Compute", desc: "8×H100 IB pools with grid-aligned hourly top-up"},
+  {id: "modal", name: "Modal", desc: "Fast serverless GPU sandboxes & bursts"},
+  {id: "runpod", name: "RunPod", desc: "On-demand & spot GPU pods"},
+  {id: "aws-ec2", name: "AWS EC2", desc: "Spot / capacity-block compute instances"},
+  {id: "custom-mcp", name: "Custom CLI / MCP", desc: "Bring your own Slurm, K8s, or internal cluster"}
+]
+
+fn archReadyCount(): number
+  let n = 0
+  if archFolders.length > 0 n += 1
+  if archMetricName.trim() != "" && archMetricKey.trim() != "" n += 1
+  if archL0Cmd.trim() != "" || archL2Cmd.trim() != "" n += 1
+  if archCustomTools.length > 0 || archMcpServers.length > 0 || archConnectors.length > 0 n += 1
+  if archFlightDone n += 1
+  return n
+
+fn archTotalDiscoveredCmds(): number = archDiscoveredFolders.reduce((s, f) => s + (f.commands ?? []).length, 0)
+fn archTotalDiscoveredFiles(): number = archDiscoveredFolders.reduce((s, f) => s + (f.files ?? []).length, 0)
+
+fn archInspectCliCmd(): string
+  let paths = archFolders.map(f => `${f.path}`).filter(p => p.trim() != "")
+  let args = paths.length > 0 ? paths.join(" ") : "/path/to/repo"
+  return `bun run src/index.ts inspect ${args}`
+
+// ---- E2EE Draft Persistence (survives refresh + syncs across devices via Climb journal) ----
+
+fn archDraftSig(): string
+  return JSON.stringify([archName, archFolders, archMetricName, archMetricKey, archMetricUnit, archDirection, archNoiseBand, archConstraint, archProtected, archLanes, archL0Cmd, archL1Cmd, archL2Cmd, archConnectors, archCustomTools, archMcpServers, archLlmDayCap, archComputeDayCap, archTotalCap, archMaxNodes, archIdleReap, archOptChat, archScanSummary, archMsgs.length, archFlightDone])
+
+fn compactDraftFolders(): json[]
+  return archDiscoveredFolders.slice(0, 8).map(f => ({
+    alias: f.alias,
+    path: f.path,
+    role: f.role,
+    exists: f.exists != false,
+    languages: (f.languages ?? []).slice(0, 8),
+    tree: (f.tree ?? []).slice(0, 40),
+    commands: (f.commands ?? []).slice(0, 20),
+    candidateProtectedPaths: (f.candidateProtectedPaths ?? []).slice(0, 10),
+    files: (f.files ?? []).slice(0, 8).map(x => ({path: x.path, excerpt: `${x.excerpt ?? ""}`.slice(0, 700)}))
+  }))
+
+fn compactDraftMsgs(): json[]
+  return archMsgs.slice(-24).map(m => ({
+    id: m.id,
+    role: m.role,
+    text: `${m.text ?? ""}`.slice(0, 4000),
+    reasoning: `${m.reasoning ?? ""}`.slice(0, 1200),
+    sources: (m.sources ?? []).slice(0, 8),
+    tools: (m.tools ?? []).slice(0, 10).map(t => ({id: t.id, name: t.name, args: `${t.args ?? ""}`.slice(0, 240), output: `${t.output ?? ""}`.slice(0, 500)}))
+  }))
+
+fn compactDraftHistory(): json[]
+  let out: json[] = []
+  let recent = archApiHistory.slice(-16)
+  for h in recent
+    if h.role == "system"
+      continue
+    else if h.role == "tool"
+      out.push({role: "tool", tool_call_id: h.tool_call_id, content: `${h.content ?? ""}`.slice(0, 900)})
+    else if h.tool_calls != none
+      out.push({role: "assistant", content: h.content == none ? none : `${h.content}`.slice(0, 1500), tool_calls: h.tool_calls})
+    else
+      out.push({role: h.role, content: `${h.content ?? ""}`.slice(0, 2500)})
+  return out
+
+fn buildCompactDraft(): json = {
+  v: 1,
+  savedAt: now(),
+  name: archName,
+  folders: archFolders,
+  metricName: archMetricName,
+  metricKey: archMetricKey,
+  metricUnit: archMetricUnit,
+  direction: archDirection,
+  noiseBand: archNoiseBand,
+  constraint: archConstraint,
+  protected: archProtected,
+  lanes: archLanes,
+  l0Cmd: archL0Cmd,
+  l1Cmd: archL1Cmd,
+  l2Cmd: archL2Cmd,
+  connectors: archConnectors,
+  customTools: archCustomTools,
+  mcpServers: archMcpServers,
+  llmDayCap: archLlmDayCap,
+  computeDayCap: archComputeDayCap,
+  totalCap: archTotalCap,
+  maxNodes: archMaxNodes,
+  idleReap: archIdleReap,
+  optChat: archOptChat,
+  discoveredFolders: compactDraftFolders(),
+  hostTools: archHostTools.slice(0, 40),
+  gpuInfo: archGpuInfo,
+  scanSummary: archScanSummary,
+  msgs: compactDraftMsgs(),
+  apiHistory: compactDraftHistory(),
+  rightTab: archRightTab,
+  flightDone: archFlightDone
+}
+
+action saveArchDraft
+  if !unlocked() return
+  let sig = archDraftSig()
+  let data = buildCompactDraft()
+  journalWrite([{op: "draft.put", data}])
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+  archLastSavedSig = sig
+  archDraftSavedAt = now()
+
+action hydrateArchDraft
+  let d = folded?.draft
+  if d == none return
+  archHydrated = true
+  if d.name != none archName = `${d.name}`
+  if Array.isArray(d.folders) && d.folders.length > 0 archFolders = d.folders
+  if d.metricName != none archMetricName = `${d.metricName}`
+  if d.metricKey != none archMetricKey = `${d.metricKey}`
+  if d.metricUnit != none archMetricUnit = `${d.metricUnit}`
+  if d.direction == "up" || d.direction == "down" archDirection = `${d.direction}`
+  if d.noiseBand != none && Number(d.noiseBand) > 0 archNoiseBand = Number(d.noiseBand)
+  if d.constraint != none archConstraint = `${d.constraint}`
+  if d.protected != none archProtected = `${d.protected}`
+  if d.lanes != none archLanes = `${d.lanes}`
+  if d.l0Cmd != none archL0Cmd = `${d.l0Cmd}`
+  if d.l1Cmd != none archL1Cmd = `${d.l1Cmd}`
+  if d.l2Cmd != none archL2Cmd = `${d.l2Cmd}`
+  if Array.isArray(d.connectors) archConnectors = d.connectors.map(x => `${x}`)
+  if Array.isArray(d.customTools) archCustomTools = d.customTools
+  if Array.isArray(d.mcpServers) archMcpServers = d.mcpServers
+  if d.llmDayCap != none archLlmDayCap = Number(d.llmDayCap)
+  if d.computeDayCap != none archComputeDayCap = Number(d.computeDayCap)
+  if d.totalCap != none archTotalCap = Number(d.totalCap)
+  if d.maxNodes != none archMaxNodes = Number(d.maxNodes)
+  if d.idleReap != none archIdleReap = Number(d.idleReap)
+  if d.optChat != none archOptChat = {...oc3DefaultConfig(), ...d.optChat}
+  if Array.isArray(d.discoveredFolders) archDiscoveredFolders = d.discoveredFolders
+  if Array.isArray(d.hostTools) archHostTools = d.hostTools.map(x => `${x}`)
+  if d.gpuInfo != none archGpuInfo = `${d.gpuInfo}`
+  if d.scanSummary != none archScanSummary = `${d.scanSummary}`
+  if Array.isArray(d.msgs) archMsgs = d.msgs
+  if Array.isArray(d.apiHistory) && d.apiHistory.length > 0
+    archApiHistory = [{role: "system", content: architectSystemPrompt()}, ...d.apiHistory]
+  if d.rightTab != none && `${d.rightTab}` != "" archRightTab = `${d.rightTab}`
+  archFlightDone = d.flightDone == true
+  archDraftSavedAt = Number(d.savedAt ?? now())
+  archLastSavedSig = archDraftSig()
+
+watch folded
+  if unlocked() && !archHydrated && folded?.draft != none
+    hydrateArchDraft()
+
+watch clAk
+  if clAk == none
+    archHydrated = false
+
+// Auto-save manual form edits every 4s while on /architect so refreshing never loses work.
+every 4000
+  if unlocked() && route.path == "/architect" && !archWorking
+    let sig = archDraftSig()
+    if archLastSavedSig != "" && sig != archLastSavedSig
+      saveArchDraft()
+
+// ---- Template Presets ----
+action applyTemplate(tpl: string)
+  archTemplate = tpl
+  if tpl == "gpu"
+    archName = "Inference Kernel Climb"
+    archMetricName = "Tokens/sec per GPU"
+    archMetricKey = "tok_s"
+    archMetricUnit = "tok/s"
+    archDirection = "up"
+    archConstraint = "exact == 1 && p90_ttft_ms <= 400"
+    archLanes = "kernels, runtime, schedule, memory"
+    archL0Cmd = "cargo check && cargo test"
+    archL1Cmd = "./harness/l1_kernel.sh --json"
+    archL2Cmd = "./harness/l2_eval.sh --json"
+    archConnectors = ["local", "nebius"]
+    archCustomTools = [{name: "profile_trace", desc: "Capture execution trace and emit timeline PNGs", runner: "fleet:gpu", command: "./scripts/trace.sh --out {{artifact_dir}}", returnsImages: "*.png"}]
+  else if tpl == "ml"
+    archName = "Training Recipe Climb"
+    archMetricName = "Validation Loss"
+    archMetricKey = "val_loss"
+    archMetricUnit = "nats"
+    archDirection = "down"
+    archConstraint = "nan_steps == 0 && step_ms <= 120"
+    archLanes = "optimizer, architecture, data, schedule"
+    archL0Cmd = "pytest tests/test_model.py"
+    archL1Cmd = "python harness/short_train.py --steps 500 --json"
+    archL2Cmd = "python harness/full_eval.py --json"
+    archConnectors = ["local", "nebius", "modal"]
+  else if tpl == "systems"
+    archName = "Systems Latency Climb"
+    archMetricName = "p99 Query Latency"
+    archMetricKey = "p99_ms"
+    archMetricUnit = "ms"
+    archDirection = "down"
+    archConstraint = "tests_failed == 0 && rss_mb <= 2048"
+    archLanes = "parser, planner, executor, storage"
+    archL0Cmd = "cargo test"
+    archL1Cmd = "cargo bench -- --json"
+    archL2Cmd = "./harness/replay_workload.sh --json"
+    archConnectors = ["local"]
+  else
+    archName = "Eval & Prompt Climb"
+    archMetricName = "Pass@1 Accuracy"
+    archMetricKey = "pass_at_1"
+    archMetricUnit = "%"
+    archDirection = "up"
+    archConstraint = "cost_per_task <= 0.25"
+    archLanes = "prompts, tools, retrieval, verifier"
+    archL0Cmd = "bun test"
+    archL1Cmd = "bun run eval --subset dev --json"
+    archL2Cmd = "bun run eval --subset full --json"
+    archConnectors = ["local"]
+  saveArchDraft()
+
+// ---- Multi-Folder Management & Local/Daemon Discovery ----
+action addArchFolder
+  let p = archAddPath.trim()
+  if p == "" return
+  let al = archAddAlias.trim() == "" ? (p.split("/").filter(x => x != "").slice(-1)[0] ?? "folder") : archAddAlias.trim().toLowerCase()
+  archFolders = [...archFolders, {alias: al, path: p, role: archAddRole}]
+  archAddAlias = ""
+  archAddPath = ""
+  saveArchDraft()
+
+action removeArchFolder(alias: string)
+  archFolders = archFolders.filter(f => `${f.alias}` != alias)
+  archDiscoveredFolders = archDiscoveredFolders.filter(f => `${f.alias}` != alias)
+  saveArchDraft()
+
+// Parses `os-daemon inspect` JSON manifest directly into discovered folders, host CLIs & GPU info.
+action importDaemonManifest
+  let raw = archImportJson.trim()
+  if raw == "" return
+  let j: json = JSON.parse(raw) else none
+  if j == none || !Array.isArray(j.folders)
+    archImportSaid = "Paste the JSON output from `bun run src/index.ts inspect <dir1> [dir2...]`."
+    return
+  let list: json[] = j.folders ?? []
+  archDiscoveredFolders = list
+  archHostTools = (j.hostTools ?? []).map(x => `${x}`)
+  archGpuInfo = `${j.gpuInfo ?? ""}`
+  if list.length > 0
+    archFolders = list.map(f => ({alias: `${f.alias ?? "repo"}`, path: `${f.path ?? ""}`, role: `${f.role ?? "primary"}`}))
+  let protList: string[] = []
+  for f in list
+    for pp in (f.candidateProtectedPaths ?? [])
+      let s = `${pp}`
+      if s != "" && !protList.includes(s) protList.push(s)
+  if protList.length > 0
+    archProtected = protList.join(", ")
+  archScanSummary = `Scanned ${list.length} folder(s): ${archTotalDiscoveredCmds()} commands, ${archHostTools.length} host CLIs${archGpuInfo != "" ? ` · GPU: ${archGpuInfo}` : ""}`
+  archImportJson = ""
+  archImportSaid = ""
+  archImportOpen = false
+  saveArchDraft()
+
+// Browser-local file inspection (no daemon required yet): pick package.json, Cargo.toml, Makefile,
+// scripts, benchmarks, READMEs, etc., and automatically extract commands, languages & excerpts.
+action pickLocalRepoFiles
+  let picked = fs.pickMany("*/*", {read: false}) else []
+  if picked.length == 0 return
+  let files: json[] = []
+  let cmds: json[] = []
+  let langs: string[] = []
+  let tree: string[] = []
+  let prot: string[] = []
+  for f in picked
+    let name = `${f.name}`
+    tree.push(name)
+    let b = fs.bytes(f) else bytes.new(0)
+    let txt = b.length > 0 ? b.slice(0, Math.min(b.length, 4000)).text() : ""
+    if name.endsWith(".rs") && !langs.includes("Rust") langs.push("Rust")
+    if (name.endsWith(".cu") || name.endsWith(".ptx")) && !langs.includes("CUDA/PTX") langs.push("CUDA/PTX")
+    if name.endsWith(".py") && !langs.includes("Python") langs.push("Python")
+    if (name.endsWith(".ts") || name.endsWith(".tsx")) && !langs.includes("TypeScript") langs.push("TypeScript")
+    if name.endsWith(".mote") && !langs.includes("Mote") langs.push("Mote")
+    if name == "package.json" && txt != ""
+      let pkg: json = JSON.parse(txt) else {}
+      let sc: json = pkg.scripts ?? {}
+      for k in Object.keys(sc)
+        cmds.push({source: "package.json", name: k, command: `bun run ${k}  # ${`${sc[k]}`.slice(0, 70)}`})
+    else if name == "Cargo.toml"
+      if !langs.includes("Rust") langs.push("Rust")
+      cmds.push({source: "Cargo.toml", name: "check+test", command: "cargo check && cargo test"})
+      if txt.includes("[[bench]]") cmds.push({source: "Cargo.toml", name: "bench", command: "cargo bench"})
+    else if name == "Makefile" || name == "justfile"
+      let pref = name == "Makefile" ? "make" : "just"
+      for line in txt.split("\n")
+        if line.includes(":") && !line.startsWith(" ") && !line.startsWith("\t") && !line.startsWith("#") && !line.startsWith(".")
+          let tgt = line.split(":")[0].trim()
+          if tgt != "" && tgt != "PHONY" && !tgt.includes(" ")
+            cmds.push({source: name, name: tgt, command: `${pref} ${tgt}`})
+    else if name.endsWith(".sh") || name.endsWith(".py") || name.endsWith(".ts")
+      let runner = name.endsWith(".py") ? "python3" : (name.endsWith(".ts") ? "bun run" : "bash")
+      cmds.push({source: "script", name, command: `${runner} ${name}`})
+    if name.toLowerCase().includes("harness") || name.toLowerCase().includes("golden") || name.toLowerCase().includes("eval")
+      prot.push(name)
+    files.push({path: `local/${name}`, excerpt: txt.slice(0, 2400)})
+  let alias = archFolders.length > 0 ? `${archFolders[0].alias}` : "local"
+  let entry: json = {alias, path: archFolders.length > 0 ? `${archFolders[0].path}` : "./", role: "primary", exists: true, isGit: true, languages: langs, tree, commands: cmds, candidateProtectedPaths: prot, files}
+  archDiscoveredFolders = [entry, ...archDiscoveredFolders.filter(x => `${x.alias}` != alias)]
+  archScanSummary = `Inspected ${picked.length} local file(s): ${cmds.length} command(s) detected`
+  saveArchDraft()
+
+// Live E2EE folder inspection directly through the active linked `os-daemon` over the relay.
+action scanFoldersViaRelay
+  let d = activeClimbDaemon()
+  if d == none
+    archError = "No linked os-daemon yet. Click 'Setup Daemon' to pair your machine, or use 'Pick local files'."
+    return
+  if archFolders.length == 0
+    archError = "Attach at least one folder first."
+    return
+  archScanning = true
+  archError = ""
+  syncDaemonSecretsIfNeeded(d)
+  let payload: json = {folders: archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`, role: `${f.role ?? "primary"}`}))}
+  let res = climbDaemonRpc(d, "workspace.inspect", payload, 25000)
+  archScanning = false
+  if res.ok != true
+    archError = `${res.error ?? "Relay folder scan failed."}`
+    return
+  let data: json = res.data ?? {}
+  let list: json[] = data.folders ?? []
+  archDiscoveredFolders = list
+  archHostTools = (data.hostTools ?? []).map(x => `${x}`)
+  archGpuInfo = `${data.gpuInfo ?? ""}`
+  let protList: string[] = []
+  for f in list
+    for pp in (f.candidateProtectedPaths ?? [])
+      let s = `${pp}`
+      if s != "" && !protList.includes(s) protList.push(s)
+  if protList.length > 0
+    archProtected = protList.join(", ")
+  let missing = list.filter(f => f.exists == false).map(f => `${f.path}`)
+  archScanSummary = `Live scan (${d.name}): ${list.length} folder(s), ${archTotalDiscoveredCmds()} cmds, ${archHostTools.length} host CLIs${archGpuInfo != "" ? ` · GPU: ${archGpuInfo}` : ""}${missing.length > 0 ? ` · Missing: ${missing.join(", ")}` : ""}`
+  saveArchDraft()
+
+// ---- Agent Tool Implementations ----
+
+fn formatDiscoveredFolders(lastErr: string): string
+  let d = activeClimbDaemon()
+  if archDiscoveredFolders.length == 0
+    if lastErr != ""
+      return JSON.stringify({attachedFolders: archFolders, scanned: false, daemon: d != none ? d.name : "", error: lastErr})
+    return JSON.stringify({
+      attachedFolders: archFolders,
+      scanned: false,
+      note: "No os-daemon is linked yet and no local files have been picked. Ask the user to link their os-daemon or pick local files."
+    })
+  let summary = archDiscoveredFolders.map(f => ({
+    alias: f.alias,
+    path: f.path,
+    role: f.role,
+    exists: f.exists != false,
+    languages: f.languages ?? [],
+    tree: (f.tree ?? []).slice(0, 60),
+    commands: (f.commands ?? []).slice(0, 25),
+    candidateProtectedPaths: f.candidateProtectedPaths ?? [],
+    readableFiles: (f.files ?? []).map(x => x.path)
+  }))
+  return JSON.stringify({
+    scanned: true,
+    daemon: d != none ? d.name : "local",
+    hostTools: archHostTools,
+    gpuInfo: archGpuInfo,
+    folders: summary
+  })
+
+fn toolReadDiscoveredFile(reqPath: string): string
+  let clean = reqPath.trim()
+  // First check cached excerpts from the manifest.
+  for f in archDiscoveredFolders
+    for item in (f.files ?? [])
+      if `${item.path}` == clean || `${item.path}`.endsWith(`/${clean}`)
+        return `File: ${item.path}\n---\n${item.excerpt ?? ""}`
+  // Otherwise fetch live over the active E2EE relay (root-jailed to attached folders + fail-closed redacted).
+  let d = activeClimbDaemon()
+  if d != none && archFolders.length > 0
+    let res = climbDaemonRpc(d, "workspace.read_any", {
+      folders: archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`})),
+      path: clean,
+      maxChars: 12000
+    }, 15000)
+    if res.ok == true
+      return `File (live via ${d.name}): ${clean}\n---\n${res.data?.text ?? ""}`
+    return `Could not read "${clean}" via ${d.name}: ${res.error ?? "unknown error"}`
+  return `File "${clean}" not found in scanned manifest. Available files: ${archDiscoveredFolders.flatMap(f => (f.files ?? []).map(x => `${x.path}`)).join(", ")}`
+
+fn toolBrowseFolder(dirPath: string): string
+  let d = activeClimbDaemon()
+  if d == none return "No linked os-daemon available to browse directories."
+  let res = climbDaemonRpc(d, "workspace.browse", {path: dirPath.trim() == "" ? "/" : dirPath.trim()}, 12000)
+  if res.ok != true return `Browse failed on ${d.name}: ${res.error ?? "unknown error"}`
+  return JSON.stringify(res.data ?? {})
+
+fn toolSearchWeb(query: string): {text: string, sources: json[]}
+  let sources: json[] = []
+  if sharedExaKey != ""
+    let res = net.send("POST", "https://api.exa.ai/search", {
+      headers: {"x-api-key": sharedExaKey},
+      body: {query, numResults: 5, contents: {text: {maxCharacters: 1200}}},
+      timeout: 18000
+    }) else err => none
+    if res != none && res.ok
+      let list: json[] = res.json?.results ?? []
+      let lines: string[] = []
+      for item in list
+        let u = `${item.url ?? ""}`
+        let t = `${item.title ?? u}`
+        let snip = `${item.text ?? ""}`.slice(0, 800)
+        if u != ""
+          sources.push({url: u, title: t})
+          lines.push(`- [${t}](${u}): ${snip}`)
+      if lines.length > 0
+        return {text: lines.join("\n\n"), sources}
+  if sharedFirecrawlKey != ""
+    let res = net.send("POST", "https://api.firecrawl.dev/v1/search", {
+      headers: {authorization: `Bearer ${sharedFirecrawlKey}`},
+      body: {query, limit: 5},
+      timeout: 18000
+    }) else err => none
+    if res != none && res.ok
+      let list: json[] = res.json?.data ?? []
+      let lines: string[] = []
+      for item in list
+        let u = `${item.url ?? ""}`
+        let t = `${item.title ?? u}`
+        let snip = `${item.markdown ?? item.description ?? ""}`.slice(0, 800)
+        if u != ""
+          sources.push({url: u, title: t})
+          lines.push(`- [${t}](${u}): ${snip}`)
+      if lines.length > 0
+        return {text: lines.join("\n\n"), sources}
+  return {text: "Web search unavailable: add an Exa.ai or Firecrawl key in ID OS · AI & Keys (/integrations) to enable live web research.", sources: []}
+
+fn toolScrapeUrl(url: string): {text: string, sources: json[]}
+  if sharedFirecrawlKey == ""
+    return {text: "URL scraping requires a Firecrawl key in ID OS · AI & Keys (/integrations).", sources: []}
+  let res = net.send("POST", "https://api.firecrawl.dev/v1/scrape", {
+    headers: {authorization: `Bearer ${sharedFirecrawlKey}`},
+    body: {url, formats: ["markdown"], onlyMainContent: true},
+    timeout: 22000
+  }) else err => none
+  if res == none || !res.ok
+    return {text: `Could not scrape ${url}.`, sources: []}
+  let md = `${res.json?.data?.markdown ?? ""}`.slice(0, 4000)
+  let title = `${res.json?.data?.metadata?.title ?? url}`
+  return {text: md == "" ? "Page returned no markdown content." : md, sources: [{url, title}]}
+
+// Applies a structured blueprint patch emitted by the Architect agent.
+// Accepts camelCase, snake_case, wrapper objects ({patch/blueprint/spec}), and nested objective/rungs/budget.
+action applyArchitectPatch(raw: json)
+  let patch: json = raw?.patch ?? raw?.blueprint ?? raw?.spec ?? raw ?? {}
+  let obj: json = patch.objective ?? patch.north_star ?? patch.northStar ?? {}
+  let bud: json = patch.budget ?? patch.budgets ?? {}
+  let changed: string[] = []
+  let focusTab = ""
+
+  let rawFolders = patch.folders ?? patch.repos
+  if rawFolders != none && Array.isArray(rawFolders)
+    let nextF: json[] = []
+    for f in rawFolders
+      let p = `${f.path ?? ""}`.trim()
+      if p != ""
+        let al = `${f.alias ?? ""}`.trim()
+        let fallback = p.split("/").filter(x => x != "").slice(-1)[0] ?? "repo"
+        nextF.push({alias: al == "" ? fallback : al, path: p, role: `${f.role ?? "companion"}`})
+    if nextF.length > 0
+      archFolders = nextF
+      changed.push("folders")
+      focusTab = "Folders"
+
+  let nm = patch.name ?? patch.title ?? patch.climb_name ?? patch.climbName
+  if nm != none && `${nm}`.trim() != ""
+    archName = `${nm}`.trim()
+    changed.push("name")
+    focusTab = "North Star"
+
+  let mn = patch.metricName ?? patch.metric_name ?? obj.label ?? obj.name ?? obj.metricName ?? obj.metric_name
+  if mn != none && `${mn}`.trim() != ""
+    archMetricName = `${mn}`.trim()
+    changed.push("North Star")
+    focusTab = "North Star"
+
+  let mk = patch.metricKey ?? patch.metric_key ?? obj.metricKey ?? obj.metric_key ?? obj.key
+  if mk != none && `${mk}`.trim() != ""
+    archMetricKey = `${mk}`.trim()
+    if !changed.includes("North Star") changed.push("North Star")
+    focusTab = "North Star"
+
+  let mu = patch.metricUnit ?? patch.metric_unit ?? patch.unit ?? obj.unit
+  if mu != none && `${mu}`.trim() != ""
+    archMetricUnit = `${mu}`.trim()
+
+  let dir = `${patch.direction ?? obj.direction ?? ""}`.toLowerCase().trim()
+  if dir == "up" || dir == "maximize" || dir == "max" || dir == "higher"
+    archDirection = "up"
+  else if dir == "down" || dir == "minimize" || dir == "min" || dir == "lower"
+    archDirection = "down"
+
+  let nb = patch.noiseBandPct ?? patch.noise_band_pct ?? obj.noiseBandPct ?? obj.noise_band_pct
+  if nb != none && Number(nb) > 0
+    archNoiseBand = Number(nb)
+
+  let cs = patch.constraint ?? patch.constraints ?? patch.constraintText ?? patch.constraint_text ?? obj.constraintText ?? obj.constraint ?? obj.constraints
+  if cs != none
+    if Array.isArray(cs)
+      archConstraint = cs.map(c => (c?.label != none || c?.key != none) ? `${c.label ?? c.key ?? ""} ${c.op ?? ""} ${c.value ?? ""}`.trim() : `${c}`).filter(s => s != "").join(" && ")
+    else
+      archConstraint = `${cs}`.trim()
+    if archConstraint != ""
+      changed.push("constraints")
+      focusTab = "North Star"
+
+  let pp = patch.protectedPaths ?? patch.protected_paths
+  if pp != none
+    archProtected = Array.isArray(pp) ? pp.map(x => `${x}`).join(", ") : `${pp}`
+    changed.push("protected paths")
+    if focusTab == "" focusTab = "North Star"
+
+  let ln = patch.lanes ?? patch.workstreams
+  if ln != none
+    archLanes = Array.isArray(ln) ? ln.map(x => `${x}`).join(", ") : `${ln}`
+    changed.push("lanes")
+    if focusTab == "" focusTab = "North Star"
+
+  let l0 = patch.l0Cmd ?? patch.l0_cmd ?? patch.l0
+  let l1 = patch.l1Cmd ?? patch.l1_cmd ?? patch.l1
+  let l2 = patch.l2Cmd ?? patch.l2_cmd ?? patch.l2
+  if Array.isArray(patch.rungs)
+    for r in patch.rungs
+      let rid = `${r.id ?? r.rung ?? ""}`.toUpperCase()
+      let rcmd = `${r.command ?? r.cmd ?? ""}`.trim()
+      if rid == "L0" && rcmd != "" l0 = rcmd
+      else if rid == "L1" && rcmd != "" l1 = rcmd
+      else if rid == "L2" && rcmd != "" l2 = rcmd
+  if l0 != none && `${l0}`.trim() != ""
+    archL0Cmd = `${l0}`.trim()
+    changed.push("L0")
+    focusTab = "North Star"
+  if l1 != none && `${l1}`.trim() != ""
+    archL1Cmd = `${l1}`.trim()
+    changed.push("L1")
+    focusTab = "North Star"
+  if l2 != none && `${l2}`.trim() != ""
+    archL2Cmd = `${l2}`.trim()
+    changed.push("L2")
+    focusTab = "North Star"
+
+  let rawTools = patch.tools ?? patch.customTools ?? patch.custom_tools
+  if Array.isArray(rawTools)
+    let nextTools: json[] = [...archCustomTools]
+    for t in rawTools
+      let tn = `${t.name ?? ""}`.trim()
+      let tc = `${t.command ?? t.cmd ?? ""}`.trim()
+      if tn != "" && tc != ""
+        nextTools = [...nextTools.filter(x => `${x.name}` != tn), {name: tn, desc: `${t.desc ?? t.description ?? ""}`, runner: `${t.runner ?? "local"}`, command: tc, returnsImages: `${t.returnsImages ?? t.returns_images ?? "*.png"}`}]
+    archCustomTools = nextTools
+    changed.push("tools")
+    if focusTab == "" focusTab = "Tools & Cloud"
+
+  let rawMcp = patch.mcpServers ?? patch.mcp_servers ?? patch.mcp
+  if Array.isArray(rawMcp)
+    let nextMcp: json[] = [...archMcpServers]
+    for s in rawMcp
+      let sn = `${s.name ?? ""}`.trim()
+      let su = `${s.url ?? ""}`.trim()
+      if sn != "" && su != ""
+        nextMcp = [...nextMcp.filter(x => `${x.url}` != su), {name: sn, url: su, roles: ["master", "worker", "researcher"]}]
+    archMcpServers = nextMcp
+    changed.push("MCP")
+    if focusTab == "" focusTab = "Tools & Cloud"
+
+  let rawConn = patch.connectors ?? patch.computeConnectors ?? patch.compute_connectors
+  if Array.isArray(rawConn)
+    let validIds = allConnectors().map(c => `${c.id}`)
+    let picked = rawConn.map(x => `${x}`.toLowerCase()).filter(x => validIds.includes(x))
+    if picked.length > 0
+      archConnectors = picked
+      changed.push("connectors")
+      if focusTab == "" focusTab = "Tools & Cloud"
+
+  let ld = patch.llmDayCap ?? patch.llm_day_cap ?? bud.llmDay ?? bud.llm_day
+  let cd = patch.computeDayCap ?? patch.compute_day_cap ?? bud.computeDay ?? bud.compute_day
+  let tc = patch.totalCap ?? patch.total_cap ?? bud.total ?? bud.total_cap
+  let ir = patch.idleReap ?? patch.idle_reap_min ?? bud.idleReapMin ?? bud.idle_reap_min
+  if ld != none && Number(ld) > 0
+    archLlmDayCap = Number(ld)
+    changed.push("budgets")
+    if focusTab == "" focusTab = "Models & $"
+  if cd != none && Number(cd) >= 0
+    archComputeDayCap = Number(cd)
+    if !changed.includes("budgets") changed.push("budgets")
+  if tc != none && Number(tc) > 0
+    archTotalCap = Number(tc)
+    if !changed.includes("budgets") changed.push("budgets")
+  if ir != none && Number(ir) >= 5
+    archIdleReap = Number(ir)
+
+  archLastChanged = changed
+  if changed.length > 0
+    archLastPatched = `Updated: ${changed.join(", ")}`
+    if focusTab != ""
+      archRightTab = focusTab
+    saveArchDraft()
+
+fn architectToolSchemas(): json[] = [
+  {type: "function", function: {name: "inspect_folders", description: "Live-inspect all attached workspace folders via the active linked os-daemon relay to get directory trees, languages, package.json/Cargo.toml/Makefile/scripts commands, candidate protected paths, host CLI profilers, and GPUs.", parameters: {type: "object", properties: {refresh: {type: "boolean", description: "Set true to force a fresh live scan through os-daemon even if already scanned."}}}}},
+  {type: "function", function: {name: "read_discovered_file", description: "Read any file inside the attached folders (either from cached scan excerpts or live over the active E2EE os-daemon relay, e.g. 'megalang/Makefile' or 'tokendelivery/README.md').", parameters: {type: "object", properties: {path: {type: "string", description: "Aliased relative path such as '<alias>/<relpath>' (e.g. megalang/README.md)"}}, required: ["path"]}}},
+  {type: "function", function: {name: "browse_folder", description: "List subdirectories on the linked os-daemon machine (useful if an attached folder path has a typo or to find sibling repos).", parameters: {type: "object", properties: {path: {type: "string", description: "Absolute directory path on the daemon (e.g. /home/studio)"}}, required: ["path"]}}},
+  {type: "function", function: {name: "search_web", description: "Search the web (via Exa.ai / Firecrawl) to discover SOTA profilers, benchmark harnesses, MCP servers, optimization techniques, or compute tools for the user's stack.", parameters: {type: "object", properties: {query: {type: "string", description: "Concise web search query"}}, required: ["query"]}}},
+  {type: "function", function: {name: "scrape_url", description: "Fetch clean markdown documentation from a specific URL (e.g. GitHub README or profiler docs) to extract exact CLI flags or MCP endpoints.", parameters: {type: "object", properties: {url: {type: "string", description: "Full https:// URL to scrape"}}, required: ["url"]}}},
+  {type: "function", function: {name: "propose_climb_patch", description: "Live-update the Climb Blueprint panel on the right with concrete, discovered fields. Call this whenever you fix folder paths or refine the North Star, constraints, measurement ladder, custom tools, MCP servers, connectors, or budgets.", parameters: {type: "object", properties: {
+    folders: {type: "array", items: {type: "object", properties: {alias: {type: "string"}, path: {type: "string"}, role: {type: "string"}}}},
+    name: {type: "string"},
+    metricName: {type: "string"},
+    metricKey: {type: "string"},
+    metricUnit: {type: "string"},
+    direction: {type: "string", enum: ["up", "down"]},
+    noiseBandPct: {type: "number"},
+    constraint: {type: "string"},
+    protectedPaths: {type: "array", items: {type: "string"}},
+    lanes: {type: "array", items: {type: "string"}},
+    l0Cmd: {type: "string"},
+    l1Cmd: {type: "string"},
+    l2Cmd: {type: "string"},
+    tools: {type: "array", items: {type: "object", properties: {name: {type: "string"}, desc: {type: "string"}, runner: {type: "string"}, command: {type: "string"}}}},
+    mcpServers: {type: "array", items: {type: "object", properties: {name: {type: "string"}, url: {type: "string"}}}},
+    connectors: {type: "array", items: {type: "string"}},
+    llmDayCap: {type: "number"},
+    computeDayCap: {type: "number"},
+    totalCap: {type: "number"}
+  }}}}
+]
+
+fn architectSystemPrompt(): string
+  return "You are the OS Climb Architect — a principal performance/ML systems partner helping the user design an autonomous hill-climbing studio.\n\nHow to work:\n1. ALWAYS call `inspect_folders` first when the user starts or mentions their repo/folders — it runs LIVE over their linked os-daemon E2EE relay. If any attached folder reports `exists: false` (e.g. a typo in the path), immediately call `browse_folder` on its parent directory to locate the real folder name, call `propose_climb_patch` to fix `folders`, and re-run `inspect_folders(refresh: true)`!\n2. Call `read_discovered_file` (which reads live from their machine over the E2EE relay) on key Makefiles, profiling docs, serving scripts, and benchmark harnesses so your recommendations match exact real commands.\n3. Proactively call `search_web` (and `scrape_url` if useful) whenever discovering SOTA profilers, MCP servers, benchmark tools, or hardware optimization utilities would genuinely help.\n4. CRITICAL: Never just describe a Climb Blueprint in chat text! Whenever you propose or refine ANY concrete setting (name, North Star metricName/metricKey/metricUnit/direction, constraints, protectedPaths, lanes, l0Cmd/l1Cmd/l2Cmd, custom tools, mcpServers, connectors, budgets), you MUST call `propose_climb_patch` BEFORE sending your reply so the live Blueprint pane on the right updates immediately!\n5. Have a crisp, collaborative conversation: ask 2–3 sharp clarifying questions about tradeoffs (North Star vs hard constraints, correctness/golden paths to lock read-only, compute target & budget tolerance) while populating initial working defaults in the Blueprint.\n6. Keep responses concise, scannable, and concrete. Deterministic code gates only (never an LLM judge for the primary benchmark)."
+
+// ---- Multi-Turn Tool-Calling Chat Action ----
+action sendArchitectMsg(textInput: string)
+  let text = textInput.trim()
+  if text == "" || archWorking return
+  if sharedOpenRouterKey == ""
+    archError = "Add your OpenRouter API key in ID OS · AI & Keys (/integrations) to chat with the live Climb Architect."
+    return
+  archError = ""
+  archPrompt = ""
+  archWorking = true
+  archLiveTools = []
+  archStatus = "Thinking…"
+  let uid = b32(crypto.randomBytes(6))
+  archMsgs = [...archMsgs, {id: uid, role: "user", text}]
+  saveArchDraft()
+  let history: json[] = archApiHistory.length == 0 ? [{role: "system", content: architectSystemPrompt()}] : [...archApiHistory]
+  history.push({role: "user", content: text})
+
+  let turnTools: json[] = []
+  let turnSources: json[] = []
+  let finalReply = ""
+  let finalReasoning = ""
+  let step = 0
+  while step < 12
+    step += 1
+    let body: json = {
+      model: archOptChat.mainModel,
+      messages: history,
+      tools: architectToolSchemas(),
+      tool_choice: "auto",
+      max_completion_tokens: 2600
+    }
+    let prov = orProviderObject(archOptChat.mainModel, sharedOrConfig)
+    if prov != none
+      body.provider = prov
+    let res = net.send("POST", `${apiBase()}/chat/completions`, {
+      headers: {authorization: `Bearer ${sharedOpenRouterKey}`, "x-openrouter-title": "OS Climb Architect"},
+      body,
+      timeout: 55000
+    }) else err => none
+    if res == none || !res.ok
+      archError = res == none ? "Couldn't reach OpenRouter." : `OpenRouter returned ${res.status}. Check model/key in ID OS · AI & Keys.`
+      break
+    let choices: json[] = res.json?.choices ?? []
+    let msg: json = choices[0]?.message ?? {}
+    let content = `${msg.content ?? ""}`
+    let reason = `${msg.reasoning ?? msg.reasoning_content ?? ""}`
+    if reason != "" finalReasoning = finalReasoning == "" ? reason : `${finalReasoning}\n${reason}`
+    let calls: json[] = msg.tool_calls ?? []
+    if calls.length == 0
+      finalReply = content
+      history.push({role: "assistant", content})
+      break
+    history.push({role: "assistant", content: content == "" ? none : content, tool_calls: calls})
+    for tc in calls
+      let fnName = `${tc.function?.name ?? ""}`
+      let argStr = `${tc.function?.arguments ?? "{}"}`
+      let args: json = JSON.parse(argStr) else {}
+      let outText = ""
+      if fnName == "inspect_folders"
+        archStatus = "Scanning attached folders via os-daemon relay…"
+        if activeClimbDaemon() != none && (args.refresh == true || archDiscoveredFolders.length == 0)
+          scanFoldersViaRelay()
+        outText = formatDiscoveredFolders(archError)
+      else if fnName == "read_discovered_file"
+        archStatus = `Reading ${args.path ?? "file"} via os-daemon…`
+        outText = toolReadDiscoveredFile(`${args.path ?? ""}`)
+      else if fnName == "browse_folder"
+        archStatus = `Browsing ${args.path ?? "/"} on os-daemon…`
+        outText = toolBrowseFolder(`${args.path ?? "/"}`)
+      else if fnName == "search_web"
+        archStatus = `Searching web: "${args.query ?? ""}"…`
+        let sr = toolSearchWeb(`${args.query ?? ""}`)
+        outText = sr.text
+        for s in sr.sources
+          if !turnSources.some(x => `${x.url}` == `${s.url}`) turnSources.push(s)
+      else if fnName == "scrape_url"
+        archStatus = `Reading ${args.url ?? "page"}…`
+        let sc = toolScrapeUrl(`${args.url ?? ""}`)
+        outText = sc.text
+        for s in sc.sources
+          if !turnSources.some(x => `${x.url}` == `${s.url}`) turnSources.push(s)
+      else if fnName == "propose_climb_patch"
+        archStatus = "Updating live Climb Blueprint…"
+        applyArchitectPatch(args)
+        outText = JSON.stringify({
+          applied: archLastChanged.length > 0,
+          updatedFields: archLastChanged,
+          readiness: `${archReadyCount()}/5`,
+          currentBlueprint: {name: archName, metricName: archMetricName, metricKey: archMetricKey, l0Cmd: archL0Cmd, l1Cmd: archL1Cmd, l2Cmd: archL2Cmd, tools: archCustomTools.length, mcp: archMcpServers.length, connectors: archConnectors}
+        })
+      else
+        outText = `Unknown tool: ${fnName}`
+      let toolRec: json = {id: `${tc.id ?? b32(crypto.randomBytes(4))}`, name: fnName, args: argStr.slice(0, 300), output: outText.slice(0, 1200)}
+      turnTools.push(toolRec)
+      archLiveTools = [...turnTools]
+      history.push({role: "tool", tool_call_id: `${tc.id ?? ""}`, content: outText})
+  archApiHistory = history
+  if finalReply != "" || turnTools.length > 0
+    archMsgs = [...archMsgs, {
+      id: b32(crypto.randomBytes(6)),
+      role: "assistant",
+      text: finalReply == "" ? "Blueprint updated on the right—let me know what you'd like to refine!" : finalReply,
+      reasoning: finalReasoning,
+      tools: turnTools,
+      sources: turnSources
+    }]
+  archLiveTools = []
+  archWorking = false
+  archStatus = ""
+  saveArchDraft()
+
+action submitArchPrompt(p: {text: string, files: {id: string, name: string, type: string, url: string?, size: number?}[]})
+  sendArchitectMsg(p.text)
+
+action resetArchitectChat
+  archMsgs = []
+  archApiHistory = []
+  archError = ""
+  archLastPatched = ""
+  archLiveTools = []
+  journalWrite([{op: "draft.clear"}])
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+  archLastSavedSig = archDraftSig()
+
+// ---- Blueprint Manual Controls ----
+action toggleConnector(id: string)
+  archConnectors = archConnectors.includes(id) ? archConnectors.filter(x => x != id) : [...archConnectors, id]
+  saveArchDraft()
+
+action addArchTool
+  if archToolName.trim() == "" || archToolCmd.trim() == "" return
+  archCustomTools = [...archCustomTools, {name: archToolName.trim(), desc: archToolDesc.trim(), runner: "local", command: archToolCmd.trim(), returnsImages: "*.png"}]
+  archToolName = ""
+  archToolDesc = ""
+  archToolCmd = ""
+  saveArchDraft()
+
+action addArchMcp
+  if archMcpName.trim() == "" || archMcpUrl.trim() == "" return
+  archMcpServers = [...archMcpServers, {name: archMcpName.trim(), url: archMcpUrl.trim(), roles: ["master", "worker", "researcher"]}]
+  archMcpName = ""
+  archMcpUrl = ""
+  saveArchDraft()
+
+action openArchExplorer(role: string)
+  archOrRole = role
+  archOrOpen = true
+
+action pickArchModel(modelId: string)
+  if archOrRole == "subagent"
+    archOptChat = {...archOptChat, subagentModel: modelId}
+  else if archOrRole == "compactor"
+    archOptChat = {...archOptChat, compactorModel: modelId}
+  else
+    archOptChat = {...archOptChat, mainModel: modelId}
+  saveArchDraft()
+
+action launchClimbFromArchitect
+  let id = b32(crypto.randomBytes(8))
+  let name = archName.trim() == "" ? "New Climb" : archName.trim()
+  let lanes = archLanes.split(",").map(s => s.trim()).filter(s => s != "")
+  let prot = archProtected.split(",").map(s => s.trim()).filter(s => s != "")
+  let repos = archFolders.length > 0 ? archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`, role: `${f.role ?? "primary"}`, baseBranch: "main", trunkBranch: "climb/trunk"})) : [{alias: "main", path: "/workspace/my-project", role: "primary", baseBranch: "main", trunkBranch: "climb/trunk"}]
+  journalWrite([
+    {op: "climb.put", id, name, state: "climbing", objective: {metricKey: archMetricKey == "" ? "score" : archMetricKey, label: archMetricName == "" ? "North Star" : archMetricName, unit: archMetricUnit, direction: archDirection, noiseBandPct: archNoiseBand, constraintText: archConstraint}, lanes, repos, protectedPaths: prot, rungs: [{id: "L0", name: "Static & Unit", role: "sanity", command: archL0Cmd}, {id: "L1", name: "Directional Bench", role: "directional", command: archL1Cmd}, {id: "L2", name: "Authoritative Gate", role: "authoritative", command: archL2Cmd}], tools: archCustomTools, mcp: archMcpServers, connectors: archConnectors, budget: {llmDay: archLlmDayCap, computeDay: archComputeDayCap, total: archTotalCap, maxNodes: archMaxNodes, idleReapMin: archIdleReap}, optchat: archOptChat, at: now()},
+    {op: "point.add", climbId: id, id: "P0001", label: "Baseline", value: 100, rung: "L2", accepted: true, at: now()},
+    {op: "feed.add", climbId: id, id: b32(crypto.randomBytes(6)), kind: "sys", text: `Climb "${name}" initialized via Agentic Climb Architect (${repos.length} folder(s), ${archCustomTools.length} custom tool(s), ${archMcpServers.length} MCP server(s)).`, at: now()},
+    {op: "draft.clear"}
+  ])
+  journalCacheSave(cachePath(), cacheKey()?, none) else false
+  archFlightDone = false
+  go(`/c/${id}`)
+
+// ---- Split-Screen Agentic Architect View ----
+component ArchitectPage
+  let ready = archReadyCount()
+  let hasWeb = sharedExaKey != "" || sharedFirecrawlKey != ""
+  let activeModelShort = archOptChat.mainModel.includes("/") ? archOptChat.mainModel.split("/")[1] : archOptChat.mainModel
+  row height=100dvh min-height=0 background=bg color=fg
+    OsRail active="climb"
+    column flex=1 min-width=0 min-height=0
+      // Top Command Bar
+      row flex-shrink=0 gap=8 align-items=center height=52 padding="0 14px" border-bottom="1px solid" border-color=line flex-wrap=wrap
+        IconBtn glyph="chevron-left" label="Back to climbs" press={go("/c")}
+        text "Climb Architect" font-size=15 font-weight=600
+        Badge `${ready}/5 ready` variant=(ready >= 4 ? "secondary" : "outline")
+        if archLastPatched != ""
+          text archLastPatched font-size=12 color=ok
+        else if archDraftSavedAt > 0
+          text "Draft saved" font-size=11.5 color=dim
+        view flex=1
+        if archMsgs.length > 0
+          Button "Sync to Blueprint" press={sendArchitectMsg("Call `propose_climb_patch` right now with the full concrete Climb Blueprint we have discussed (name, metricName, metricKey, metricUnit, direction, constraint, protectedPaths, lanes, l0Cmd, l1Cmd, l2Cmd, tools, mcpServers, connectors, budgets).")} variant="outline" size="xs" disabled=archWorking
+        ScrubGuardButton
+        if !screen.phone
+          select value=archTemplate change={applyTemplate(it)} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12
+            option "Templates…" value="custom"
+            option "GPU Kernels & Inference" value="gpu"
+            option "ML Training & Loss" value="ml"
+            option "Systems / Rust / DB" value="systems"
+            option "Agent / Prompt Eval" value="eval"
+        Button "Launch Climb" press=launchClimbFromArchitect size="xs"
+      // Mobile Switcher (<640px)
+      if screen.phone
+        row flex-shrink=0 gap=4 padding="6px 12px" border-bottom="1px solid" border-color=line
+          Tabs value=archMobilePane options=["Chat", "Blueprint"]
+      // Split Body
+      row flex=1 min-height=0
+        // ── LEFT PANE: Conversational Agentic Architect ──
+        if !screen.phone || archMobilePane == "Chat"
+          column flex=1 min-width=0 min-height=0 border-right=(screen.phone ? "none" : "1px solid") border-color=line
+            // Discovery & Capability Strip
+            row flex-shrink=0 gap=6 align-items=center padding="8px 14px" border-bottom="1px solid" border-color=line background=card flex-wrap=wrap font-size=12
+              let liveD = activeClimbDaemon()
+              Button `Folders (${archFolders.length}${archTotalDiscoveredCmds() > 0 ? ` · ${archTotalDiscoveredCmds()} cmds` : ""})` press={archRightTab = "Folders"; archMobilePane = "Blueprint"} variant="outline" size="xs"
+                icon "folder" size=12
+              if liveD != none
+                Button (archScanning ? "Scanning…" : `Scan via ${liveD.name}`) press=scanFoldersViaRelay variant="default" size="xs" disabled=archScanning
+                  icon "terminal" size=12
+              else
+                Button "Link os-daemon" press={clLinkOpen = true} variant="outline" size="xs"
+                  icon "link" size=12
+              Button "Pick local files" press=pickLocalRepoFiles variant="ghost" size="xs"
+                icon "upload" size=12
+              if hasWeb
+                Badge "Web Search On" variant="secondary"
+              else
+                a "Enable Exa / Firecrawl" href=`${appIdOrigin()}/integrations` font-size=11.5 color=dim text-decoration=underline
+              view flex=1
+              Button activeModelShort press={openArchExplorer("main")} variant="ghost" size="xs"
+                icon "sparkles" size=12
+              if archMsgs.length > 0
+                IconBtn glyph="rotate-ccw" label="Reset Architect chat" press=resetArchitectChat
+            if archScanSummary != ""
+              row flex-shrink=0 gap=8 align-items=center padding="6px 14px" border-bottom="1px solid" border-color=line font-size=12 color=ok
+                icon "check" size=13 color=ok
+                text archScanSummary flex=1
+                Button "Ask Architect to analyze" press={sendArchitectMsg("Inspect my scanned folders and host tools, then propose the best North Star metric, hard constraints, L0/L1/L2 ladder, custom profiler tools, and any helpful MCP servers.")} variant="outline" size="xs" disabled=archWorking
+            // Chat Stream
+            view flex=1 min-height=0
+              Chat stuck=archChatEnd
+                column width="min(760px, 100%)" margin="0 auto" gap=16 padding="16px 16px 8px"
+                  if archMsgs.length == 0
+                    column gap=12 padding="18px 0"
+                      row gap=8 align-items=center
+                        icon "sparkles" size=18
+                        text "Design your climb together" font-size=17 font-weight=600
+                      text "Attach one or more folders (via local file pick or `os-daemon inspect`) and chat with the Architect. It inspects your scripts/benchmarks/profilers, searches the web for SOTA tools & MCP servers, asks clarifying questions about your North Star, and fills out the live Climb Blueprint on the right." font-size=13.5 color=dim line-height=1.55
+                      if sharedOpenRouterKey == ""
+                        row gap=8 align-items=center padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=card font-size=12.5
+                          text "No OpenRouter key set yet." color=warn flex=1
+                          a "Add in ID OS · AI & Keys" href=`${appIdOrigin()}/integrations` font-weight=600 color=fg text-decoration=underline
+                      Suggestions
+                        Suggestion suggestion="Inspect my attached folders and propose a North Star, measurement ladder, and custom profiler tools" press={sendArchitectMsg("Inspect my attached folders and propose a North Star, measurement ladder, and custom profiler tools")}
+                        Suggestion suggestion="Search the web for the best GPU/systems profilers and MCP servers for my stack" press={sendArchitectMsg("Search the web for the best GPU/systems profilers and MCP servers for my stack")}
+                        Suggestion suggestion="Help me pick between throughput vs. latency as my North Star and hard constraints" press={sendArchitectMsg("Help me pick between throughput vs. latency as my North Star and hard constraints")}
+                        Suggestion suggestion="Design a budget-safe Nebius + Modal GPU climb with protected harness paths" press={sendArchitectMsg("Design a budget-safe Nebius + Modal GPU climb with protected harness paths")}
+                  for m in archMsgs key=m.id
+                    if m.role == "user"
+                      Message from="user"
+                        MessageContent
+                          Bubble align="end" variant="muted"
+                            BubbleContent
+                              text `${m.text}` white-space=pre-wrap
+                    else
+                      let toolsList: json[] = m.tools ?? []
+                      let srcList: json[] = m.sources ?? []
+                      Message from="assistant"
+                        MessageContent
+                          if `${m.reasoning ?? ""}` != ""
+                            Reasoning isStreaming=false defaultOpen=false
+                              ReasoningTrigger isStreaming=false
+                              ReasoningContent text=`${m.reasoning}`
+                          for tc in toolsList key=tc.id
+                            Tool defaultOpen=false state="output-available"
+                              ToolHeader toolName=`${tc.name}` title=`${tc.name}(${`${tc.args ?? ""}`.slice(0, 64)})` state="output-available"
+                              ToolContent
+                                ToolOutput output=`${tc.output ?? ""}`
+                          if srcList.length > 0
+                            Sources defaultOpen=false
+                              SourcesTrigger count=srcList.length
+                              SourcesContent
+                                for src in srcList key=src.url
+                                  Source href=`${src.url}` title=`${src.title}`
+                          MessageResponse text=`${m.text}`
+                  if archWorking
+                    column gap=8
+                      for tc in archLiveTools key=tc.id
+                        Tool defaultOpen=false state="output-available"
+                          ToolHeader toolName=`${tc.name}` title=`${tc.name}(${`${tc.args ?? ""}`.slice(0, 64)})` state="output-available"
+                          ToolContent
+                            ToolOutput output=`${tc.output ?? ""}`
+                      row gap=8 align-items=center padding="8px 12px" background=card border-radius=8 font-size=12.5 color=dim
+                        icon "sparkles" size=14
+                        text (archStatus == "" ? "Architect is working…" : archStatus)
+                  if archError != ""
+                    text archError font-size=12.5 color=danger
+            // Composer
+            column flex-shrink=0 padding="8px 16px 14px" border-top="1px solid" border-color=line
+              view width="min(760px, 100%)" margin="0 auto"
+                PromptInput value=archPrompt status=(archWorking ? "streaming" : "ready") placeholder="Describe what you want to optimize, ask to search for tools/MCPs, or answer the Architect's questions…" submit=submitArchPrompt
+                  PromptInputFooter
+                    PromptInputTools
+                      text "Tools: inspect_folders · read_file · search_web · scrape_url · live blueprint patch" font-size=11 color=dim
+                    PromptInputSubmit status=(archWorking ? "streaming" : "ready") press={archWorking = false}
+        // ── RIGHT PANE: Live Synced Editable Climb Blueprint ──
+        if !screen.phone || archMobilePane == "Blueprint"
+          column width=(screen.phone ? "100%" : "460px") flex-shrink=0 min-height=0 background=bg
+            // Always-visible Live Blueprint Snapshot Card
+            column flex-shrink=0 gap=4 padding="10px 14px" border-bottom="1px solid" border-color=line background=card
+              row justify-content=space-between align-items=center gap=8
+                text (archName.trim() == "" ? "Untitled Climb Blueprint" : archName) font-size=13.5 font-weight=600 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                Badge `${ready}/5` variant=(ready >= 4 ? "secondary" : "outline")
+              row gap=8 flex-wrap=wrap font-size=11.5 color=dim
+                text `North Star: ${archMetricName == "" ? "—" : `${archMetricName} (${archDirection == "up" ? "↑" : "↓"} ${archMetricUnit})`}`
+                text `· L0${archL0Cmd != "" ? "✓" : "○"} L1${archL1Cmd != "" ? "✓" : "○"} L2${archL2Cmd != "" ? "✓" : "○"}`
+                text `· ${archCustomTools.length} tools · ${archMcpServers.length} MCP · $${archLlmDayCap}/$${archComputeDayCap}/d`
+            row flex-shrink=0 gap=4 align-items=center height=44 padding="0 10px" border-bottom="1px solid" border-color=line overflow-x=auto
+              Tabs value=archRightTab options=["Folders", "North Star", "Tools & Cloud", "Models & $"]
+            column flex=1 min-height=0 overflow-y=auto padding=14 gap=14
+              if archRightTab == "Folders"
+                Section title="Attached Folders (Multi-Folder)" note="Attach 1..N repositories or data/harness folders so the Architect and workers know what tools exist."
+                  column gap=8 padding="8px 0"
+                    for f in archFolders key=f.alias
+                      row gap=8 align-items=center padding="8px 10px" background=card border-radius=7
+                        icon "folder" size=14 color=dim
+                        column flex=1 min-width=0 gap=1
+                          row gap=6 align-items=center
+                            text `${f.alias}` font-family=mono() font-size=12.5 font-weight=600
+                            Badge `${f.role ?? "primary"}` variant="outline"
+                          text `${f.path}` font-family=mono() font-size=11.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+                        Button "×" press={removeArchFolder(`${f.alias}`)} variant="ghost" size="xs"
+                    row gap=6 flex-wrap=wrap align-items=center
+                      view width=96
+                        OsField value=archAddAlias placeholder="alias" code=true
+                      view flex=1 min-width=140
+                        OsField value=archAddPath placeholder="/path/to/folder" code=true
+                      select value=archAddRole height=38 padding="0 6px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12
+                        option "Primary" value="primary"
+                        option "Companion" value="companion"
+                        option "Read-only" value="readonly"
+                      Button "+ Add" press=addArchFolder variant="outline" size="sm"
+                Section title="Inspect Commands, Scripts & Host Tools" note="Scans live over your linked os-daemon E2EE relay (or import/pick locally if offline)."
+                  column gap=10 padding="8px 0"
+                    let liveD2 = activeClimbDaemon()
+                    row gap=8 flex-wrap=wrap align-items=center
+                      if liveD2 != none
+                        Button (archScanning ? "Scanning via relay…" : `Scan all folders via ${liveD2.name}`) press=scanFoldersViaRelay size="sm" disabled=archScanning
+                      else
+                        Button "Link os-daemon" press={clLinkOpen = true} size="sm"
+                      Button "Pick local files" press=pickLocalRepoFiles variant="outline" size="sm"
+                      Button "Paste JSON" press={archImportOpen = true} variant="ghost" size="sm"
+                    CmdCopyRow label="Or scan all attached folders on your machine with os-daemon:" cmd=archInspectCliCmd()
+                    if archHostTools.length > 0 || archGpuInfo != ""
+                      column gap=4 padding=10 background=card border-radius=8
+                        text "Detected Host Environment" font-size=12 font-weight=600
+                        if archGpuInfo != ""
+                          text `GPUs: ${archGpuInfo}` font-family=mono() font-size=11.5 color=ok
+                        text `CLIs: ${archHostTools.join(", ")}` font-family=mono() font-size=11.5 color=dim
+                    for df in archDiscoveredFolders key=df.alias
+                      column gap=4 padding=10 border="1px solid" border-color=line border-radius=8
+                        row justify-content=space-between align-items=center
+                          text `${df.alias}/` font-family=mono() font-size=12.5 font-weight=600
+                          text `${(df.languages ?? []).join(" · ")} · ${(df.commands ?? []).length} cmds` font-size=11.5 color=dim
+                        for c in (df.commands ?? []).slice(0, 8) key=c.command
+                          text `${c.source}: ${c.command}` font-family=mono() font-size=11 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+              else if archRightTab == "North Star"
+                Section title="Climb Identity & North Star" note="Deterministic code gate — never an LLM judge for the primary benchmark."
+                  column gap=10 padding="8px 0"
+                    OsField value=archName placeholder="Climb name (e.g. DeepSeek-V4.1-Flash B200)"
+                    OsField value=archLanes placeholder="Parallel lanes (e.g. kernels, runtime, schedule)"
+                    row gap=8 flex-wrap=wrap
+                      view flex=1 min-width=150
+                        OsField value=archMetricName placeholder="Metric label (e.g. Tokens/sec)"
+                      view width=110
+                        OsField value=archMetricKey placeholder="JSON key" code=true
+                      view width=90
+                        OsField value=archMetricUnit placeholder="Unit"
+                    row gap=8 align-items=center
+                      select value=archDirection flex=1 height=38 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
+                        option "Maximize (↑ higher is better)" value="up"
+                        option "Minimize (↓ lower is better)" value="down"
+                      text `Noise ±${archNoiseBand}%` font-size=12 color=dim
+                    OsField value=archConstraint placeholder="Hard constraints (e.g. exact == 1 && p90_ttft_ms <= 400)" code=true
+                    OsField value=archProtected placeholder="Protected read-only paths (harness, tests/goldens)" code=true
+                Section title="Measurement Ladder (L0 → L2)" note="Cheap rungs iterate fast; L2 enters the authoritative chart."
+                  column gap=8 padding="8px 0"
+                    text "L0 · Fast Sanity & Unit Tests (seconds)" font-size=12 color=dim
+                    OsField value=archL0Cmd placeholder="e.g. cargo check && cargo test" code=true
+                    text "L1 · Directional Benchmark (seconds–minutes)" font-size=12 color=dim
+                    OsField value=archL1Cmd placeholder="e.g. ./harness/l1_bench.sh --json" code=true
+                    text "L2 · Authoritative Gate (headline chart)" font-size=12 color=dim
+                    OsField value=archL2Cmd placeholder="e.g. ./harness/l2_full.sh --json" code=true
+              else if archRightTab == "Tools & Cloud"
+                Section title="Custom Worker CLI & Profiler Tools" note="PNG outputs auto-attach for vision-capable models."
+                  column gap=8 padding="8px 0"
+                    if archCustomTools.length == 0
+                      text "Ask the Architect to recommend profilers for your stack, or add one manually." font-size=12 color=dim
+                    for t in archCustomTools key=t.name
+                      row gap=8 align-items=center padding="8px 10px" background=card border-radius=7
+                        column flex=1 min-width=0 gap=1
+                          text `${t.name}` font-family=mono() font-size=12.5 font-weight=600
+                          if `${t.desc ?? ""}` != ""
+                            text `${t.desc}` font-size=11.5 color=dim
+                          text `${t.command}` font-family=mono() font-size=11 color=dim
+                        Button "×" press={archCustomTools = archCustomTools.filter(x => `${x.name}` != `${t.name}`)} variant="ghost" size="xs"
+                    OsField value=archToolName placeholder="tool_name (e.g. ncu_profile)" code=true
+                    OsField value=archToolDesc placeholder="What it measures"
+                    row gap=6
+                      view flex=1
+                        OsField value=archToolCmd placeholder="./scripts/profile.sh --out {{artifact_dir}}" code=true
+                      Button "+ Add" press=addArchTool variant="outline" size="sm"
+                Section title="MCP Servers" note="Routed through the fail-closed redactor."
+                  column gap=8 padding="8px 0"
+                    for s in archMcpServers key=s.url
+                      row gap=8 align-items=center padding="8px 10px" background=card border-radius=7
+                        Two title=`${s.name}` sub=`${s.url}`
+                        Button "×" press={archMcpServers = archMcpServers.filter(x => `${x.url}` != `${s.url}`)} variant="ghost" size="xs"
+                    row gap=6 flex-wrap=wrap
+                      view width=120
+                        OsField value=archMcpName placeholder="Name"
+                      view flex=1 min-width=140
+                        OsField value=archMcpUrl placeholder="https://…/mcp" code=true
+                      Button "+ Add" press=addArchMcp variant="outline" size="sm"
+                Section title="Cloud Compute Connectors" note="3-layer runaway-cost guards (deadline, self-destruct, idle reaper)."
+                  column gap=6 padding="8px 0"
+                    for conn in allConnectors() key=conn.id
+                      let on = archConnectors.includes(`${conn.id}`)
+                      row gap=10 align-items=center padding="8px 10px" border="1px solid" border-color=(on ? "fg" : "line") border-radius=8 cursor=pointer press={toggleConnector(`${conn.id}`)}
+                        Checkbox "" value=on change={toggleConnector(`${conn.id}`)}
+                        Two title=`${conn.name}` sub=`${conn.desc}`
+              else
+                OptChatCostPanel cfg=archOptChat catalog=clCatalog change={archOptChat = it} pickRole=openArchExplorer
+                Section title="Hard Spend Caps & Safety" note="80% warning, 100% auto-pause."
+                  column gap=10 padding="8px 0"
+                    row gap=10 flex-wrap=wrap
+                      column gap=4 flex=1 min-width=150
+                        text `LLM Daily Cap ($${archLlmDayCap})` font-size=12 color=dim
+                        Slider value=archLlmDayCap min=5 max=500 step=5
+                      column gap=4 flex=1 min-width=150
+                        text `Compute Daily Cap ($${archComputeDayCap})` font-size=12 color=dim
+                        Slider value=archComputeDayCap min=0 max=2000 step=25
+                      column gap=4 flex=1 min-width=150
+                        text `Total Cap ($${archTotalCap})` font-size=12 color=dim
+                        Slider value=archTotalCap min=25 max=10000 step=25
+                      column gap=4 width=140
+                        text `Idle Reaper (${archIdleReap}m)` font-size=12 color=dim
+                        Slider value=archIdleReap min=5 max=60 step=5
+                    column gap=6 padding=12 background=card border-radius=8
+                      row justify-content=space-between align-items=center
+                        text "Pre-Launch Flight-Check" font-size=13 font-weight=600
+                        Button (archFlightDone ? "✓ Verified" : "Run Flight-Check") press={archFlightDone = true} variant="outline" size="xs"
+                      text `${archFolders.length > 0 ? "✓" : "○"} ${archFolders.length} folder(s) attached (${archTotalDiscoveredCmds()} commands discovered)` font-size=12 color=(archFolders.length > 0 ? "ok" : "dim")
+                      text `${archMetricKey != "" ? "✓" : "○"} North Star (${archMetricKey == "" ? "not set" : archMetricKey}) & deterministic gate armed` font-size=12 color=(archMetricKey != "" ? "ok" : "dim")
+                      text `${archFlightDone ? "✓" : "○"} Protected paths (${archProtected}) & 7-boundary secret redactor armed` font-size=12 color=(archFlightDone ? "ok" : "dim")
+                    Button "Launch Climb" press=launchClimbFromArchitect width=100% size="lg"
+    ClimbLinkDialog
+    ScrubGuardModal
+    Dialog open=archImportOpen title="Import os-daemon Folder Discovery" description="Run this command on your machine to scan 1..N folders (redacted locally) and paste the JSON output below." width=620 max-width="95vw"
+      column gap=12
+        CmdCopyRow label="Run on your machine" cmd=archInspectCliCmd()
+        textarea value=archImportJson rows=8 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font-family=mono() font-size=12 placeholder='{"scannedAt": ..., "hostTools": [...], "folders": [...]}'
+        if archImportSaid != ""
+          text archImportSaid font-size=12.5 color=danger
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={archImportOpen = false} variant="ghost" size="sm"
+          Button "Import scan" press=importDaemonManifest size="sm" disabled=(archImportJson.trim() == "")
+    OpenRouterExplorer open=archOrOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=(archOrRole == "subagent" ? archOptChat.subagentModel : (archOrRole == "compactor" ? archOptChat.compactorModel : archOptChat.mainModel)) config=sharedOrConfig title=`Choose ${archOrRole} model for Climb` select=pickArchModel saveConfig={clSaid = "Save global provider rules in ID OS · AI & Keys"}

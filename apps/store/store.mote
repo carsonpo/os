@@ -1,0 +1,213 @@
+// The vault's block store (docs/PROTOCOL.md §8.7), at store.os.software: a program with no page,
+// no accounts and no cookies. It is on an origin of its own so that nothing a browser sends it
+// names the person (the vault's page, which does sign in, is at vault.os.software). It must
+// never read a session: no route here calls `auth`, and none may.
+//
+// It keeps blocks of exactly 4096 bytes under a path, and knows nothing of who wrote them:
+// `b/{locator}` a vault's block, `e/{hour}/{locator}` a share's (gone after that hour). Anyone may
+// read a block (GET, HEAD). A block is made once (PUT: 201, and 409 for whoever comes second) and
+// deleted by showing the token its locator is the hash of (DELETE). Every PUT and DELETE carries a
+// proof of work bound to its method, path and body (`osid-pow`).
+//
+// "Made once" holds because the PUT asks whether the path is there and adds the block inside one
+// `atomic` block: one write turn, one at a time across every back end at the database.
+//
+// Settings: APP_ORIGINS (origins allowed to call it from a browser, comma-separated: the vault's),
+// POW_BITS (the work asked for; 18 unless said).
+model Block
+  path: string key
+  data: bytes
+  // An expiring block's hour, 0 for one that stays: what the hourly sweep asks by.
+  hour: number = 0
+  index hour
+
+// ---- §9.2 the proof of work: "{ts}.{b32(nonce)}", a digest with `bits` zero bits in front.
+
+fn storePowOk(header: string?, method: string, path: string, body: bytes, bits: number): bool
+  let m = (header ?? "").split(".")
+  if m.length != 2 || !re.test(m[0], r"^\d{1,12}$") || !re.test(m[1], r"^[a-z2-7]{26}$")
+    return false
+  if Math.abs(Math.floor(now() / 1000) - Number(m[0])) > 300
+    return false
+  let nonce = unb32(m[1]) else bytes.new(0)
+  if nonce.length != 16
+    return false
+  return leadingZeros(sha([vaultPowPrefix(Number(m[0]), method, path, body)?, nonce])?, bits)
+
+// ---- §8.7 what may be stored: a path of the two kinds, 4096 bytes that begin 0x01, and a
+// region that looks like ciphertext (it does not pack, and its bytes are evenly spread).
+
+fn storeKindOf(path: string): string
+  if re.test(path, r"^b/[a-z2-7]{26}$")
+    return "b"
+  return re.test(path, r"^e/\d{1,10}/[a-z2-7]{26}$") ? "e" : ""
+
+fn storeChiSquare(region: bytes): number
+  let counts: number[] = []
+  while counts.length < 256
+    counts.push(0)
+  for b in region
+    counts[b] += 1
+  let expected = region.length / 256
+  let x = 0
+  for c in counts
+    x += (c - expected) * (c - expected) / expected
+  return x
+
+fn storeLooksRandom(region: bytes): string
+  if storeChiSquare(region) > 400
+    return "V4: byte distribution is not uniform"
+  // (zip.gzip is DEFLATE with 18 bytes around it.)
+  if zip.gzip(region)?.length - 18 < region.length * 0.98
+    return "V3: content is compressible"
+  return ""
+
+// "" if `body` may be stored at `path`, else why not.
+fn storeRefusal(path: string, body: bytes): string
+  let kind = storeKindOf(path)
+  if kind == ""
+    return "V2: invalid path"
+  if body.length != 4096 || body[0] != 1
+    return "V1: objects are exactly 4096 bytes and start with 0x01"
+  let hourNow = Math.floor(now() / 3600000)
+  if kind == "e"
+    let hour = Number(path.split("/")[1])
+    if hour <= hourNow || hour > hourNow + 720
+      return "expiry must be 1-720 hours from now"
+  return storeLooksRandom(body.slice(1))?
+
+// ---- §8.7 the endpoints
+
+fn storeSaid(words: string, status: number) = {status, text: words}
+
+fn storeBits(): number = Number(env("POW_BITS") || "18")
+
+fn storeRead(path: string)
+  if storeKindOf(path) == ""
+    return storeSaid("invalid path", 400)
+  let block = Block.get(path)?
+  if block == none
+    return storeSaid("not found", 404)
+  return {status: 200, bytes: block.data}
+
+// What every PUT and DELETE shows first: the work.
+fn storeRefused(req: request, path: string, body: bytes): string
+  if !storePowOk(req.header("osid-pow"), req.method, path, body, storeBits())?
+    return "bad pow"
+  return ""
+
+fn storePut(req: request, path: string)
+  if storeKindOf(path) == ""
+    return storeSaid("invalid path", 400)
+  if Number(req.header("content-length") ?? "0") > 4096
+    return storeSaid("too large", 413)
+  let body = req.bytes()?
+  if body.length > 4096
+    return storeSaid("too large", 413)
+  let no = storeRefused(req, path, body)?
+  if no != ""
+    return storeSaid(no, 403)
+  let why = storeRefusal(path, body)?
+  if why != ""
+    return storeSaid(why, 400)
+  // Made once: whether it is there is asked, and it is added, in one turn of writes. Whoever
+  // comes second finds it there and is told 409.
+  let hour = storeKindOf(path) == "e" ? Number(path.split("/")[1]) : 0
+  let made = false
+  atomic
+    if !Block.has({path})?
+      Block.add({path, data: body, hour})?
+      made = true
+  return made ? storeSaid("created", 201) : storeSaid("exists", 409)
+
+fn storeRemove(req: request, path: string)
+  let kind = storeKindOf(path)
+  if kind == ""
+    return storeSaid("invalid path", 400)
+  if Number(req.header("content-length") ?? "0") > 4096
+    return storeSaid("too large", 413)
+  let token = req.bytes()?
+  if token.length > 4096
+    return storeSaid("too large", 413)
+  let no = storeRefused(req, path, token)?
+  if no != ""
+    return storeSaid(no, 403)
+  if token.length != 32
+    return storeSaid("token must be 32 bytes", 400)
+  if path.slice(-26) != b32(vaultLocatorOfToken(token)?)
+    return storeSaid("bad token", 403)
+  if Block.del(path)? == 0
+    return storeSaid("not found", 404)
+  return {status: 204}
+
+server route GET "/v1/pow"(req) cors=setting.list("APP_ORIGINS")
+  return {json: {d: storeBits(), now: Math.floor(now() / 1000)}}
+
+// (A HEAD is answered by these too: the same status and headers, and no body.)
+server route GET "/v1/:kind/:id"(req) cors=setting.list("APP_ORIGINS")
+  return storeRead(`${req.params.kind}/${req.params.id}`)?
+
+server route GET "/v1/e/:hour/:id"(req) cors=setting.list("APP_ORIGINS")
+  return storeRead(`e/${req.params.hour}/${req.params.id}`)?
+
+server route PUT "/v1/:kind/:id"(req) limit 600 per minute by ip cors={origins: setting.list("APP_ORIGINS"), headers: ["content-type", "osid-pow"], maxAge: 86400}
+  return storePut(req, `${req.params.kind}/${req.params.id}`)?
+
+server route PUT "/v1/e/:hour/:id"(req) limit 600 per minute by ip cors={origins: setting.list("APP_ORIGINS"), headers: ["content-type", "osid-pow"], maxAge: 86400}
+  return storePut(req, `e/${req.params.hour}/${req.params.id}`)?
+
+server route DELETE "/v1/:kind/:id"(req) limit 600 per minute by ip cors={origins: setting.list("APP_ORIGINS"), headers: ["content-type", "osid-pow"], maxAge: 86400}
+  return storeRemove(req, `${req.params.kind}/${req.params.id}`)?
+
+server route DELETE "/v1/e/:hour/:id"(req) limit 600 per minute by ip cors={origins: setting.list("APP_ORIGINS"), headers: ["content-type", "osid-pow"], maxAge: 86400}
+  return storeRemove(req, `e/${req.params.hour}/${req.params.id}`)?
+
+// §9.5: every hour, the shares whose hour has passed go.
+server every 3600000
+  Block.del({hour: between(1, Math.floor(now() / 3600000) - 1)})?
+
+// ---- Tests that need no request (`mote test apps/store/app.mote`). The HTTP cases are
+// test/store/http.mjs.
+
+fn storeRandomBlock(): bytes
+  let b = crypto.randomBytes(4096)
+  b[0] = 1
+  return b
+
+test "store: honest blocks always pass"
+  let i = 0
+  let refusedOne = ""
+  while i < 3000
+    let why = storeRefusal("b/aaaaaaaaaaaaaaaaaaaaaaaaaa", storeRandomBlock())?
+    if why != ""
+      refusedOne = why
+    i += 1
+  expect refusedOne == ""
+
+test "store: the chi-square of random bytes is small, of zeros large"
+  expect storeChiSquare(crypto.randomBytes(4095)) < 400
+  expect storeChiSquare(bytes.new(4095)) > 100000
+
+test "store: a path is of one of two kinds"
+  expect storeKindOf("b/aaaaaaaaaaaaaaaaaaaaaaaaaa") == "b"
+  expect storeKindOf("h/aaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+  expect storeKindOf("e/123456/aaaaaaaaaaaaaaaaaaaaaaaaaa") == "e"
+  expect storeKindOf("b/short") == ""
+  expect storeKindOf("x/aaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+  expect storeKindOf("b/AAAAAAAAAAAAAAAAAAAAAAAAAA") == ""
+  expect storeKindOf("b/aaaaaaaaaaaaaaaaaaaaaaaaaa/") == ""
+  expect storeKindOf("e/12345678901/aaaaaaaaaaaaaaaaaaaaaaaaaa") == ""
+
+test "store: a share's blocks go when their hour has passed"
+  clock "2026-03-01T09:30"
+  let hour = Math.floor(now() / 3600000)
+  trusted
+    Block.add({path: "e/1/aaaaaaaaaaaaaaaaaaaaaaaaaa", data: storeRandomBlock(), hour: hour + 1})?
+    Block.add({path: "b/aaaaaaaaaaaaaaaaaaaaaaaaaa", data: storeRandomBlock()})?
+  clock +1 hour
+  trusted
+    expect Block.count({}) == 2
+  clock +2 hours
+  trusted
+    expect Block.count({}) == 1
+    expect Block.has({path: "b/aaaaaaaaaaaaaaaaaaaaaaaaaa"})

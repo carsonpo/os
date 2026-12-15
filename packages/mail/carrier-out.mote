@@ -1,0 +1,30 @@
+// Mail out, the same for any carrier (PLAN.md §7.2, §19.1): `deliver` is the one way mail leaves;
+// the program says how in `mailCarry` (Cloudflare Email Service today). Nothing else in the
+// codebase may name the carrier.
+
+// A message leaving for outside.
+shape OutFile
+  name: string
+  type: string
+  data: bytes
+
+shape Outgoing
+  from: string
+  to: string[]
+  subject: string
+  text: string
+  html: string
+  inReplyTo: string
+  key: string
+  files: OutFile[]
+
+wants fn mailCarry(o: Outgoing): string = ""
+
+// ── Out ───────────────────────────────────────────────────────────────────────────────────
+
+// A message to outside, handed to the carrier. Its id from the carrier, or a failure.
+fn deliver(o: Outgoing): string
+  if o.to.length == 0 fail("A message is to someone.", {kind: "invalid"})?
+  let id = mailCarry(o)?
+  if id == "" fail("No carrier is set up to send mail.", {kind: "unavailable"})?
+  return id

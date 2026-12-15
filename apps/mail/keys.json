@@ -1,0 +1,5 @@
+{
+  "note": "The operator's signing key (base64url), compiled into the mail page: a recipient's handle is believed only when signed by it (PROTOCOL §6.1), whatever the server says. development counts only while the page is on http://localhost.",
+  "production": "kTsb4QtOXIBV270jyZbv4QnZ0rW8Pb7_YjKAEb14evY",
+  "development": "0B4hTAcMm01-xp3Ll3yBDKADvX0u-uuhduYSvvGEn88"
+}

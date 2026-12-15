@@ -1,0 +1,5 @@
+{
+  "note": "Where the model API is. `development` counts only while this page is on http://localhost: the stand-in of test/chat/openrouter-standin.mjs.",
+  "production": "https://openrouter.ai/api/v1",
+  "development": "http://localhost:4889/api/v1"
+}

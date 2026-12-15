@@ -1,0 +1,552 @@
+// os.software: the landing page. One static page, no back end.
+// Run: mote dev apps/www/app.mote
+app "OS" "Mail, chat, code and climb that only you can read" accent=#111111 edges=cover url="https://os.software"
+
+root var-bg=(screen.dark ? "#0f0f0f" : "#ffffff") var-fg=(screen.dark ? "#ededed" : "#111111") var-dim=(screen.dark ? "#8b8b8b" : "#6f6f6f") var-card=(screen.dark ? "#1a1a1a" : "#f5f5f5") var-line=(screen.dark ? "#262626" : "#e8e8e8") var-accent=(screen.dark ? "#ededed" : "#111111") var-ok=(screen.dark ? "#4cc38a" : "#18794e") var-warn=(screen.dark ? "#e2a336" : "#ad5700") var-danger=(screen.dark ? "#ff6369" : "#cd2b31") font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size=16 -webkit-font-smoothing="antialiased" scroll-behavior="smooth"
+
+fn mono(): string = "ui-monospace, 'SF Mono', Menlo, monospace"
+fn glyphs(): string[] = [icon("lock"), icon("shield-check"), icon("shield-question"), icon("badge-check"), icon("check"), icon("circle-dashed"), icon("circle-check"), icon("triangle-alert"), icon("key-round"), icon("usb"), icon("fingerprint"), icon("file-key-2"), icon("terminal"), icon("trending-up"), icon("sparkles"), icon("folder"), icon("shield"), icon("arrow-up-right")]
+
+// ---- Parts.
+
+component Wrap
+  column width=100% max-width=1080 box-sizing=border-box margin="0 auto" padding="0 28px"
+    phone padding="0 20px"
+    slot
+
+component Cta(label: string, to: string, solid: bool)
+  link label href=to text-decoration=none display=inline-flex align-items=center justify-content=center height=42 padding="0 18px" border-radius=8 font-size=15 font-weight=500 border="1px solid" border-color=(solid ? "transparent" : "line") background=(solid ? "fg" : "transparent") color=(solid ? "bg" : "fg") transition="opacity 120ms, background 120ms"
+    hover opacity=(solid ? 0.85 : 1) background=(solid ? "fg" : "card")
+
+// A short fact with a small icon.
+component Note(glyph: string, tone: string?)
+  row display=inline-flex gap=6 align-items=center min-width=0 font-size=12.5 color=(tone == "warn" ? "warn" : (tone == "danger" ? "danger" : "dim"))
+    icon glyph size=13 flex-shrink=0 stroke-width=1.75 color=(tone == "ok" ? "ok" : (tone == "warn" ? "warn" : (tone == "danger" ? "danger" : "dim")))
+    slot
+
+// A picture of the product, drawn in markup.
+component Shot
+  column border="1px solid" border-color=line border-radius=12 overflow=hidden background=bg font-size=14 text-align=left
+    slot
+
+component Face(name: string, size: number)
+  view width=size height=size flex-shrink=0 border-radius=50% display=flex align-items=center justify-content=center background=card color=dim font-weight=500 font-size=(size * 0.38)
+    text name.split(" ").map(w => w.slice(0, 1)).join("").slice(0, 2)
+
+// One part of the product: words on one side, a picture on the other.
+component Feature(id: string, kicker: string, title: string, body: string, points: string[], flip: bool)
+  view id=id border-top="1px solid" border-color=line scroll-margin-top=56
+    Wrap
+      grid grid-template-columns=(screen.phone ? "1fr" : (flip ? "6fr 5fr" : "5fr 6fr")) grid-template-areas=(screen.phone ? "'words' 'shot'" : (flip ? "'shot words'" : "'words shot'")) gap=72 align-items=center padding="104px 0"
+        tablet gap=40 padding="80px 0"
+        phone gap=36 padding="64px 0"
+        column gap=18 grid-area=words
+          text kicker font-size=13.5 color=dim
+          text title font-size=34 font-weight=600 letter-spacing="-0.025em" line-height=1.12
+            phone font-size=27
+          text body font-size=17 color=dim line-height=1.55
+          column gap=10 margin-top=6
+            for p in points key=p
+              row gap=10 align-items=flex-start font-size=15 line-height=1.45
+                icon "check" size=15 stroke-width=2 flex-shrink=0 margin-top=3
+                text p
+        view grid-area=shot min-width=0
+          slot
+
+component Chip
+  text display=inline-flex align-items=center height=26 padding="0 9px" border-radius=6 background=card font-size=13 white-space=nowrap
+    slot
+
+// ---- The page.
+
+column background=bg color=fg min-height=100dvh
+  // Top bar.
+  view position=sticky top=0 z-index=10 background=bg border-bottom="1px solid" border-color=line
+    Wrap
+      row height=56 align-items=center gap=26
+        link "os" href="#top" text-decoration=none color=fg font-weight=700 font-size=18 letter-spacing="-0.04em"
+        view flex=1
+        row gap=22 font-size=14
+          phone display=none
+          for l in [["Apps", "#apps"], ["Mail", "#mail"], ["AI Chat", "#ai-chat"], ["Code", "#code"], ["Climb", "#climb"], ["Vault", "#vault"], ["Security", "#security"], ["Open source", "#open"]] key=l[0]
+            link l[0] href=l[1] text-decoration=none color=dim
+              hover color=fg
+        Cta label="Open OS" to="https://id.os.software" solid=true height=34 font-size=14 padding="0 13px"
+
+  // Hero.
+  view id="top"
+    Wrap
+      column align-items=center text-align=center gap=22 padding="112px 0 56px"
+        phone padding="64px 0 40px" gap=18
+        text "Mail, chat, code and climb that only you can read." font-size=64 font-weight=600 letter-spacing="-0.04em" line-height=1.03 max-width=900
+          tablet font-size=48
+          phone font-size=36
+        text "OS is an encrypted home for your mail, your AI chats, your coding and hill-climbing agents, your messages and your passwords. Everything stored on our servers is sealed with keys that only your devices hold—including your OpenRouter, Firecrawl and Exa keys." font-size=19 color=dim line-height=1.5 max-width=680
+          phone font-size=17
+        row gap=10 margin-top=6 flex-wrap=wrap justify-content=center
+          Cta label="Open OS ID" to="https://id.os.software" solid=true
+          Cta label="Explore the apps" to="#apps" solid=false
+          Cta label="How it works" to="#security" solid=false
+        text "One OS account · passkeys · zero-knowledge global API keys · you@os.email" font-size=14 color=dim
+      // Live OS App Suite Strip
+      view id="apps" padding="8px 0 56px" scroll-margin-top=64
+        grid grid-template-columns="repeat(4, 1fr)" gap=10
+          tablet grid-template-columns="repeat(2, 1fr)"
+          phone grid-template-columns="1fr"
+          AppTile color="#2563eb" name="Mail" host="mail.os.software" desc="Encrypted mail, Superhuman-style compose drawer, and local rules"
+          AppTile color="#7c3aed" name="Chat" host="chat.os.software" desc="Any OpenRouter model, AA intelligence index, provider pinning & web search"
+          AppTile color="#0d9488" name="Code" host="code.os.software" desc="Multi-folder remote coding agents, OptChat v3 & E2EE os-daemon"
+          AppTile color="#ea580c" name="Climb" host="climb.os.software" desc="Autonomous hill-climbing studio, Climb Architect & cloud GPU guards"
+          AppTile color="#16a34a" name="Messenger" host="messenger.os.software" desc="End-to-end encrypted messaging by OS address"
+          AppTile color="#be123c" name="Vault" host="vault.os.software" desc="Passwords, 2FA codes & anonymous zero-knowledge block store"
+          AppTile color="#334155" name="ID & Keys" host="id.os.software" desc="Passkey identity & zero-knowledge OpenRouter, Firecrawl & Exa vault"
+          AppTile color="#111111" name="Scrub Guard" host="climb.os.software" desc="E2EE .env / .ssh secret redactor across every LLM & MCP call"
+      view padding-bottom=96
+        phone padding-bottom=56
+        MailShot
+
+  // Three plain facts.
+  view border-top="1px solid" border-color=line
+    Wrap
+      grid grid-template-columns="repeat(3, 1fr)" gap=48 padding="72px 0"
+        phone grid-template-columns="1fr" gap=32 padding="52px 0"
+        Fact title="We can't read it" body="Mail, AI chats, code relays, climb ledgers, API keys and passwords are encrypted with keys that exist only on your devices. A copy of our entire database would be noise."
+        Fact title="Bring your own models & keys" body="Add OpenRouter, Firecrawl, Exa.ai or cloud keys once in ID OS. Scoped ciphertexts sync to every OS app on your devices—never readable by our servers."
+        Fact title="You don't have to trust us" body="OS is open source: that's what the name stands for. Read the code, check that we serve what it says, or run the whole thing yourself."
+
+  Feature id="mail" kicker="Mail" title="An inbox that stays yours." body="A full mail service at os.email or on your own domain. Mail between OS users is sealed end to end, with a fast Superhuman-style bottom compose drawer, instant local search, and silent passkey session renewal." points=["Every message says how it travelled: encrypted end to end, or ordinary mail with the sender checked", "Bottom-right quick compose drawer on desktop with 100ms slide animation and keyboard shortcuts", "Instant search across your whole mailbox, done on your device, even offline", "Tracking pixels and remote images are held back until you ask"] flip=false
+    ReaderShot
+
+  Feature id="ai-chat" kicker="AI Chat & OpenRouter Explorer" title="Any model, your providers, your keys." body="Use your own OpenRouter, Firecrawl and Exa.ai keys directly from your browser—sealed in ID OS so our servers never touch them. Compare models by Artificial Analysis Intelligence Index, inspect per-workload pricing, and whitelist exact providers or zero-data-retention endpoints." points=["Shared OpenRouter Explorer with live Intelligence, Coding & Math indices and $/request workload simulator", "Pin or order specific inference providers per model and enforce Zero Data Retention (ZDR)", "Live reasoning traces, multimodal image attachments, and browser-direct Firecrawl & Exa web search with citations", "Conversations sync end-to-end encrypted across every device in your OS journal"] flip=true
+    AiChatShot
+
+  Feature id="code" kicker="Code" title="Multi-folder coding agents on your own machines." body="Attach one or many local or remote folders to a workspace and drive autonomous coding threads from desktop or mobile over an outbound-only, forward-secret E2EE os-daemon relay—no open ports, no VPN, and zero plaintext code on our servers." points=["Multi-folder workspaces with primary, companion and read-only mounts plus strict root jailing", "OptChat v3 with Epoch-Frozen Prefix Compaction preserves 75%+ prompt caching across rollovers and estimates live $/step and $/hour", "E2EE Scrub Guard auto-suggests .env, .envrc, ~/.ssh and ~/.nebius values on your daemon and scrubs them fail-closed before any LLM sees them", "Coordinated git worktrees, per-repo diffs, and human approval gates"] flip=false
+    CodeShot
+
+  Feature id="climb" kicker="Climb" title="Autonomous hill-climbing for any measurable North Star." body="Optimize GPU kernels, ML training recipes, systems latency, or eval accuracy around the clock. Chat with the Agentic Climb Architect to inspect your folders live over the relay, search the web for SOTA profilers & MCP servers, and wire deterministic code gates." points=["Conversational Climb Architect reads your repos live via E2EE relay, searches Exa/Firecrawl for tools, and updates your blueprint in real time", "Deterministic code-only L0/L1/L2 measurement ladder, protected read-only harness paths, and tamper-evident hash-chained ledger", "Pluggable compute connectors (Local/SSH, Nebius, SF Compute, Modal, RunPod, AWS EC2, Custom MCP) with 3-layer runaway-cost guards and idle reaping", "Hard per-day & total LLM/compute budget caps and human-only merges to main"] flip=true
+    ClimbShot
+
+  Feature id="rules" kicker="Rules" title="Sort mail by saying what you want." body="Write a rule the way you'd say it. OS turns the sentence into a precise filter, shows you exactly what it understood, and runs it on your device. Only the sentence you write is read by a model. Your mail never is." points=["See every message a rule would catch before you switch it on", "Works on your whole history at once, including mail you imported", "Each sorted message says which rule moved it, and why", "Rules can move, label, star and mute. They can't delete or forward"] flip=false
+    RuleShot
+
+  Feature id="chat" kicker="Messenger" title="Message anyone by their address." body="Your mail address is also your username. Start an encrypted conversation with a colleague, or with someone at another company, with synced history across all your devices." points=["Every conversation is end to end encrypted, with history on all your devices", "See who vouches for the person you're talking to, or check them yourself", "Zero-knowledge membership and sealed key exchange via OS handles"] flip=true
+    ChatShot
+
+  Feature id="vault" kicker="Vault" title="Passwords and two-factor codes, out of sight." body="Your vault opens with your account, and its contents are stored as identical blocks under addresses only your devices can work out. We keep them without being able to tell which are yours, let alone read them." points=["Logins, two-factor codes, notes and secrets for your projects", "Unlock with Face ID, Touch ID or a security key", "Share one item by a link that expires", "Stored so that even a complete copy reveals nothing, not even which pieces are yours"] flip=false
+    VaultShot
+
+  Feature id="teams" kicker="Organizations" title="Your company, on your domain." body="Claim your domain, invite your team, set the rules everyone signs in under. Each person holds their own keys, and your DNS vouches for who they are to the outside world." points=["Require two passkeys, or hardware security keys only", "Anyone, anywhere can verify your people against your own DNS records", "By default the company cannot read an employee's mail. A recovery key is your choice, and everyone is told if you turn it on"] flip=true
+    TeamShot
+
+  // Security, plainly.
+  view id="security" border-top="1px solid" border-color=line scroll-margin-top=56
+    Wrap
+      column gap=56 padding="104px 0"
+        phone padding="64px 0" gap=40
+        column gap=16 max-width=680
+          text "Security" font-size=13.5 color=dim
+          text "What it takes to get in, and what we can see." font-size=34 font-weight=600 letter-spacing="-0.025em" line-height=1.12
+            phone font-size=27
+          text "We would rather tell you the limits than have you find them." font-size=17 color=dim line-height=1.55
+        column gap=18
+          text "Three things open your account, together" font-size=15 font-weight=600
+          grid grid-template-columns="repeat(3, 1fr)" gap=0 border="1px solid" border-color=line border-radius=12 overflow=hidden
+            phone grid-template-columns="1fr"
+            Factor glyph="lock" title="Your password" body="Never stored, never sent. Not even in a scrambled form."
+            Factor glyph="file-key-2" title="Your phrase" body="Twelve words, 128 random bits made on your device. You print it once and keep it."
+            Factor glyph="usb" title="A passkey" body="A YubiKey, or your phone or laptop. Up to five, so you have spares."
+          text "On a device you've chosen to trust, the passkey alone is enough after the first time. There is no other way in: if you lose them, nobody can recover the account, including us. That is the point." font-size=15 color=dim line-height=1.55 max-width=680
+        grid grid-template-columns="1fr 1fr" gap=0 border="1px solid" border-color=line border-radius=12 overflow=hidden
+          phone grid-template-columns="1fr"
+          column gap=14 padding=28
+            text "What we can see" font-size=15 font-weight=600
+            Seen words="That an encrypted object belongs to your account, roughly how big it is, and when it arrived"
+            Seen words="Mail from outside OS, for the moment between arriving and being sealed. The companies that carry it across the internet see it too"
+            Seen words="Mail you send to people outside OS, while it is being sent"
+            Seen words="Your address, your public keys, and which organization you belong to"
+            Seen words="Your network address, and when you connect"
+          column gap=14 padding=28 border-left="1px solid var(--line)"
+            phone border-left="0px solid var(--line)" border-top="1px solid var(--line)"
+            text "What we can't" font-size=15 font-weight=600
+            Unseen words="Your password, your phrase, or any key"
+            Unseen words="Your stored mail, drafts, folders, labels and contacts"
+            Unseen words="Your OpenRouter, Firecrawl, Exa.ai or cloud API keys, or anything scrubbed by E2EE Scrub Guard"
+            Unseen words="Your code, diffs, terminal output, prompts or climb ledgers crossing the os-daemon relay"
+            Unseen words="Mail and messages between OS users, your files, and anything in your vault"
+        column gap=10 max-width=680
+          text "The honest limit" font-size=15 font-weight=600
+          text "OS runs in your browser, and whoever serves the page could in principle serve a bad one. So the source is public, anyone who builds it gets byte for byte what we serve, we publish the fingerprint of every release, and an installed app never updates without asking you. If that is still not enough, run it yourself." font-size=15 color=dim line-height=1.6
+
+  // Open source.
+  view id="open" border-top="1px solid" border-color=line scroll-margin-top=56
+    Wrap
+      column gap=48 padding="104px 0"
+        phone padding="64px 0" gap=36
+        column gap=16 max-width=680
+          text "Open source" font-size=13.5 color=dim
+          text "The OS in os.software stands for open source." font-size=34 font-weight=600 letter-spacing="-0.025em" line-height=1.12
+            phone font-size=27
+          text "A promise that nobody can read your mail is only worth what you can check. So all of it is public: the apps, the protocol they follow, the language they are written in, and every flaw anyone finds." font-size=17 color=dim line-height=1.55
+        grid grid-template-columns="repeat(3, 1fr)" gap=48
+          phone grid-template-columns="1fr" gap=32
+          Fact title="Read it" body="The code and the written protocol sit side by side, so each claim on this page can be checked against the lines that implement it. Point your own tools, or your own AI, at it."
+          Fact title="Reviewed in public" body="Before each part opens, people outside the team turn the most capable security models available on it, with one instruction: break these claims. What they find is published once it is fixed."
+          Fact title="Run it yourself" body="One command stands up your own OS on your own domain, with nothing pointing back at us. Your deployment and ours can still write to each other."
+
+  // Where things stand.
+  view id="status" border-top="1px solid" border-color=line scroll-margin-top=56
+    Wrap
+      column gap=32 padding="104px 0"
+        phone padding="64px 0"
+        column gap=16 max-width=680
+          text "Where things stand" font-size=13.5 color=dim
+          text "What comes when." font-size=34 font-weight=600 letter-spacing="-0.025em" line-height=1.12
+            phone font-size=27
+        column border-top="1px solid" border-color=line
+          Step n="1" name="ID OS & Encrypted API Keys" note="Passkey identity, cross-app handoff & zero-knowledge OpenRouter / Firecrawl / Exa vault" state="Live"
+          Step n="2" name="Mail & Rules" note="End-to-end mail at os.email, Superhuman-style compose drawer & local rules" state="Live"
+          Step n="3" name="AI Chat & OpenRouter Explorer" note="AA intelligence index, provider pinning, reasoning, attachments & web search" state="Live"
+          Step n="4" name="Code & os-daemon" note="Multi-folder remote coding agents, OptChat v3 prefix caching & E2EE Scrub Guard" state="Live"
+          Step n="5" name="Climb & Climb Architect" note="Autonomous hill-climbing studio, live relay folder inspection & cloud GPU guards" state="Live"
+          Step n="6" name="Messenger & Vault" note="Encrypted messaging by OS address, passwords & anonymous block store" state="Live"
+          Step n="7" name="Two-way Gmail & Workspace sync" note="Self-hosted BYO Gmail API sync & retroactive rule studio" state="Next"
+          Step n="8" name="Federation, Docs & Photos" note="Run OS yourself and talk to everyone else on it" state="Later"
+        text "Every app is open source, built reproducibly, and served with strict CSP and ask-before-update service workers." font-size=15 color=dim
+
+  // Close.
+  view border-top="1px solid" border-color=line
+    Wrap
+      column align-items=center text-align=center gap=20 padding="104px 0"
+        phone padding="72px 0"
+        text "Everything encrypted. Everything yours." font-size=44 font-weight=600 letter-spacing="-0.035em"
+          phone font-size=32
+        text "Start with one OS account and unlock Mail, Chat, Code, Climb, Messenger and Vault." font-size=17 color=dim
+        row gap=10 flex-wrap=wrap justify-content=center
+          Cta label="Open OS ID" to="https://id.os.software" solid=true
+          Cta label="Request an invite" to="mailto:invite@os.email?subject=An%20invite%20to%20OS" solid=false
+
+  view border-top="1px solid" border-color=line
+    Wrap
+      row gap=24 align-items=center padding="28px 0" font-size=13.5 color=dim flex-wrap=wrap
+        text "os" font-weight=700 color=fg letter-spacing="-0.04em" font-size=15
+        text "os.software · os.email"
+        view flex=1
+        link "Security" href="#security" color=dim text-decoration=none
+        link "Open source" href="#open" color=dim text-decoration=none
+        link "Status" href="#status" color=dim text-decoration=none
+
+// ---- Small pieces of the page.
+
+component Fact(title: string, body: string)
+  column gap=8
+    text title font-size=19 font-weight=600 letter-spacing="-0.015em"
+    text body font-size=15.5 color=dim line-height=1.55
+
+component Factor(glyph: string, title: string, body: string)
+  column gap=8 padding=24 border-right="1px solid var(--line)" margin-right=-1
+    phone border-right="0px solid var(--line)" border-bottom="1px solid var(--line)" margin-right=0 margin-bottom=-1
+    icon glyph size=18 stroke-width=1.75 color=dim
+    text title font-size=15.5 font-weight=600 margin-top=4
+    text body font-size=14.5 color=dim line-height=1.5
+
+component Seen(words: string)
+  row gap=10 align-items=flex-start font-size=14.5 line-height=1.5 color=dim
+    view width=5 height=5 border-radius=50% background=dim flex-shrink=0 margin-top=9
+    text words
+
+component Unseen(words: string)
+  row gap=10 align-items=flex-start font-size=14.5 line-height=1.5
+    icon "lock" size=13 stroke-width=2 color=ok flex-shrink=0 margin-top=4
+    text words
+
+component Step(n: string, name: string, note: string, state: string)
+  row gap=16 align-items=baseline padding="15px 0" border-bottom="1px solid" border-color=line
+    text n font-family=mono() font-size=13 color=dim width=16
+    column flex=1 min-width=0 gap=1
+      text name font-size=16 font-weight=500
+      text note font-size=14 color=dim
+    text state font-size=13.5 color=(state == "Live" ? "ok" : (state == "Next" ? "fg" : "dim")) font-weight=(state == "Live" || state == "Next" ? 600 : 400) white-space=nowrap
+
+component AppTile(color: string, name: string, host: string, desc: string)
+  a href=`https://${host}` text-decoration=none color=fg display=flex flex-direction=column gap=6 padding="14px 16px" border="1px solid" border-color=line border-radius=10 background=bg transition="border-color 120ms, background 120ms"
+    hover border-color=fg background=card
+    row gap=8 align-items=center
+      view width=10 height=10 border-radius=3 background=color flex-shrink=0
+      text name font-size=14.5 font-weight=600 flex=1
+      icon "arrow-up-right" size=13 color=dim
+    text desc font-size=12.5 color=dim line-height=1.45
+    text host font-family=mono() font-size=11.5 color=dim margin-top=2
+
+// ---- The pictures.
+
+component MailRow(from: string, subject: string, snippet: string, at: string, unread: bool, on: bool)
+  row gap=10 padding="10px 12px 10px 8px" margin="0 6px" border-radius=8 background=(on ? "card" : "transparent")
+    view width=6 flex-shrink=0 padding-top=7
+      if unread
+        view width=6 height=6 border-radius=50% background=fg
+    column flex=1 min-width=0 gap=1
+      row gap=8 align-items=baseline
+        text from font-weight=(unread ? 600 : 400) flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text at font-size=12 color=dim
+      text subject font-size=13.5 font-weight=(unread ? 500 : 400) white-space=nowrap overflow=hidden text-overflow=ellipsis
+      text snippet font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+
+// The whole mail app, small.
+component MailShot
+  Shot
+    row height=420
+      phone height=auto
+      column width=176 flex-shrink=0 gap=1 padding="14px 10px" border-right="1px solid" border-color=line
+        tablet display=none
+        phone display=none
+        view height=32 border-radius=7 background=fg color=bg display=flex align-items=center justify-content=center font-size=13 font-weight=500 margin-bottom=12
+          text "New message"
+        for f in [["Inbox", "4"], ["Starred", ""], ["Drafts", "1"], ["Sent", ""], ["Archive", ""]] key=f[0]
+          row height=30 align-items=center padding="0 10px" border-radius=7 font-size=13.5 background=(f[0] == "Inbox" ? "card" : "transparent") color=(f[0] == "Inbox" ? "fg" : "dim")
+            text f[0] flex=1
+            text f[1] font-size=12.5 color=dim
+        text "Folders" font-size=12 color=dim padding="14px 10px 6px"
+        for f in ["delivery", "Parcels", "Receipts"] key=f
+          text f height=28 padding="0 10px" display=flex align-items=center font-size=13.5 color=dim
+      column width=330 flex-shrink=0 padding="8px 0" border-right="1px solid" border-color=line
+        phone display=none
+        MailRow from="Noor Haddad" subject="Revised scope for the Kestrel site" snippet="Thanks for the call this morning. I've folded your notes…" at="9:41" unread=true on=true
+        MailRow from="Tobias Lindqvist" subject="Workshop is closed Friday" snippet="Heads up: the landlord is replacing the roof…" at="8:12" unread=true on=false
+        MailRow from="Northbank Payments" subject="Your invoice INV-2291 has been paid" snippet="Kestrel Works paid €4,800.00 against invoice…" at="7:03" unread=false on=false
+        MailRow from="Priya Raman" subject="Re: type scale for the Kestrel pages" snippet="I tried 17/1.55 for body and it reads much better…" at="Yesterday" unread=false on=false
+        MailRow from="Sam Whitfield" subject="Coffee next week?" snippet="I'm in town Tuesday to Thursday…" at="Yesterday" unread=false on=false
+      column flex=1 min-width=0 gap=18 padding="30px 36px"
+        phone padding="22px 20px"
+        column gap=8
+          text "Revised scope for the Kestrel site" font-size=20 font-weight=600 letter-spacing="-0.015em"
+          Note "End-to-end encrypted" glyph="lock" tone="ok"
+        row gap=10 align-items=center
+          Face name="Noor Haddad" size=30
+          column gap=0 flex=1 min-width=0
+            text "Noor Haddad" font-size=13.5 font-weight=500
+            text "noor@kestrel.works" font-size=12.5 color=dim
+          text "9:41" font-size=12.5 color=dim
+        column gap=12 font-size=14.5 line-height=1.6
+          text "Hi Ada,"
+          text "Thanks for the call this morning. I've folded your notes into the attached scope and moved the launch to the second week of February, which gives Priya the extra sprint she asked for."
+          text "Talk Thursday,"
+          text "Noor"
+
+// Two messages, and how each one came.
+component ReaderShot
+  Shot
+    column
+      column gap=6 padding="20px 22px"
+        text "Revised scope for the Kestrel site" font-size=15.5 font-weight=600
+        Note "End-to-end encrypted" glyph="lock" tone="ok"
+        text "Noor Haddad · noor@kestrel.works" font-size=13 color=dim margin-top=4
+      column gap=6 padding="20px 22px" border-top="1px solid" border-color=line
+        text "Your invoice INV-2291 has been paid" font-size=15.5 font-weight=600
+        Note "Standard mail. Sender verified." glyph="shield-check"
+        text "Northbank Payments · receipts@northbank-pay.example" font-size=13 color=dim margin-top=4
+        row gap=10 align-items=center font-size=13 color=dim padding="9px 12px" background=card border-radius=8 margin-top=8
+          text "Remote images are blocked so the sender can't tell you opened this." flex=1
+          text "Show" color=fg font-weight=500
+      column gap=6 padding="20px 22px" border-top="1px solid" border-color=line
+        text "Unusual sign-in: confirm your account" font-size=15.5 font-weight=600
+        Note "Sender could not be verified" glyph="triangle-alert" tone="danger"
+        text "Account security · security@paypa1-alerts.example" font-size=13 color=dim margin-top=4
+
+component RuleShot
+  Shot
+    column gap=18 padding=22
+      column gap=8
+        text "New rule" font-size=12.5 color=dim
+        text "put all uber eats and doordash orders in a delivery folder" font-size=15 padding="11px 13px" border="1px solid" border-color=fg border-radius=8
+      column gap=12 padding-top=4
+        row gap=10 align-items=baseline
+          text "When" font-size=13 color=dim width=44 flex-shrink=0
+          row gap=6 flex-wrap=wrap align-items=center
+            Chip "from Uber Eats or DoorDash"
+            text "and" font-size=13 color=dim
+            Chip "subject mentions an order"
+            text "and not" font-size=13 color=dim
+            Chip "promotional"
+        row gap=10 align-items=baseline
+          text "Do" font-size=13 color=dim width=44 flex-shrink=0
+          Chip "Move to delivery"
+      column border-top="1px solid" border-color=line padding-top=14 gap=10
+        column gap=1
+          text "Matches 214 messages already in your mailbox" font-size=13.5 font-weight=500
+          text "Checked on this device" font-size=12.5 color=dim
+        for m in [["DoorDash", "Your order from Thai Basil is confirmed", "Tue"], ["Uber Eats", "Your Uber Eats order with Lucky Noodle", "Sun"], ["DoorDash", "Order delivered: Parkside Deli", "28 Nov"]] key=m[1]
+          row gap=10 font-size=13.5 align-items=baseline
+            text m[0] width=82 flex-shrink=0
+            text m[1] color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+            text m[2] font-size=12 color=dim
+      row gap=8 justify-content=flex-end
+        text "Edit" height=32 padding="0 12px" display=inline-flex align-items=center border="1px solid" border-color=line border-radius=7 font-size=13.5
+        text "Turn on" height=32 padding="0 12px" display=inline-flex align-items=center border-radius=7 font-size=13.5 font-weight=500 background=fg color=bg
+
+component ImportShot
+  Shot
+    column gap=16 padding=22
+      column gap=2
+        text "takeout-20261112T091233Z-001.zip" font-size=14 font-weight=500 white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text "All mail Including Spam and Trash.mbox · 4.2 GB" font-size=12.5 color=dim
+      view height=4 border-radius=2 background=card overflow=hidden
+        view height=4 width="62%" background=fg
+      row justify-content=space-between gap="2px 16px" flex-wrap=wrap font-size=13 color=dim font-variant-numeric=tabular-nums
+        text "31,870 of 51,402 messages"
+        text "About 14 minutes left"
+      column border-top="1px solid" border-color=line padding-top=14 gap=8 font-size=13.5
+        row
+          text "Labels kept" flex=1 color=dim
+          text "1,214"
+        row
+          text "Encrypted on this device" flex=1 color=dim
+          text "All of it"
+        row
+          text "Couldn't be read" flex=1 color=dim
+          text "3, set aside"
+
+component Bubble(mine: bool)
+  row justify-content=(mine ? "flex-end" : "flex-start")
+    text padding="8px 12px" border-radius=16 background=(mine ? "fg" : "card") color=(mine ? "bg" : "fg") font-size=14.5 line-height=1.45 max-width="82%"
+      slot
+
+component ChatShot
+  Shot
+    column
+      row gap=10 align-items=center height=52 padding="0 16px" border-bottom="1px solid" border-color=line
+        Face name="Noor Haddad" size=30
+        column gap=0 flex=1 min-width=0
+          text "Noor Haddad" font-size=14 font-weight=600 line-height=1.3
+          text "noor@kestrel.works" font-size=12.5 color=dim line-height=1.3
+      column gap=6 padding="16px 16px 20px"
+        row justify-content=center padding-bottom=8
+          Note "Encrypted · verified by kestrel.works" glyph="lock" tone="ok"
+        Bubble "Morning! Did the revised scope come through okay?" mine=false
+        Bubble "It did, thanks. Feb launch works for us." mine=true
+        Bubble "Perfect, sending the contract over now" mine=false
+      row gap=14 align-items=center padding="12px 16px" border-top="1px solid" border-color=line background=card
+        view width=8 height=8 border-radius=50% background=ok flex-shrink=0
+        column flex=1 gap=0 min-width=0
+          text "On a call with Noor · 12:04" font-size=13.5 font-weight=500
+          text "Encrypted, peers verified" font-size=12.5 color=dim
+        text "Leave" font-size=13 font-weight=500 height=28 padding="0 11px" display=inline-flex align-items=center border-radius=14 background=danger color=#ffffff
+
+component VaultShot
+  Shot
+    column gap=18 padding=22
+      column gap=3
+        text "Domain registrar" font-size=17 font-weight=600 letter-spacing="-0.01em"
+        text "Two-factor code" font-size=13 color=dim
+      column gap=10
+        row gap=12 align-items=baseline
+          text "846 780" font-family=mono() font-size=30 font-weight=500 letter-spacing="0.04em" line-height=1
+          text "18s" font-size=13 color=dim
+        view height=2 background=card
+          view height=2 width="60%" background=fg
+      column border-top="1px solid" border-color=line
+        for f in [["Website", "registrar.example"], ["Account", "fernhill"], ["Password", "••••••••••••"]] key=f[0]
+          column gap=2 padding="10px 0" border-bottom="1px solid" border-color=line
+            text f[0] font-size=12.5 color=dim
+            text f[1] font-size=14
+      text "Opens with your OS account" font-size=12.5 color=dim
+
+component TeamShot
+  Shot
+    column
+      column gap=10 padding="18px 22px"
+        row align-items=baseline
+          text "fernhill.studio" font-size=15 font-weight=600 flex=1
+          Note "Verified" glyph="badge-check" tone="ok"
+        for r in [["TXT", "_os.fernhill.studio", true], ["MX", "fernhill.studio", true], ["TXT", "_dmarc.fernhill.studio", true]] key=r[1]
+          row gap=10 align-items=center font-size=13
+            icon "circle-check" size=14 color=ok stroke-width=1.75
+            text `${r[0]}` color=dim width=28
+            text `${r[1]}` font-family=mono() font-size=12.5
+      column border-top="1px solid" border-color=line padding="6px 22px 10px"
+        for m in [["Ada Okafor", "Owner", "2 passkeys"], ["Tobias Lindqvist", "Admin", "2 passkeys"], ["Priya Raman", "Member", "1 passkey"]] key=m[0]
+          row gap=10 align-items=center padding="9px 0" border-bottom="1px solid" border-color=(m[0] == "Priya Raman" ? "transparent" : "line")
+            Face name=m[0] size=26
+            text m[0] font-size=14 flex=1
+            text m[2] font-size=12.5 color=(m[2] == "1 passkey" ? "warn" : "dim")
+            text m[1] font-size=13 color=dim width=54 text-align=right
+      column gap=10 padding="14px 22px 18px" border-top="1px solid" border-color=line
+        row gap=10 align-items=center font-size=14
+          text "Require two passkeys" flex=1
+          Toggle on=true
+        row gap=10 align-items=center font-size=14
+          text "Organization recovery key" flex=1
+          Toggle on=false
+
+component Toggle(on: bool)
+  view width=34 height=20 border-radius=999 background=(on ? "fg" : "line") padding=2 box-sizing=border-box flex-shrink=0
+    view width=16 height=16 border-radius=50% background=bg margin-left=(on ? 14 : 0)
+
+component AiChatShot
+  Shot
+    column
+      row gap=8 align-items=center padding="12px 16px" border-bottom="1px solid" border-color=line background=card
+        icon "sparkles" size=14
+        text "OpenRouter Explorer" font-size=13.5 font-weight=600 flex=1
+        Note "ZDR only · ID OS key" glyph="lock" tone="ok"
+      for m in [["anthropic/claude-opus-4.6", "AA 74", "Anthropic · Bedrock", "$0.042/req", true], ["openai/gpt-5.2", "AA 72", "OpenAI · Azure", "$0.031/req", false], ["deepseek/deepseek-v4.1-flash", "AA 66", "DeepSeek · Fireworks", "$0.002/req", false]] key=m[0]
+        row gap=10 align-items=center padding="12px 16px" border-bottom="1px solid" border-color=line background=(m[4] == true ? "card" : "transparent")
+          column flex=1 min-width=0 gap=2
+            text `${m[0]}` font-family=mono() font-size=12.5 font-weight=600 white-space=nowrap overflow=hidden text-overflow=ellipsis
+            text `${m[2]}` font-size=12 color=dim
+          Chip `${m[1]}`
+          text `${m[3]}` font-family=mono() font-size=12 font-variant-numeric=tabular-nums
+      row gap=8 align-items=center padding="12px 16px" font-size=12.5 color=dim
+        icon "check" size=13 color=ok
+        text "Workload: Coding Agent (64k ctx · 85% cached) · Exa + Firecrawl web search active"
+
+component CodeShot
+  Shot
+    column
+      row gap=8 align-items=center padding="12px 16px" border-bottom="1px solid" border-color=line background=card
+        icon "terminal" size=14
+        text "Workspace: OS + Mote" font-size=13.5 font-weight=600 flex=1
+        Note "E2EE Scrub: 28 armed" glyph="shield" tone="ok"
+      row gap=6 padding="10px 16px" border-bottom="1px solid" border-color=line flex-wrap=wrap
+        Chip "os/ (primary)"
+        Chip "mote/ (companion)"
+        Chip "specs/ (read-only)"
+      column gap=10 padding="16px"
+        row gap=8 align-items=center font-size=12.5 color=dim
+          icon "folder" size=13
+          text "os-daemon · mac-studio · X25519 + AES-256-GCM relay"
+        column gap=6 padding="12px 14px" background=card border-radius=8 font-family=mono() font-size=12 line-height=1.5
+          text "optchat v3 · epoch #4 · 78% prefix cached" color=ok
+          text "main: claude-opus-4.6  ($0.038/step · $2.10/hr)"
+          text "compactor: deepseek-v4.1-flash  ($0.0004/msg)"
+          text "redacted: «redacted:OPENROUTER_API_KEY» (fail-closed)" color=dim
+      row gap=8 align-items=center padding="10px 16px" border-top="1px solid" border-color=line font-size=12.5 color=dim
+        text "Coordinated worktrees: os/fix-401 · 2 repos clean" flex=1
+        text "Land" color=fg font-weight=600
+
+component ClimbShot
+  Shot
+    column
+      row gap=8 align-items=center padding="12px 16px" border-bottom="1px solid" border-color=line background=card
+        icon "trending-up" size=14
+        text "Inference Kernel Climb" font-size=13.5 font-weight=600 flex=1
+        Note "+24.6% tok/s" glyph="check" tone="ok"
+      grid grid-template-columns="repeat(3, 1fr)" gap=0 border-bottom="1px solid" border-color=line
+        column gap=2 padding="12px 14px" border-right="1px solid" border-color=line
+          text "North Star" font-size=11.5 color=dim
+          text "1,482 tok/s" font-size=16 font-weight=600 font-variant-numeric=tabular-nums
+        column gap=2 padding="12px 14px" border-right="1px solid" border-color=line
+          text "Gate (L2)" font-size=11.5 color=dim
+          text "exact == 1" font-family=mono() font-size=13.5 font-weight=600 color=ok
+        column gap=2 padding="12px 14px"
+          text "Spend" font-size=11.5 color=dim
+          text "$18.40 / $150" font-size=14 font-weight=600 font-variant-numeric=tabular-nums
+      column gap=8 padding="14px 16px"
+        for e in [["E0014", "Fuse RMSNorm into MoE gather", "+9.4%", "accepted"], ["E0015", "Warp-specialized FP8 epilogue", "+6.1%", "accepted"], ["E0016", "Async TMA prefetch pipeline", "+2.8%", "running"]] key=e[0]
+          row gap=10 align-items=center font-size=13
+            text `${e[0]}` font-family=mono() font-size=11.5 color=dim
+            text `${e[1]}` flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+            text `${e[2]}` font-family=mono() font-size=12 color=ok
+            Chip `${e[3]}`
+      row gap=8 align-items=center padding="10px 16px" border-top="1px solid" border-color=line font-size=12 color=dim
+        icon "lock" size=12 color=ok
+        text "Nebius H100 · idle reaper 15m · protected harness · human-only merge"

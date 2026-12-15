@@ -1,0 +1,161 @@
+// The carrier package (packages/mail/carrier.mote) with a fake carrier: one mailbox, a model
+// that keeps what arrives, and a "carrier" that keeps what it is asked to send.
+// `mote test test/carrier/app.mote`.
+app "Carrier test"
+
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:osmail/carrier-in.mote"
+use "pkg:osmail/carrier-out.mote"
+use "pkg:mail/auth.mote"
+
+model Kept
+  envId: string key
+  from: string = ""
+  previews: json = []
+  mailbox: string = ""
+  account: string
+  env: bytes
+  msgId: string
+  msg: bytes
+  size: number
+
+model Sent
+  key: string key
+  to: string
+  subject: string
+
+// The mailbox's receiving keys, from fixed seeds (the test opens what is sealed to them).
+fn boxXSeed(): bytes = bytes.hex("1111111111111111111111111111111111111111111111111111111111111111")?
+fn boxKemSeed(): bytes = bytes.hex("22222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222")?
+
+fn mailboxOf(address: string): MailboxKeys?
+  if address != "ada@os.email" return none
+  return {mailbox: "mbox-ada", addr: "ada@os.email", account: "acct-ada", x: crypto.x25519.keyPair(boxXSeed() else bytes.new(32))?.public, ek: crypto.mlkem768.keyPair(boxKemSeed() else bytes.new(64))?.encaps}
+
+fn mailKeep(a: Arrival): bool
+  Kept.add({envId: a.envId, mailbox: a.mailbox, account: a.account, env: a.env, msgId: a.msgId, msg: a.msg, size: a.size, from: a.from, previews: a.previews})?
+  return true
+
+// One device of Ada's asked to be told, with this preview key.
+fn deviceSeed(): bytes = bytes.hex("8888888888888888888888888888888888888888888888888888888888888888") else bytes.new(32)
+
+fn mailPreviewKeys(mailbox: string): PreviewKey[] = [{device: "phone-1", pk: crypto.x25519.keyPair(deviceSeed())?.public}]
+
+fn mailCarry(o: Outgoing): string
+  Sent.add({key: o.key, to: o.to.join(","), subject: o.subject})?
+  return `fake-${o.key}`
+
+fn crlf(lines: string[]): bytes = bytes(lines.join("\r\n"))
+
+fn sample(): bytes = crlf(["From: Noor Haddad <noor@kestrel.example>", "To: Ada <ada@os.email>", "Subject: The plans for Thursday", "Date: Tue, 01 Dec 2026 10:00:00 +0000", "Message-ID: <plans-1@kestrel.example>", "In-Reply-To: <earlier@os.email>", "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=b1", "", "--b1", "Content-Type: text/html; charset=utf-8", "", "<html><style>p{color:red}</style><p>Hello   Ada,</p><p>The plans are attached.</p></html>", "--b1", "Content-Type: application/pdf; name=plans.pdf", "Content-Disposition: attachment; filename=plans.pdf", "Content-Transfer-Encoding: base64", "", "JVBERi0xLjQKJcOkw7zDtsOfCg==", "--b1--", ""])
+
+test "a message arrives sealed to its recipient, and nothing else is kept"
+  given dns "_dmarc.kestrel.example TXT" answers {records: []}
+  given dns "kestrel.example TXT" answers {records: []}
+  given dns "_dmarc.example TXT" answers {records: []}
+  let said = arrive(sample(), "noor@kestrel.example", "Ada@OS.email ", "pass")?
+  expect said.code == 250
+  trusted
+    let kept = Kept.find({})?
+    expect kept.length == 1 && kept[0].account == "acct-ada" && kept[0].mailbox == "mbox-ada"
+    let k = kept[0]
+    // Nothing of the message in what is kept, in the clear.
+    expect !k.env.text().includes("Thursday") && !k.msg.text().includes("Thursday")
+    let x = crypto.x25519.keyPair(boxXSeed() else bytes.new(32))?
+    let env = osOpenSealed(x.private, boxKemSeed() else bytes.new(64), "env", unb32(k.envId)?, k.env)?
+    let e: json = JSON.parse(env?.text() ?? "{}")
+    expect e.from.addr == "noor@kestrel.example" && e.from.name == "Noor Haddad"
+    expect e.subject == "The plans for Thursday"
+    expect `${e.msgid}` == "plans-1@kestrel.example"
+    expect e.inReplyTo == "earlier@os.email"
+    expect e.snippet == "Hello Ada, The plans are attached."
+    expect e.attach.length == 1 && e.attach[0].name == "plans.pdf" && e.attach[0].type == "application/pdf"
+    expect e.auth.spf == "pass" && e.auth.dkim == "none" && e.id == k.msgId
+    let raw = osOpenSealed(x.private, boxKemSeed() else bytes.new(64), "msg", unb32(k.msgId)?, k.msg)?
+    // The device's preview: who and what, sealed to its key alone.
+    expect k.previews.length == 1 && k.previews[0].device == "phone-1"
+    let pv = osNotifyOpen(deviceSeed(), `${k.previews[0].sealed}`)?
+    expect pv.from == "Noor Haddad" && pv.subject == "The plans for Thursday"
+    expect osNotifyOpen(crypto.randomBytes(32), `${k.previews[0].sealed}`)? == none
+    expect !`${k.previews[0].sealed}`.includes("Thursday")
+    expect raw?.hex() == sample().hex()
+
+test "a snippet leaves out style and script whole"
+  expect snippetOf("", "<html><head><style>p{color:red}</style><script>alert(1)</script></head><body><p>Hello  Ada,</p><p>See you.</p></body></html>") == "Hello Ada, See you."
+
+test "a message for nobody, or too large, is refused, and nothing is kept"
+  given env "MAIL_MAX" is "100"
+  expect arrive(sample(), "noor@kestrel.example", "nobody@os.email", "pass")?.code == 550
+  expect arrive(sample(), "noor@kestrel.example", "ada@os.email", "pass")?.code == 552
+  trusted
+    expect Kept.count({})? == 0
+
+test "a message leaves through the carrier"
+  let id = deliver({from: "ada@os.email", to: ["noor@kestrel.example"], subject: "Re: The plans", text: "Thursday works.", html: "", inReplyTo: "plans-1@kestrel.example", key: "k1", files: []})?
+  expect id == "fake-k1"
+  expect deliver({from: "ada@os.email", to: [], subject: "x", text: "x", html: "", inReplyTo: "", key: "k2", files: []}) fails kind "invalid"
+  trusted
+    expect Sent.count({})? == 1
+
+// The sample, signed by kestrel.example with an Ed25519 key (RFC 8463), as its server would.
+fn dkimSeed(): bytes = bytes.hex("3333333333333333333333333333333333333333333333333333333333333333") else bytes.new(32)
+
+fn signed(): bytes
+  let pair = crypto.ed25519.keyPair(dkimSeed())?
+  let jwk = JSON.stringify({kty: "OKP", crv: "Ed25519", d: pair.private.base64url(), x: pair.public.base64url()})
+  let field = mailDkimSign(fs.open(sample())?, {domain: "kestrel.example", selector: "s1", key: jwk, alg: "ed25519-sha256"})?
+  return bytes.join([bytes(field), sample()])
+
+test "DKIM and DMARC: a signed message passes; changed after signing, it fails"
+  given dns "s1._domainkey.kestrel.example TXT" answers {records: [`v=DKIM1; k=ed25519; p=${(crypto.ed25519.keyPair(dkimSeed())?).public.base64()}`]}
+  given dns "_dmarc.kestrel.example TXT" answers {records: ["v=DMARC1; p=reject"]}
+  let good = signed()?
+  expect arrive(good, "noor@kestrel.example", "ada@os.email", "pass")?.code == 250
+  let text = good.text()
+  let changed = bytes(text.replace("The plans are attached.", "Send the money today."))
+  expect arrive(changed, "noor@kestrel.example", "ada@os.email", "fail")?.code == 250
+  trusted
+    let kept = Kept.find({})?
+    expect kept.length == 2
+    let x = crypto.x25519.keyPair(boxXSeed() else bytes.new(32))?
+    let auths: json[] = []
+    for k in kept
+      let env = osOpenSealed(x.private, boxKemSeed() else bytes.new(64), "env", unb32(k.envId)?, k.env)?
+      auths.push(JSON.parse(env?.text() ?? "{}").auth)
+    let said = auths.map(a => `${a.dkim}/${a.dmarc}`).sort().join(" ")
+    expect said == "fail/fail pass/pass"
+
+// The sample as a carrier passes it on: a forged Received-SPF from the sender, then an ARC set
+// sealed by the carrier (carrier.example) saying what it saw.
+fn arcSeed(): bytes = bytes.hex("6666666666666666666666666666666666666666666666666666666666666666") else bytes.new(32)
+
+fn carried(results: string): bytes
+  let pair = crypto.ed25519.keyPair(arcSeed())?
+  let jwk = JSON.stringify({kty: "OKP", crv: "Ed25519", d: pair.private.base64url(), x: pair.public.base64url()})
+  let forged = bytes.join([bytes("Received-SPF: pass (forged by the sender)\r\n"), sample()])
+  let set = mailArcSeal(fs.open(forged)?, {domain: "carrier.example", selector: "arc1", key: jwk, alg: "ed25519-sha256", results, server: "mx.carrier.example", cv: "none"})?
+  return bytes.join([bytes(set), forged])
+
+test "SPF from the carrier's ARC set: taken from a trusted sealer, never from a forged header"
+  given dns "arc1._domainkey.carrier.example TXT" answers {records: [`v=DKIM1; k=ed25519; p=${(crypto.ed25519.keyPair(arcSeed())?).public.base64()}`]}
+  given dns "_dmarc.kestrel.example TXT" answers {records: []}
+  given dns "kestrel.example TXT" answers {records: []}
+  given env "MAIL_ARC_TRUSTED" is "carrier.example"
+  expect arcSpf(carried("mx.carrier.example; spf=softfail smtp.mailfrom=kestrel.example")?)?.spf == "softfail"
+  expect arcSpf(carried("mx.carrier.example; spf=pass smtp.mailfrom=kestrel.example")?)?.by == "carrier.example"
+  // A message with no ARC set: the forged Received-SPF is not read.
+  expect arcSpf(bytes.join([bytes("Received-SPF: pass (forged)\r\n"), sample()]))?.spf == "none"
+  // The set changed after sealing: the chain fails, nothing is taken.
+  let broken = bytes(carried("mx.carrier.example; spf=fail smtp.mailfrom=kestrel.example")?.text().replace("spf=fail", "spf=pass"))
+  expect arcSpf(broken)?.spf == "none"
+
+test "SPF from an ARC set of a sealer not trusted is not taken"
+  given dns "arc1._domainkey.carrier.example TXT" answers {records: [`v=DKIM1; k=ed25519; p=${(crypto.ed25519.keyPair(arcSeed())?).public.base64()}`]}
+  given env "MAIL_ARC_TRUSTED" is "cloudflare.net"
+  let said = arcSpf(carried("mx.carrier.example; spf=pass smtp.mailfrom=kestrel.example")?)?
+  expect said.spf == "none" && said.arc == "pass" && said.by == "carrier.example"
+
+text "carrier test"

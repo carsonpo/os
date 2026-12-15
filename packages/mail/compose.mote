@@ -1,0 +1,104 @@
+// A message written in the page, as RFC 5322 and MIME bytes (for mail sealed to OS recipients,
+// and the sender's own copy), and its envelope (PLAN.md §22.4). Pure fns, no mail library: they
+// run in a page. (Mail to the outside world is made by the carrier's mailSend from the same parts.)
+
+shape ComposedFile
+  name: string
+  type: string
+  data: bytes
+
+shape Composed
+  from: string
+  fromName: string
+  to: string[]
+  cc: string[]
+  subject: string
+  text: string
+  html: string
+  msgid: string
+  inReplyTo: string
+  refs: string[]
+  date: number
+  files: ComposedFile[]
+
+// A header value: as it is when plain ASCII, else an RFC 2047 encoded word (UTF-8, base64).
+fn mimeWord(v: string): string
+  let plain = v.split("").every(c => c.charCodeAt(0) >= 32 && c.charCodeAt(0) < 127)
+  return plain ? v : `=?UTF-8?B?${bytes(v).base64()}?=`
+
+// Base64 in lines of 76.
+fn mimeBase64(data: bytes): string
+  let b = data.base64()
+  let lines: string[] = []
+  let i = 0
+  while i < b.length
+    lines.push(b.slice(i, i + 76))
+    i += 76
+  return lines.join("\r\n")
+
+// RFC 5322's date, in UTC: "Tue, 01 Dec 2026 19:05:00 +0000". (Days from 1970 to a civil date:
+// Howard Hinnant's algorithm.)
+fn mimeDate(t: number): string
+  let days = Math.floor(t / 86400000)
+  let secs = Math.floor(t / 1000) - days * 86400
+  let z = days + 719468
+  let era = Math.floor(z / 146097)
+  let doe = z - era * 146097
+  let yoe = Math.floor((doe - Math.floor(doe / 1460) + Math.floor(doe / 36524) - Math.floor(doe / 146096)) / 365)
+  let doy = doe - (365 * yoe + Math.floor(yoe / 4) - Math.floor(yoe / 100))
+  let mp = Math.floor((5 * doy + 2) / 153)
+  let d = doy - Math.floor((153 * mp + 2) / 5) + 1
+  let m = mp < 10 ? mp + 3 : mp - 9
+  let y = yoe + era * 400 + (m <= 2 ? 1 : 0)
+  let wd = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][((days % 7) + 7) % 7]
+  let mon = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1]
+  let two = (n: number) => `${n}`.padStart(2, "0")
+  return `${wd}, ${two(d)} ${mon} ${y} ${two(Math.floor(secs / 3600))}:${two(Math.floor(secs / 60) % 60)}:${two(secs % 60)} +0000`
+
+fn mimeOf(m: Composed): bytes
+  let alt = `alt-${b32(crypto.randomBytes(10))}`
+  let mixed = `mix-${b32(crypto.randomBytes(10))}`
+  let head = [`From: ${m.fromName == "" ? "" : `${mimeWord(m.fromName)} `}<${m.from}>`, `To: ${m.to.join(", ")}`]
+  if m.cc.length > 0
+    head.push(`Cc: ${m.cc.join(", ")}`)
+  head.push(`Subject: ${mimeWord(m.subject)}`)
+  head.push(`Date: ${mimeDate(m.date)}`)
+  head.push(`Message-ID: <${m.msgid}>`)
+  if m.inReplyTo != ""
+    head.push(`In-Reply-To: <${m.inReplyTo}>`)
+  if m.refs.length > 0
+    head.push(`References: ${m.refs.map(r => `<${r}>`).join(" ")}`)
+  head.push("MIME-Version: 1.0")
+  let body = [`--${alt}`, "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64", "", mimeBase64(bytes(m.text)), `--${alt}`, "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: base64", "", mimeBase64(bytes(m.html)), `--${alt}--`]
+  if m.files.length == 0
+    head.push(`Content-Type: multipart/alternative; boundary="${alt}"`)
+    return bytes([...head, "", ...body, ""].join("\r\n"))
+  head.push(`Content-Type: multipart/mixed; boundary="${mixed}"`)
+  let parts = [`--${mixed}`, `Content-Type: multipart/alternative; boundary="${alt}"`, "", ...body]
+  for f in m.files
+    parts.push(`--${mixed}`)
+    parts.push(`Content-Type: ${f.type == "" ? "application/octet-stream" : f.type}; name="${mimeWord(f.name)}"`)
+    parts.push(`Content-Disposition: attachment; filename="${mimeWord(f.name)}"`)
+    parts.push("Content-Transfer-Encoding: base64")
+    parts.push("")
+    parts.push(mimeBase64(f.data))
+  parts.push(`--${mixed}--`)
+  return bytes([...head, "", ...parts, ""].join("\r\n"))
+
+fn composedAddr(a: string): json = {name: "", addr: a.trim().toLowerCase()}
+
+// The envelope of a message written here: `sealed` true for mail sealed in the sender's browser.
+fn envelopeOfComposed(m: Composed, id: string, sealed: bool, size: number): json = {v: 1, id, from: {name: m.fromName, addr: m.from}, to: m.to.map(a => composedAddr(a)), cc: m.cc.map(a => composedAddr(a)), subject: m.subject, date: m.date, snippet: m.text.split("\n").join(" ").split(" ").filter(w => w != "").join(" ").slice(0, 200), attach: m.files.map(f => ({name: f.name, type: f.type, size: f.data.length})), msgid: m.msgid, inReplyTo: m.inReplyTo, refs: m.refs, list: {id: "", unsub: ""}, auth: {spf: "none", dkim: "none", dmarc: "none"}, sealed, spam: 0, labels: {}, labelsModel: "", fields: {}, size}
+
+// Addresses as typed: split on commas, semicolons and spaces; each checked roughly (one @, a dot after it).
+fn addressesOf(text: string): string[]
+  let out: string[] = []
+  for part in text.split(",").join(" ").split(";").join(" ").split(" ")
+    let a = part.trim().toLowerCase()
+    if a != "" && !out.includes(a)
+      out.push(a)
+  return out
+
+fn addressOk(a: string): bool
+  let at = a.indexOf("@")
+  return at > 0 && at == a.lastIndexOf("@") && a.slice(at + 1).includes(".") && !a.slice(at + 1).startsWith(".") && !a.endsWith(".")

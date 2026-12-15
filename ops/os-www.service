@@ -1,0 +1,20 @@
+# os.software: landing page (www). Installed as /etc/systemd/system/os-www.service.
+# One static page, served by ops/static.js (copied to /srv/os/static.js); no secrets.
+[Unit]
+Description=OS landing page (os.software)
+After=network.target
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/www/current
+ExecStart=/usr/local/bin/bun /srv/os/static.js --port 4904
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+Environment=MOTE_DATA=/srv/os/www/data
+Environment=MOTE_PROXY=1
+
+[Install]
+WantedBy=multi-user.target

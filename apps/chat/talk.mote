@@ -1,0 +1,298 @@
+// Talking to a model (PLAN.md §24.5.7 + NEXT_UP_PLAN §9.2): browser-direct OpenRouter
+// streaming with provider whitelisting, reasoning stream parsing, multimodal attachments,
+// and optional Firecrawl/Exa.ai grounded web search using the user's global ID OS keys.
+
+state picked: json = {}
+state draft = ""
+state streamText = ""
+state streamReasoning = ""
+state streamReasonSec = 0
+state streamSources: json[] = []
+state streaming = false
+state streamConv = ""
+state streamParent = ""
+state streamModel = ""
+state stopAsked = false
+state models: json[] = []
+state modelsSaid = ""
+// A message being edited: its id, and the text as it is being changed.
+state editingId = ""
+state editText = ""
+// Composer options: reasoning effort ("auto" | "low" | "medium" | "high") & web search toggle.
+state effortMode = "auto"
+state webSearchOn = false
+state searchingWeb = false
+// Pending attachments attached to the next prompt.
+state pendingFiles: json[] = []
+
+fn newId(): string = b32(crypto.randomBytes(10))
+
+// Settings kept in the journal, merged with global ID OS OpenRouter preferences.
+fn prefs(): json = folded?.prefs ?? {}
+fn effectiveOrConfig(): json
+  let base: json = sharedOrConfig ?? {}
+  let favs = (prefs().favs ?? []).length > 0 ? prefs().favs : (base.favorites ?? [])
+  let rules: json = {...(base.providerRules ?? {}), ...(prefs().providerRules ?? {})}
+  return {...base, favorites: favs, providerRules: rules}
+
+fn defaultModel(): string = `${prefs().model ?? sharedOrConfig?.defaultChatModel ?? "openai/gpt-4o-mini"}`
+fn defaultSystem(): string = `${prefs().system ?? ""}`
+fn favourites(): string[] = effectiveOrConfig().favorites ?? []
+
+// Converts one message (with optional image/file attachments) into an OpenRouter message object.
+fn wireMessage(m: json): json
+  let files: json[] = m.files ?? []
+  let imgs = files.filter(f => `${f.type ?? ""}`.startsWith("image/") && `${f.url ?? ""}` != "")
+  if m.role == "user" && imgs.length > 0
+    let parts: json[] = [{type: "text", text: `${m.text}`}]
+    for img in imgs
+      parts.push({type: "image_url", image_url: {url: `${img.url}`}})
+    return {role: "user", content: parts}
+  return {role: `${m.role}`, content: `${m.text}`}
+
+// The message thread up to and including `id`, oldest first, as OpenRouter takes it.
+fn threadTo(conv: json, id: string): json[]
+  let out: json[] = []
+  let at = id
+  let guard = 0
+  while at != "" && guard < 10000
+    let m = conv.msgs[at]
+    if m == none
+      at = ""
+    else
+      out.unshift(wireMessage(m))
+      at = `${m.parent}`
+    guard += 1
+  if `${conv.system ?? ""}` != ""
+    out.unshift({role: "system", content: `${conv.system}`})
+  return out
+
+fn threadWithSearch(conv: json, id: string, searchContext: string): json[]
+  let out = threadTo(conv, id)
+  if searchContext != "" && out.length > 0
+    let last = out[out.length - 1]
+    if !Array.isArray(last.content)
+      out[out.length - 1] = {...last, content: `${last.content}\n\n<web_search_results>\n${searchContext}\n</web_search_results>\nCite sources inline with markdown links when using the search results above.`}
+  return out
+
+// Grounded browser-direct web search via Exa.ai (preferred) or Firecrawl using ID OS keys.
+fn runWebSearch(query: string): json
+  if sharedExaKey != ""
+    let r = net.send("POST", "https://api.exa.ai/search", {headers: {"x-api-key": sharedExaKey}, body: {query, numResults: 5, contents: {text: {maxCharacters: 1200}}}, timeout: 15000}) else err => none
+    if r != none && r.ok
+      let list: json[] = r.json?.results ?? []
+      return list.map(h => ({title: `${h.title ?? h.url ?? ""}`, url: `${h.url ?? ""}`, snippet: `${h.text ?? ""}`.slice(0, 800)}))
+  if sharedFirecrawlKey != ""
+    let r = net.send("POST", "https://api.firecrawl.dev/v1/search", {headers: {authorization: `Bearer ${sharedFirecrawlKey}`}, body: {query, limit: 5}, timeout: 15000}) else err => none
+    if r != none && r.ok
+      let list: json[] = r.json?.data ?? []
+      return list.map(h => ({title: `${h.title ?? h.url ?? ""}`, url: `${h.url ?? ""}`, snippet: `${h.description ?? h.markdown ?? ""}`.slice(0, 800)}))
+  return []
+
+// A message written whole: its first part in msg.add, the rest in msg.more, an entry each.
+action writeMessage(conv: string, m: json)
+  let text = `${m.text}`
+  journalWrite([{...m, op: "msg.add", conv, text: text.slice(0, 16000)}])
+  let at = 16000
+  while at < text.length
+    journalWrite([{op: "msg.more", conv, id: m.id, text: text.slice(at, at + 16000)}])
+    at += 16000
+
+// ---- Sending
+
+action send
+  let text = draft.trim()
+  if text == "" return
+  if effectiveOrKey() == "" fail("Add your OpenRouter key in ID OS (AI & Keys) or Chat Settings first.")?
+  if streaming return
+  cSaid = ""
+  let conv = openConvId()
+  let parent = ""
+  if conv == ""
+    conv = newId()
+    journalWrite([{op: "conv.add", id: conv, title: titleFrom(text), model: defaultModel(), system: defaultSystem(), at: now()}])
+  else
+    let path = pathOf(convOf(conv), picked)
+    parent = path.length == 0 ? "" : `${path[path.length - 1].id}`
+  let id = newId()
+  let files = pendingFiles
+  draft = ""
+  pendingFiles = []
+  writeMessage(conv, {id, parent, role: "user", text, reasoning: "", sources: [], model: "", usage: none, files, at: now()})
+  picked = withPick(picked, parent, none)
+  if route.path != `/c/${conv}`
+    go(`/c/${conv}`)
+  answer(conv, id)
+
+// A new answer to message `parent`: optional web search, then streamed from OpenRouter.
+action answer(conv: string, parent: string)
+  let c = convOf(conv)
+  if c == none return
+  let key = effectiveOrKey()
+  if key == "" fail("Add your OpenRouter key first.")?
+  let model = `${c.model ?? defaultModel()}`
+  streamConv = conv
+  streamParent = parent
+  streamModel = model
+  streamText = ""
+  streamReasoning = ""
+  streamReasonSec = 0
+  streamSources = []
+  stopAsked = false
+  streaming = true
+  let searchText = ""
+  if webSearchOn && hasWebSearchKey()
+    searchingWeb = true
+    let parentMsg = c.msgs[parent]
+    let hits: json[] = runWebSearch(`${parentMsg?.text ?? ""}`.slice(0, 300))
+    searchingWeb = false
+    if hits.length > 0
+      streamSources = hits.map(h => ({title: `${h.title}`, url: `${h.url}`}))
+      searchText = hits.map((h, i) => `[${i + 1}] ${h.title} (${h.url})\n${h.snippet}`).join("\n\n")
+  let body: json = {model, messages: threadWithSearch(c, parent, searchText), stream: true}
+  let prov = orProviderObject(model, effectiveOrConfig())
+  if prov != none
+    body.provider = prov
+  if effortMode != "auto"
+    body.reasoning = {effort: effortMode}
+  let s = net.stream("POST", `${apiBase()}/chat/completions`, {headers: {authorization: `Bearer ${key}`, "x-openrouter-title": "OS Chat", "http-referer": "https://chat.os.software"}, body, timeout: 60000}) else err => none
+  if s == none
+    streaming = false
+    cSaid = "OpenRouter couldn't be reached. Check your connection and try again."
+    return
+  if !s.ok
+    let errBody: json = JSON.parse(s.rest() else "") else none
+    streaming = false
+    cSaid = refusalWords(s.status, `${errBody?.error?.message ?? ""}`)
+    return
+  let usage: json = none
+  let failed = ""
+  let reasonStart = 0
+  while true
+    if stopAsked
+      s.stop()
+      break
+    let e = s.event() else err => none
+    if e == none || e.data == "[DONE]"
+      break
+    let chunk: json = JSON.parse(e.data) else none
+    if chunk != none
+      if chunk.error != none
+        failed = `${chunk.error.message ?? "The model stopped with an error."}`
+      let rPiece = reasonPieceOf(chunk)
+      if rPiece != ""
+        if reasonStart == 0
+          reasonStart = now()
+        streamReasoning += rPiece
+        streamReasonSec = Math.max(1, Math.round((now() - reasonStart) / 1000))
+      let piece = pieceOf(chunk)
+      if piece != ""
+        streamText += piece
+      if chunk.usage != none
+        usage = chunk.usage
+  let text = streamText
+  let reasoning = streamReasoning.slice(0, 12000)
+  let sources = streamSources
+  streaming = false
+  if failed != ""
+    cSaid = `The answer broke off: ${failed}`
+  if text != "" || reasoning != ""
+    let id = newId()
+    let cached = Number(usage?.prompt_tokens_details?.cached_tokens ?? 0)
+    writeMessage(conv, {id, parent, role: "assistant", text, reasoning, sources, model, usage: usage == none ? none : {prompt: usage.prompt_tokens ?? 0, cached, completion: usage.completion_tokens ?? 0, cost: usage.cost ?? 0}, files: [], at: now()})
+    picked = withPick(picked, parent, none)
+  streamText = ""
+  streamReasoning = ""
+  streamSources = []
+  streamConv = ""
+
+fn pieceOf(c: json): string
+  if c.choices == none || c.choices.length == 0 return ""
+  let d = c.choices[0].delta
+  return d == none || d.content == none ? "" : `${d.content}`
+
+fn reasonPieceOf(c: json): string
+  if c.choices == none || c.choices.length == 0 return ""
+  let d = c.choices[0].delta
+  if d == none return ""
+  if d.reasoning != none return `${d.reasoning}`
+  if d.reasoning_content != none return `${d.reasoning_content}`
+  return ""
+
+fn refusalWords(status: number, said: string): string
+  if status == 401 return "OpenRouter didn't take that key. Check it in ID OS (AI & Keys) or Settings."
+  if status == 402 return "Your OpenRouter account is out of credit."
+  if status == 429 return "OpenRouter says too many requests. Wait a moment and try again."
+  return said == "" ? `OpenRouter answered ${status}.` : said
+
+action stop
+  stopAsked = true
+
+// The pick at one fork set (or, with none, back to the newest).
+fn withPick(p: json, parent: string, i: number?): json
+  let next: json = {...p}
+  next[parent] = i
+  return next
+
+// Another answer to the same question: a branch beside the one shown.
+action retry(conv: string, m: json)
+  if effectiveOrKey() == "" fail("Add your OpenRouter key first.")?
+  if streaming return
+  answer(conv, `${m.parent}`)
+
+// A question asked again, changed: a new branch from where it was asked.
+action editSave(conv: string, m: json)
+  let text = editText.trim()
+  editingId = ""
+  if text == "" || text == `${m.text}` return
+  if effectiveOrKey() == "" fail("Add your OpenRouter key first.")?
+  let id = newId()
+  writeMessage(conv, {id, parent: `${m.parent}`, role: "user", text, reasoning: "", sources: [], model: "", usage: none, files: [], at: now()})
+  picked = withPick(picked, `${m.parent}`, none)
+  answer(conv, id)
+
+action pickAt(parent: string, i: number)
+  picked = withPick(picked, parent, i)
+
+// ---- Conversations
+
+action renameConv(conv: string, title: string)
+  if title.trim() != ""
+    journalWrite([{op: "conv.set", id: conv, title: title.trim()}])
+
+action setConvModel(conv: string, model: string)
+  journalWrite([{op: "conv.set", id: conv, model}])
+
+action setConvFolder(conv: string, folder: string)
+  journalWrite([{op: "conv.set", id: conv, folder: folder.trim()}])
+
+action pinConv(conv: string, on: bool)
+  journalWrite([{op: "conv.set", id: conv, pinned: on}])
+
+action deleteConv(conv: string)
+  journalWrite([{op: "conv.del", id: conv}])
+  go("/c")
+
+// ---- Models
+
+action loadModels
+  if models.length > 0 return
+  let r: json = net.get(`${apiBase()}/models`) else err => none
+  if r == none
+    modelsSaid = "The model list couldn't be loaded."
+    return
+  models = (r.data ?? []).map(m => ({id: `${m.id}`, name: `${m.name ?? m.id}`, provider: `${m.id}`.split("/")[0], group: `${m.id}`.split("/")[0], prompt: Number(m.pricing?.prompt ?? 0), completion: Number(m.pricing?.completion ?? 0)})).toSorted((a, b) => `${a.name}`.localeCompare(`${b.name}`))
+
+fn priceWords(m: json): string = m.prompt == 0 && m.completion == 0 ? "free" : `$${(m.prompt * 1000000).toFixed(2)} / $${(m.completion * 1000000).toFixed(2)} a million`
+
+action setDefaults(model: string, system: string)
+  journalWrite([{op: "prefs.set", model, system}])
+
+action saveLocalOrConfig(nextCfg: json)
+  journalWrite([{op: "prefs.set", favs: nextCfg?.favorites ?? [], providerRules: nextCfg?.providerRules ?? {}}])
+
+action toggleFavourite(model: string)
+  let favs = favourites()
+  journalWrite([{op: "prefs.set", favs: favs.includes(model) ? favs.filter(f => f != model) : [...favs, model]}])
+
+fn costWords(n: number): string = n == 0 ? "" : (n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`)

@@ -1,0 +1,449 @@
+// Tests of the identity back end (`mote test apps/id/app.mote`). A pretend authenticator, written
+// here, makes Ed25519 passkeys and answers with a PRF (as HMAC of the salt, as CTAP2's
+// hmac-secret is). Calls of `server fn`s are on the tests' own lines, so they go through the door
+// a page's call goes through; the fns below only build what a page would send.
+
+shape FakeKey
+  cred: bytes
+  seed: bytes
+  prfKey: bytes
+
+shape FakeMade
+  made: PasskeyMade
+  authData: bytes
+  client: bytes
+
+shape FakeGot
+  got: PasskeyGot
+  authData: bytes
+  client: bytes
+
+fn fakeKey(): FakeKey = {cred: crypto.randomBytes(16), seed: crypto.randomBytes(32), prfKey: crypto.randomBytes(32)}
+
+fn fakePrf(k: FakeKey, salt: bytes): bytes = crypto.hmac(k.prfKey, salt)?
+
+fn fakeOrigin(): string = "https://id.example"
+
+fn fakeClient(kind: string, challenge: bytes, origin: string): bytes = bytes(JSON.stringify({type: kind, challenge: challenge.base64url(), origin}))
+
+fn fakeRp(rp: string): bytes = bytes.hex(crypto.hash(rp)?)?
+
+fn u16(n: number): bytes = bytes.of([(n >> 8) & 255, n & 255])
+
+// flags: 1 UP, 4 UV, 64 AT (a key follows). 69 is all three.
+fn fakeCreate(k: FakeKey, challenge: bytes, flags: number, origin: string, rp: string): FakeMade
+  let pk = crypto.ed25519.keyPair(k.seed)?.public
+  let cose = cbor.encode({"1": 1, "3": -8, "-1": 6, "-2": pk})?
+  let authData = cat([fakeRp(rp)?, bytes.of([flags]), u32be(0), bytes.new(16), u16(k.cred.length), k.cred, cose])
+  let client = fakeClient("webauthn.create", challenge, origin)
+  let att = cbor.encode({fmt: "none", attStmt: {}, authData})?
+  return {made: {id: k.cred.base64url(), clientData: client.base64url(), attestation: att.base64url(), transports: ["internal"]}, authData, client}
+
+fn fakeGet(k: FakeKey, challenge: bytes, counter: number, flags: number, origin: string): FakeGot
+  let authData = cat([fakeRp("localhost")?, bytes.of([flags]), u32be(counter)])
+  let client = fakeClient("webauthn.get", challenge, origin)
+  let sig = crypto.ed25519.sign(k.seed, cat([authData, sha([client])?]))?
+  return {got: {id: k.cred.base64url(), clientData: client.base64url(), authenticator: authData.base64url(), signature: sig.base64url(), userHandle: ""}, authData, client}
+
+fn powFor(name: string): string
+  let minute = Math.floor(now() / 60000)
+  return `${minute}.${crypto.pow(`osid/v1/signup ${minute} ${name}`, {bits: 4})?.base64url()}`
+
+// What the page sends to finish a sign-up, from what signupBegin gave.
+fn signupOf(name: string, keys: OsidKeys, account: bytes, mk: bytes, k: FakeKey, begun: LoginStart): Signup = signupWith(name, keys, account, mk, k, begun, makeKeys(mk, account, `${name}@os.email`)?, 69)?
+
+// The same, with the keys given, and the passkey's flags (8: it syncs).
+fn signupWith(name: string, keys: OsidKeys, account: bytes, mk: bytes, k: FakeKey, begun: LoginStart, km: KeysMade, flags: number): Signup
+  let m = fakeCreate(k, begun.challenge, flags, fakeOrigin(), "localhost")?
+  let slot = osidSlotMake(keys.kek, fakePrf(k, begun.creds[0].salt)?, account, k.cred, mk)?
+  let sig = crypto.ed25519.sign(keys.authSeed, osidLoginMessage(begun.challenge, m.authData, m.client)?)?
+  return {name, account: b32(account), loginId: keys.loginId, authPk: keys.authPk, made: m.made, sig, wrapNonce: slot.nonce, wrapCt: slot.ct, keyring: bytes("the keyring's ciphertext"), identityPk: km.identityPk, appkeys: km.appkeys, mailbox: km.mailbox, appRings: km.appRings, passkeyName: "This device"}
+
+// The sign-in key's signature of an answer.
+fn signOf(keys: OsidKeys, challenge: bytes, g: FakeGot): bytes = crypto.ed25519.sign(keys.authSeed, osidLoginMessage(challenge, g.authData, g.client)?)?
+
+fn newKeys(): OsidKeys = osidSubkeys(crypto.randomBytes(32), crypto.randomBytes(16))?
+
+// Another passkey, added to the signed-in account: its slot over `mk`.
+fn addKey(keys: OsidKeys, account: bytes, mk: bytes, name: string): FakeKey
+  let k = fakeKey()
+  let add = passkeyAddBegin()?
+  let m = fakeCreate(k, add.challenge, 69, fakeOrigin(), "localhost")?
+  let slot = osidSlotMake(keys.kek, fakePrf(k, add.creds[add.creds.length - 1].salt)?, account, k.cred, mk)?
+  // (A passkey's public parts and a slot's ciphertext: said so to H460, which counts all of a fn handed keys.)
+  passkeyAddFinish(crypto.reveal({name, made: m.made, wrapNonce: slot.nonce, wrapCt: slot.ct}))?
+  return k
+
+test "sign up, sign in, and the slot gives back the master key"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let k = fakeKey()
+  let account = crypto.randomBytes(16)
+  let mk = crypto.randomBytes(32)
+  expect available("ada")? == true
+  let begun = signupBegin("ada", powFor("ada")?)?
+  expect begun.creds[0].salt.length == 32
+  expect signupFinish(signupOf("ada", keys, account, mk, k, begun)?)? == b32(account)
+  expect available("ada")? == false
+  as none
+  let start = loginBegin(keys.loginId)?
+  expect start.creds.length == 1 && start.creds[0].id.hex() == k.cred.hex()
+  expect start.creds[0].salt.hex() == begun.creds[0].salt.hex()
+  let g = fakeGet(k, start.challenge, 1, 5, fakeOrigin())?
+  let done = loginFinish(keys.loginId, g.got, signOf(keys, start.challenge, g)?)?
+  expect done.account == b32(account) && done.address == "ada@os.email" && done.scheme == "osid/v1"
+  expect done.keyring.text() == "the keyring's ciphertext"
+  let back = osidSlotOpen(keys.kek, fakePrf(k, start.creds[0].salt)?, account, k.cred, {nonce: done.wraps[0].nonce, ct: done.wraps[0].ct})?
+  expect back?.hex() == mk.hex()
+  trusted
+    expect Account.count({})? == 1 && Passkey.count({})? == 1
+
+test "every failed sign-in fails the same way"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let k = fakeKey()
+  let begun = signupBegin("bea", powFor("bea")?)?
+  signupFinish(signupOf("bea", keys, crypto.randomBytes(16), crypto.randomBytes(32), k, begun)?)?
+  as none
+  // A wrong password: another sign-in key's signature.
+  let s1 = loginBegin(keys.loginId)?
+  let g1 = fakeGet(k, s1.challenge, 1, 5, fakeOrigin())?
+  expect loginFinish(keys.loginId, g1.got, signOf(newKeys()?, s1.challenge, g1)?) fails kind "signin"
+  // The same challenge again, now rightly signed: it was spent.
+  expect loginFinish(keys.loginId, g1.got, signOf(keys, s1.challenge, g1)?) fails kind "signin"
+  // A challenge past its five minutes.
+  let s2 = loginBegin(keys.loginId)?
+  clock +6 minutes
+  let g2 = fakeGet(k, s2.challenge, 2, 5, fakeOrigin())?
+  expect loginFinish(keys.loginId, g2.got, signOf(keys, s2.challenge, g2)?) fails kind "signin"
+  // No user verification; another origin; another passkey of nobody's.
+  let s3 = loginBegin(keys.loginId)?
+  let g3 = fakeGet(k, s3.challenge, 3, 1, fakeOrigin())?
+  expect loginFinish(keys.loginId, g3.got, signOf(keys, s3.challenge, g3)?) fails kind "signin"
+  let s4 = loginBegin(keys.loginId)?
+  let g4 = fakeGet(k, s4.challenge, 4, 5, "https://evil.example")?
+  expect loginFinish(keys.loginId, g4.got, signOf(keys, s4.challenge, g4)?) fails kind "signin"
+  let s5 = loginBegin(keys.loginId)?
+  let g5 = fakeGet(fakeKey(), s5.challenge, 5, 5, fakeOrigin())?
+  expect loginFinish(keys.loginId, g5.got, signOf(keys, s5.challenge, g5)?) fails kind "signin"
+  // (Ten tries a minute for one sign-in id, begin and finish each counted: a new minute.)
+  clock +1 minute
+  // A counter that went back: a copied passkey.
+  let s6 = loginBegin(keys.loginId)?
+  let g6 = fakeGet(k, s6.challenge, 10, 5, fakeOrigin())?
+  loginFinish(keys.loginId, g6.got, signOf(keys, s6.challenge, g6)?)?
+  let s7 = loginBegin(keys.loginId)?
+  let g7 = fakeGet(k, s7.challenge, 9, 5, fakeOrigin())?
+  expect loginFinish(keys.loginId, g7.got, signOf(keys, s7.challenge, g7)?) fails kind "signin"
+  // And all of them say the one sentence.
+  let s8 = loginBegin(keys.loginId)?
+  let g8 = fakeGet(k, s8.challenge, 11, 1, fakeOrigin())?
+  expect loginFinish(keys.loginId, g8.got, signOf(keys, s8.challenge, g8)?) fails "Couldn't sign in. Check your password and phrase."
+  // Past ten tries in a minute (six so far in this one), one sign-in id is slowed, whoever asks.
+  loginBegin(keys.loginId)?
+  loginBegin(keys.loginId)?
+  loginBegin(keys.loginId)?
+  loginBegin(keys.loginId)?
+  expect loginBegin(keys.loginId) fails kind "limited"
+
+test "an unknown sign-in id is answered as a known one is"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let nobody = newKeys()?.loginId
+  let a = loginBegin(nobody)?
+  let b = loginBegin(nobody)?
+  expect a.challenge.length == 32 && a.challenge.hex() != b.challenge.hex()
+  expect a.creds.length >= 1 && a.creds.length <= 2
+  expect a.creds.every(c => c.salt.length == 32 && [16, 20, 32, 64].includes(c.id.length))
+  expect JSON.stringify(a.creds.map(c => c.id.hex())) == JSON.stringify(b.creds.map(c => c.id.hex()))
+  let k = fakeKey()
+  let g = fakeGet(k, a.challenge, 1, 5, fakeOrigin())?
+  expect loginFinish(nobody, g.got, signOf(newKeys()?, a.challenge, g)?) fails kind "signin"
+  expect loginBegin("not a sign-in id") fails kind "signin"
+
+test "up to five passkeys, each named; a sixth refused; any of them signs in"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let k1 = fakeKey()
+  let account = crypto.randomBytes(16)
+  let mk = crypto.randomBytes(32)
+  let begun = signupBegin("cy", powFor("cy")?) else err => none
+  expect begun == none
+  let begun2 = signupBegin("cyd", powFor("cyd")?)?
+  signupFinish(signupOf("cyd", keys, account, mk, k1, begun2)?)?
+  let add = passkeyAddBegin()?
+  expect add.creds.length == 2 && add.creds[0].id.hex() == k1.cred.hex() && add.creds[1].id.length == 0
+  addKey(keys, account, mk, "Phone")?
+  addKey(keys, account, mk, "")?
+  addKey(keys, account, mk, "  YubiKey in the drawer  ")?
+  let k5 = addKey(keys, account, mk, "Laptop")?
+  expect passkeyAddBegin() fails kind "limited"
+  let names = myAccount()?.passkeys.map(p => p.name)
+  expect names.join("|") == "This device|Phone|Passkey 3|YubiKey in the drawer|Laptop"
+  expect passkeyRename(k5.cred, "Old laptop")? == true
+  expect myAccount()?.passkeys[4].name == "Old laptop"
+  expect passkeyRename(crypto.randomBytes(16), "x") fails kind "invalid"
+  as none
+  let start = loginBegin(keys.loginId)?
+  expect start.creds.length == 5
+  // The fifth passkey signs in, and its slot gives the same master key.
+  let g = fakeGet(k5, start.challenge, 1, 5, fakeOrigin())?
+  let done = loginFinish(keys.loginId, g.got, signOf(keys, start.challenge, g)?)?
+  expect done.wraps[0].cred.hex() == k5.cred.hex() && done.wraps[0].ct.length == 76
+  let back = osidSlotOpen(keys.kek, fakePrf(k5, start.creds[4].salt)?, account, k5.cred, {nonce: done.wraps[0].nonce, ct: done.wraps[0].ct})?
+  expect back?.hex() == mk.hex()
+
+test "names: malformed, reserved and taken are refused; a proof of work counts once"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  expect signupBegin("postmaster", powFor("postmaster")?) fails kind "taken"
+  expect signupBegin("a..b", powFor("a..b")?) fails kind "name"
+  expect signupBegin("-ab", powFor("-ab")?) fails kind "name"
+  expect signupBegin("Ada Lovelace", powFor("Ada Lovelace")?) fails kind "name"
+  expect available("postmaster")? == false
+  expect signupBegin("dee", "12.AAAA") fails kind "pow"
+  let pow = powFor("dee")?
+  signupBegin("dee", pow)?
+  expect signupBegin("dee", pow) fails kind "pow"
+  // A passkey made without user verification is refused at sign-up.
+  let keys = newKeys()?
+  let k = fakeKey()
+  let begun = signupBegin("eve", powFor("eve")?)?
+  let m = fakeCreate(k, begun.challenge, 65, fakeOrigin(), "localhost")?
+  let s = signupOf("eve", keys, crypto.randomBytes(16), crypto.randomBytes(32), k, begun)?
+  expect signupFinish({...s, made: m.made}) fails kind "passkey"
+
+test "the Emergency Kit holds the address and the phrase, numbered, and nothing else secret"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let key = bytes.hex("7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f")?
+  let pages = pdf.read(kitPdf("ada@os.email", key)?)?
+  let text = pages.join(" ")
+  expect pages.length == 1
+  expect text.includes("ada@os.email") && text.includes("https://id.os.software/signin")
+  expect text.includes("Phrase") && text.includes("1. legal") && text.includes("12. yellow")
+  expect !text.includes(key.hex()) && !text.toLowerCase().includes("correct horse")
+  let phrase = osidPhraseShown(key)?
+  expect kitRead(kitQrText("ada@os.email", phrase))?.key == phrase
+  expect kitRead(kitQrText("ada@os.email", phrase))?.address == "ada@os.email"
+  expect kitRead("OSKIT1 ada@os.email OS1-ABCD") == none
+
+test "a sign-in token is good once, for its app and key, for 120 seconds"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let account = crypto.randomBytes(16)
+  let begun = signupBegin("fay", powFor("fay")?)?
+  signupFinish(signupOf("fay", keys, account, crypto.randomBytes(32), fakeKey(), begun)?)?
+  let pk = crypto.x25519.keyPair()?.public
+  expect grant("id", pk) fails kind "invalid"
+  expect grant("mail", bytes.new(31)) fails kind "invalid"
+  let t1 = grant("mail", pk)?
+  let t2 = grant("mail", pk)?
+  let t3 = grant("mail", pk)?
+  as none
+  expect grant("mail", pk) fails kind "signin"
+  trusted
+    // Another app: refused, and not spent by the try.
+    expect redeem(t1, "chat", pk) fails kind "token"
+    let r = redeem(t1, "mail", pk)?
+    expect r.account == b32(account) && r.address == "fay@os.email" && r.keyring.length > 0
+    // A second time.
+    expect redeem(t1, "mail", pk) fails kind "token"
+    // Another one-time key.
+    expect redeem(t2, "mail", crypto.x25519.keyPair()?.public) fails kind "token"
+  clock +121 seconds
+  trusted
+    expect redeem(t3, "mail", pk) fails kind "token"
+
+test "records: the handle, the domain's chain and the log check out, and nothing changed does"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let account = crypto.randomBytes(16)
+  // App keys or a mailbox signed by another identity, a mailbox for another address, or an app's
+  // keys missing: refused, and nothing is made. (Each try spends its challenge: a new one each.)
+  let other = makeKeys(crypto.randomBytes(32), account, "gus@os.email")?
+  let elsewhere = makeKeys(crypto.randomBytes(32), account, "guz@os.email")?
+  let sA = signupOf("gus", keys, account, crypto.randomBytes(32), fakeKey(), signupBegin("gus", powFor("gus")?)?)?
+  expect signupFinish({...sA, appkeys: other.appkeys}) fails kind "invalid"
+  let sB = signupOf("gus", keys, account, crypto.randomBytes(32), fakeKey(), signupBegin("gus", powFor("gus")?)?)?
+  expect signupFinish({...sB, mailbox: other.mailbox}) fails kind "invalid"
+  let sC = signupOf("gus", keys, account, crypto.randomBytes(32), fakeKey(), signupBegin("gus", powFor("gus")?)?)?
+  expect signupFinish({...sC, identityPk: elsewhere.identityPk, appkeys: elsewhere.appkeys, mailbox: elsewhere.mailbox}) fails kind "invalid"
+  let sD = signupOf("gus", keys, account, crypto.randomBytes(32), fakeKey(), signupBegin("gus", powFor("gus")?)?)?
+  expect signupFinish({...sD, appkeys: sD.appkeys.slice(1)}) fails kind "invalid"
+  trusted
+    expect Account.count({})? == 0
+  let begun2 = signupBegin("gus", powFor("gus")?)?
+  let s = signupOf("gus", keys, account, crypto.randomBytes(32), fakeKey(), begun2)?
+  signupFinish(s)?
+  let opPk = crypto.ed25519.keyPair(bytes.hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f")?)?.public
+  // The handle.
+  let w = recordAt(osHandlePath("gus@os.email")?)?
+  let h = osHandleCheck(osRecordFromWire(w)?, [opPk])?
+  expect h.addr == "gus@os.email" && h.account == b32(account)
+  expect h.apps.map(a => a.app).join(",") == "mail,messenger,vault,code" && h.apps.every(a => a.x.length == 32 && a.ek.length == 1184 && a.sign.length == 32)
+  expect h.mailbox.addr == "gus@os.email" && h.mailbox.kind == "personal" && h.mailbox.id.length == 26 && h.mailbox.ek.length == 1184
+  let r = osRecordFromWire(w)?
+  expect osHandleCheck({...r, body: bytes(r.body.text().replace("gus@", "guz@"))}, [opPk]) fails kind "record"
+  expect osHandleCheck(r, [crypto.ed25519.keyPair()?.public]) fails kind "record"
+  expect osHandleCheck({...r, type: "domain"}, [opPk]) fails kind "record"
+  // os.email's chain: entry 0 from the start; a key change; a rollback; a forged entry.
+  let e0 = osRecordFromWire(recordAt(osDomainPath("os.email", 0)?)?)?
+  let tip0 = osDomainChainCheck("os.email", [e0], -1)?
+  expect tip0[0].hex() == opPk.hex()
+  let seed2 = crypto.randomBytes(32)
+  let k2 = crypto.ed25519.keyPair(seed2)?.public
+  let e1 = osRecordMake(bytes.hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f")?, "domain", osDomainValue("os.email", 1, [k2], "os.software", e0)?)?
+  let e2 = osRecordMake(seed2, "domain", osDomainValue("os.email", 2, [k2], "os.software", e1)?)?
+  let tip2 = osDomainChainCheck("os.email", [e0, e1, e2], 1)?
+  expect tip2[0].hex() == k2.hex()
+  expect osDomainChainCheck("os.email", [e0, e1], 2) fails kind "rollback"
+  let forged = osRecordMake(crypto.randomBytes(32), "domain", osDomainValue("os.email", 2, [k2], "os.software", e1)?)?
+  expect osDomainChainCheck("os.email", [e0, e1, forged], -1) fails kind "record"
+  let skipped = osRecordMake(seed2, "domain", osDomainValue("os.email", 2, [k2], "os.software", e0)?)?
+  expect osDomainChainCheck("os.email", [e0, e1, skipped], -1) fails kind "record"
+  expect osDomainChainCheck("acme.example", [e0], -1) fails kind "record"
+  // The log: every line the deployment's, chained, and the handle's line names its body's hash.
+  let lines: OsRecord[] = []
+  for l in logFrom(0)?
+    lines.push(osRecordFromWire(l)?)
+  let read = osLogCheck(lines, [opPk], 0)?
+  expect read.length == 2 && read[0].path == osDomainPath("os.email", 0)?
+  expect read[1].path == osHandlePath("gus@os.email")? && read[1].hash == b64u(sha([r.body])?)
+  expect osLogCheck([lines[1], lines[0]], [opPk], 0) fails kind "record"
+  expect osLogCheck(lines, [crypto.ed25519.keyPair()?.public], 0) fails kind "record"
+
+test "changing the password needs one passkey; every slot is rewrapped; the old one stops working; a passkey goes only by another's touch"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let k1 = fakeKey()
+  let account = crypto.randomBytes(16)
+  let mk = crypto.randomBytes(32)
+  let begun = signupBegin("hal", powFor("hal")?)?
+  signupFinish(signupOf("hal", keys, account, mk, k1, begun)?)?
+  let k2 = addKey(keys, account, mk, "Phone")?
+  let k3 = addKey(keys, account, mk, "Spare key")?
+  let me = myAccount()?
+  expect me.address == "hal@os.email" && me.passkeys.length == 3 && me.sessions.length >= 1 && me.handle != none
+  // Every slot, after one passkey's touch; the outer layers rewrapped for the new password.
+  expect slotsAll(fakeGet(k2, crypto.randomBytes(32), 1, 5, fakeOrigin())?.got, crypto.randomBytes(64)) fails
+  let t0 = touchBegin()?
+  let g0 = fakeGet(k2, t0, 1, 5, fakeOrigin())?
+  let slots = slotsAll(g0.got, signOf(keys, t0, g0)?)?
+  expect slots.length == 3 && slots.every(w => w.ct.length == 76)
+  let keys2 = newKeys()?
+  let wraps: NewWrap[] = []
+  for w in slots
+    let inner = osidSlotOuterOpen(keys.kek, account, w.cred, {nonce: w.nonce, ct: w.ct})?
+    let again = osidSlotOuterSeal(keys2.kek, account, w.cred, inner ?? bytes.new(60), none)?
+    wraps.push({cred: w.cred, nonce: again.nonce, ct: again.ct})
+  // A slot missing; a slot for a passkey not the account's; a 48-byte slot; another key's
+  // signature; the new key not proven: each refused.
+  let c1 = touchBegin()?
+  let h1 = fakeGet(k3, c1, 2, 5, fakeOrigin())?
+  expect credChange({loginId: keys2.loginId, authPk: keys2.authPk, wraps: wraps.slice(1), got: h1.got, sig: signOf(keys, c1, h1)?, newSig: signOf(keys2, c1, h1)?}) fails kind "invalid"
+  expect credChange({loginId: keys2.loginId, authPk: keys2.authPk, wraps: [...wraps.slice(1), {...wraps[0], cred: crypto.randomBytes(16)}], got: h1.got, sig: signOf(keys, c1, h1)?, newSig: signOf(keys2, c1, h1)?}) fails kind "invalid"
+  expect credChange({loginId: keys2.loginId, authPk: keys2.authPk, wraps: [{...wraps[0], ct: wraps[0].ct.slice(0, 48)}, ...wraps.slice(1)], got: h1.got, sig: signOf(keys, c1, h1)?, newSig: signOf(keys2, c1, h1)?}) fails kind "invalid"
+  expect credChange({loginId: keys2.loginId, authPk: keys2.authPk, wraps, got: h1.got, sig: signOf(keys2, c1, h1)?, newSig: signOf(keys2, c1, h1)?}) fails kind "touch"
+  let c2 = touchBegin()?
+  let h2 = fakeGet(k3, c2, 3, 5, fakeOrigin())?
+  expect credChange({loginId: keys2.loginId, authPk: keys2.authPk, wraps, got: h2.got, sig: signOf(keys, c2, h2)?, newSig: signOf(keys, c2, h2)?}) fails kind "invalid"
+  // With one passkey's touch (the third), done.
+  let c3 = touchBegin()?
+  let h3 = fakeGet(k3, c3, 4, 5, fakeOrigin())?
+  expect credChange({loginId: keys2.loginId, authPk: keys2.authPk, wraps, got: h3.got, sig: signOf(keys, c3, h3)?, newSig: signOf(keys2, c3, h3)?})? == true
+  // The old password: its sign-in id is now nobody's. The new one opens the same master key, with
+  // each of the three passkeys, though only one was touched for the change.
+  as none
+  let old = loginBegin(keys.loginId)?
+  let og = fakeGet(k1, old.challenge, 5, 5, fakeOrigin())?
+  expect loginFinish(keys.loginId, og.got, signOf(keys, old.challenge, og)?) fails kind "signin"
+  let n = 10
+  for pair in [[k1, 0], [k2, 1], [k3, 2]]
+    let k: FakeKey = pair[0]
+    let fresh = loginBegin(keys2.loginId)?
+    let fg = fakeGet(k, fresh.challenge, n, 5, fakeOrigin())?
+    n = n + 1
+    let done = loginFinish(keys2.loginId, fg.got, signOf(keys2, fresh.challenge, fg)?)?
+    let back = osidSlotOpen(keys2.kek, fakePrf(k, fresh.creds[pair[1]].salt)?, account, k.cred, {nonce: done.wraps[0].nonce, ct: done.wraps[0].ct})?
+    expect back?.hex() == mk.hex()
+    expect osidSlotOpen(keys.kek, fakePrf(k, fresh.creds[pair[1]].salt)?, account, k.cred, {nonce: done.wraps[0].nonce, ct: done.wraps[0].ct})? == none
+  // Removing a passkey: by its own touch, refused; by another's, done; the last, refused.
+  let r1 = touchBegin()?
+  let own = fakeGet(k1, r1, 20, 5, fakeOrigin())?
+  expect passkeyRemove(k1.cred, own.got, signOf(keys2, r1, own)?) fails kind "touch"
+  let r2 = touchBegin()?
+  let other = fakeGet(k2, r2, 20, 5, fakeOrigin())?
+  expect passkeyRemove(k1.cred, other.got, signOf(keys2, r2, other)?)? == true
+  let r3 = touchBegin()?
+  let o3 = fakeGet(k2, r3, 21, 5, fakeOrigin())?
+  expect passkeyRemove(k3.cred, o3.got, signOf(keys2, r3, o3)?)? == true
+  expect myAccount()?.passkeys.length == 1
+  let r4 = touchBegin()?
+  let last = fakeGet(k2, r4, 22, 5, fakeOrigin())?
+  expect passkeyRemove(k2.cred, last.got, signOf(keys2, r4, last)?) fails kind "limited"
+  expect signOutEverywhere()? == true
+  expect myAccount() fails kind "signin"
+
+test "global encrypted API keys: scoped per-app projections isolate secrets and stay opaque to the server"
+  given env "ID_RP_ID" is "localhost"
+  given env "ID_ORIGINS" is "https://id.example"
+  given env "SIGNUP_POW_BITS" is "4"
+  given secret "FAKE_SECRET" is "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+  given secret "OPERATOR_SEED" is "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+  let keys = newKeys()?
+  let account = crypto.randomBytes(16)
+  let mk = crypto.randomBytes(32)
+  let begun = signupBegin("zoe", powFor("zoe")?)?
+  let id = signupFinish(signupOf("zoe", keys, account, mk, fakeKey(), begun)?)?
+  let akId = osidAppKey(mk, "id")?
+  let akChat = osidAppKey(mk, "chat")?
+  let akMail = osidAppKey(mk, "mail")?
+  let masterCt = osidIntMasterSeal(akId, id, {v: 1, keys: {openrouter: {key: "sk-or-secret-test"}}})?
+  let chatCt = osidIntAppSeal(akChat, "chat", id, {v: 1, keys: {openrouter: {key: "sk-or-secret-test"}, exa: {key: "exa-test"}}})?
+  let mailCt = osidIntAppSeal(akMail, "mail", id, {v: 1, keys: {openrouter: {key: "sk-or-secret-test"}}})?
+  // Ciphertext holds no plaintext key bytes.
+  expect !masterCt.text().includes("sk-or-secret-test") && !chatCt.text().includes("exa-test")
+  let rev = integrationsSave(masterCt, [{app: "chat", ct: chatCt}, {app: "mail", ct: mailCt}])?
+  expect rev == 1
+  let back = myIntegrationsMaster()?
+  expect back != none && back?.rev == 1
+  expect osidIntMasterOpen(akId, id, back?.ct ?? bytes.new(0))?.keys?.openrouter?.key == "sk-or-secret-test"
+  trusted
+    let chatSeen = appSecretsOf(id, "chat")?
+    let mailSeen = appSecretsOf(id, "mail")?
+    expect osidIntAppOpen(akChat, "chat", id, chatSeen?.ct ?? bytes.new(0))?.keys?.exa?.key == "exa-test"
+    expect osidIntAppOpen(akMail, "mail", id, mailSeen?.ct ?? bytes.new(0))?.keys?.exa == none
+    // Mail's key cannot open Chat's projection.
+    expect osidIntAppOpen(akMail, "chat", id, chatSeen?.ct ?? bytes.new(0)) == none
+    expect osidIntAppOpen(akChat, "mail", id, chatSeen?.ct ?? bytes.new(0)) == none
+
+

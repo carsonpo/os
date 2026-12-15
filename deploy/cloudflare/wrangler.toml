@@ -1,0 +1,6 @@
+# The Email Worker for os.email (deploy/cloudflare/email-worker.js). Deploy with `wrangler deploy`,
+# set its two secrets with `wrangler secret put IN_URL` and `wrangler secret put IN_SECRET`, then
+# in the dashboard route os.email's addresses (catch-all) to this Worker under Email Routing.
+name = "os-email-in"
+main = "email-worker.js"
+compatibility_date = "2026-11-01"

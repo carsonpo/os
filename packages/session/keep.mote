@@ -1,0 +1,76 @@
+// Staying unlocked across a reload (docs/PROTOCOL.md §4.2): an app's session keys sealed on this
+// device under a WebCrypto key that cannot be read back, kept in IndexedDB beside it, and thrown
+// away once unused for longer than this device's limit (12 hours unless the person chose another
+// in the account page). Every app uses this, so all of them behave alike. Page only.
+//
+// The order of opening, in every app's start-up task (PLAN.md §24.5.3): keepOpen (no touch) →
+// the app's device record (one touch) → signing in. After either of the last two, keepSave.
+
+
+shape KeptOpen
+  account: string
+  secrets: bytes
+
+// What IndexedDB holds under "kept:" ‖ app. `handle` is the browser's key, unreadable.
+shape Kept
+  handle: json
+  nonce: string
+  ct: string
+  account: string
+  last: number
+
+// This device's limit, in milliseconds unused: 0 until signed out, -1 never kept.
+fn keepDefault(): number = 43200000
+
+fn keepLimit(): number
+  let set = db.get("kept-limit") else none
+  return set == none ? keepDefault() : Number(set)
+
+// The apps whose sessions may be kept, for "never" to clear them all.
+fn keepApps(): string[] = ["id", "mail", "vault", "chat", "code", "messenger", "docs", "photos"]
+
+action keepSetLimit(ms: number)
+  db.set("kept-limit", ms)?
+  if ms < 0
+    for app in keepApps()
+      db.del(`kept:${app}`) else false
+
+// Seals `secrets` for `app` and keeps them; false when this device keeps nothing (or `allowed`
+// is false: an account whose handle says noDevices).
+fn keepSave(app: string, account: string, secrets: bytes, allowed: bool): bool
+  if !allowed || keepLimit() < 0 return false
+  let handle = crypto.aes.key(crypto.randomBytes(32))?
+  let nonce = crypto.randomBytes(12)
+  let ct = crypto.aes.seal(handle, nonce, secrets, {aad: osidKeptAad(app, account)})?
+  // (A nonce, a ciphertext and an id: kept on purpose, said so to H460. The handle is the
+  // browser's and holds no bytes the page can read.)
+  let shown = crypto.reveal({nonce: nonce.base64url(), ct: ct.base64url(), account, last: now()})
+  db.set(`kept:${app}`, {...shown, handle})?
+  return true
+
+// The secrets kept for `app`, or none: none kept, past the limit, or not opening (both of which
+// are deleted, handle and all).
+fn keepOpen(app: string): KeptOpen?
+  let r: json = db.get(`kept:${app}`) else none
+  if r == none return none
+  let limit = keepLimit()
+  if limit < 0 || (limit > 0 && now() - Number(r.last ?? 0) > limit)
+    db.del(`kept:${app}`) else false
+    return none
+  let nonce = unb64u(`${r.nonce}`) else bytes.new(0)
+  let ct = unb64u(`${r.ct}`) else bytes.new(0)
+  let plain = crypto.aes.open(r.handle, nonce, ct, {aad: osidKeptAad(app, `${r.account}`)}) else none
+  if plain == none
+    db.del(`kept:${app}`) else false
+    return none
+  return {account: `${r.account}`, secrets: plain ?? bytes.new(0)}
+
+// The keys were used just now: `last` moves on, at most once a minute.
+action keepTouch(app: string)
+  let r: json = db.get(`kept:${app}`) else none
+  if r == none || now() - Number(r.last ?? 0) < 60000 return
+  db.set(`kept:${app}`, {...r, last: now()})?
+
+// Lock, or sign out: nothing of the session stays on this device.
+action keepDrop(app: string)
+  db.del(`kept:${app}`) else false

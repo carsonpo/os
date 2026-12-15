@@ -1,0 +1,14 @@
+test/dev/secrets.env
+test/dev/data/
+build/
+.env
+.DS_Store
+.wrangler/
+**/.wrangler/
+**/.data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+node_modules/
+deploy/containers/*/dist/
+test/scratch/dist/

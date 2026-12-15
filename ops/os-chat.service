@@ -1,0 +1,23 @@
+# chat.os.software: chat (chat). Installed as /etc/systemd/system/os-chat.service.
+# AI chat: the page talks to OpenRouter itself; the back end keeps members, the sealed journal and a sealed key. Its secrets, in /etc/os/chat.env (root only): MOTE_PEER_SECRET (the same as id's) and MOTE_SQL (os_chat).
+[Unit]
+Description=OS chat (chat.os.software)
+After=network.target
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/chat/current
+# (start.sh sets MOTE_SQL_CA for PlanetScale, then runs the build.)
+ExecStart=/srv/os/start.sh 4905
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/chat.env
+Environment=MOTE_DATA=/srv/os/chat/data
+Environment=MOTE_PROXY=1
+Environment=ID_BACKEND=http://127.0.0.1:4900
+
+[Install]
+WantedBy=multi-user.target

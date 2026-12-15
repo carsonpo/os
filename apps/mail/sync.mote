@@ -1,0 +1,161 @@
+// The mailbox on this device (PLAN.md §7.3, §7.4; PROTOCOL §7): the journal followed and checked
+// (packages/journal/follow.mote) and folded into `folded`; new arrivals opened with the receiving
+// key and written into the journal; and the folded state cached in the site's private files,
+// sealed under this device's cache key, so a reopened page shows the mailbox before the journal
+// is read again.
+
+// Arrivals that came while a sync ran: taken as it ends.
+state arrivalsWanted = false
+
+fn journalEmpty(): json = {msgs: {}, folders: {inbox: "Inbox", sent: "Sent", archive: "Archive", spam: "Spam", trash: "Trash"}, rules: {}}
+
+// The open mailbox's journal (PROTOCOL §7.2): its id from the mailbox's, its key from MBK.
+fn journalId(): bytes = osMailboxJournalId(unb32(mMailbox)?)?
+fn journalSealKey(): bytes = osJournalKey(mMbk ?? bytes.new(32), journalId()?)?
+
+// The journal is read and written only while the mailbox's keys are open.
+fn journalOn(): bool = mailSignedIn()
+
+// ── Folding ───────────────────────────────────────────────────────────────────────────────
+
+// One entry's ops applied to the state, in order. Ops it does not know are passed over.
+fn journalFold(state: json, e: OsEntry): json
+  let msgs: json = {...state.msgs}
+  let folders: json = {...state.folders}
+  let rules: json = {...(state.rules ?? {})}
+  for op in e.ops
+    let id = `${op.id ?? ""}`
+    if op.op == "msg.add"
+      msgs[id] = {id, envId: `${op.env}`, envKey: `${op.envKey}`, msgKey: `${op.msgKey}`, size: op.size, folder: `${op.folder ?? "inbox"}`, labels: op.labels ?? [], rule: `${op.rule ?? ""}`, flags: {}, env: op.envelope, at: e.at}
+    else if op.op == "msg.flags" && msgs[id] != none
+      let flags: json = {...msgs[id].flags}
+      for k in ["read", "starred", "answered", "forwarded"]
+        if op[k] != none
+          flags[k] = op[k] == true
+      msgs[id] = {...msgs[id], flags}
+    else if op.op == "msg.move" && msgs[id] != none
+      // A rule's move remembers which rule, why, and where the message was, for "Moved by" and
+      // undo (§8.5); a person's own move clears that.
+      let moved = `${op.rule ?? ""}` == "" ? none : {rule: `${op.rule}`, name: `${op.ruleName ?? ""}`, why: `${op.why ?? ""}`, from: msgs[id].folder}
+      msgs[id] = {...msgs[id], folder: `${op.folder}`, moved}
+    else if op.op == "msg.label" && msgs[id] != none
+      let labels: string[] = (msgs[id].labels ?? []).filter(l => !(op.remove ?? []).includes(l))
+      for l in op.add ?? []
+        if !labels.includes(l)
+          labels.push(l)
+      msgs[id] = {...msgs[id], labels}
+    else if op.op == "msg.del"
+      msgs[id] = none
+    else if op.op == "folder.add" || op.op == "folder.set"
+      folders[id] = `${op.name}`
+    else if op.op == "folder.del"
+      folders[id] = none
+    else if op.op == "rule.put"
+      rules[id] = {id, rule: op.rule, order: Number(op.order ?? 0), on: op.on != false}
+    else if op.op == "rule.del"
+      rules[id] = none
+  return {...state, msgs, folders, rules}
+
+// Newest first: by the date the message gives, then (for the same second) by when it arrived.
+fn newestFirst(a: json, b: json): number = (Number(b.env?.date ?? b.at) - Number(a.env?.date ?? a.at)) || (Number(b.at) - Number(a.at))
+
+// The messages of a folder, newest first.
+fn inFolder(state: json, folder: string): json[]
+  if state == none return []
+  return Object.values(state.msgs ?? {}).filter(m => m != none && m.folder == folder).sort((a, b) => newestFirst(a, b))
+
+// ── The cache ─────────────────────────────────────────────────────────────────────────────
+
+fn cachePath(): string = `mail/${mMailbox}.box`
+
+fn cacheKey(): bytes = osCacheKey(mAk ?? bytes.new(32), unb32(journalDeviceId()?)?)?
+
+// The folded state, the mark, the last entry and the search index, sealed.
+fn cacheSave(): bool = journalCacheSave(cachePath(), cacheKey()?, searchState())?
+
+// ── Following the journal ─────────────────────────────────────────────────────────────
+
+live waiting: ArrivalSeen[] = arrivals(mMailbox) else []
+
+action loadMailboxCache
+  let c = journalCacheLoad(cachePath(), cacheKey()?) else none
+  if c != none
+    searchLoad(c.extra)
+  journalBegin(journalId()?, c)
+
+action startMailbox
+  loadMailboxCache()
+  syncJournal()
+
+watch waiting
+  if mailSignedIn()
+    takeArrivals()
+
+watch journalHead
+  if mailSignedIn()
+    syncJournal()
+
+// The journal read (packages/journal), then what follows for mail: the cache rewritten, the open
+// thread shown again, new mail indexed, and arrivals that came meanwhile taken.
+action syncJournal
+  if !mailSignedIn() || journalSyncing return
+  journalSync()
+  if journalNeedAuth
+    ensureSession()
+    if mailSessionStatus == "ok"
+      journalSync()
+  cacheSave() else false
+  if openNow() != ""
+    openThread(openNow())
+  indexPending()
+  if arrivalsWanted
+    arrivalsWanted = false
+    takeArrivals()
+
+watch journalTrouble
+  if journalTrouble != ""
+    mSaid = journalTrouble
+
+// Mail that has arrived: each envelope and message opened with the receiving key for its object
+// keys, written into the journal as `msg.add` (up to 20 to an entry), then marked taken.
+action takeArrivals
+  if !mailSignedIn() || waiting.length == 0 return
+  if journalSyncing
+    arrivalsWanted = true
+    return
+  syncJournal()
+  let batch = waiting.slice(0, 20)
+  let ops: json[] = []
+  // Folders the rules make in this entry, so each is made once.
+  let made: json = {...(folded?.folders ?? {})}
+  for a in batch
+    let envStored = objGet(a.envId) else err => none
+    let msgStored = objGet(a.msgId) else err => none
+    if envStored != none && msgStored != none
+      let envKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "env", envStored ?? bytes.new(0))?
+      let msgKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "msg", msgStored ?? bytes.new(0))?
+      let envPlain = envKey == none ? none : osOpenLarge(envKey ?? bytes.new(32), "env", unb32(a.envId)?, envStored ?? bytes.new(0))?
+      if envPlain != none && msgKey != none
+        let env: json = JSON.parse(envPlain?.text() ?? "{}")
+        let folder = Number(env.spam ?? 0) > 0.5 ? "spam" : "inbox"
+        ops.push({op: "msg.add", id: a.msgId, env: a.envId, envKey: b64uSecret(envKey ?? bytes.new(32)), msgKey: b64uSecret(msgKey ?? bytes.new(32)), size: a.size, folder, labels: [], rule: "", envelope: env})
+        // The rules, in order, on what lands in the inbox (§8.5, §26 #16: never run rules on failed sender checks).
+        if folder == "inbox" && `${env.auth?.dmarc ?? ""}` != "fail"
+          for op in rulesOn(folded, a.msgId, env, made)
+            ops.push(op)
+            if op.op == "folder.add"
+              made[`${op.id}`] = `${op.name}`
+  if ops.length == 0 return
+  journalTryWrite(ops)
+  // (Another device may have written that entry first: it has been read, and the arrivals are
+  // tried again on the next arrival or change.)
+  if journalWrote
+    arrivalsTaken(mMailbox, batch.map(a => a.msgId))?
+
+// ── Writing ───────────────────────────────────────────────────────────────────────────────
+
+// Ops of this device's, written as the next entry (packages/journal: after a sync, and again if
+// another device wrote that number first). The state follows from the journal, not from here.
+action writeOps(ops: json[])
+  if !mailSignedIn() return
+  journalWrite(ops)

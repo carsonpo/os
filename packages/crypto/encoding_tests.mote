@@ -1,0 +1,39 @@
+// Tests of encoding.mote, as fns so they run in a page, a worker and on the back end.
+
+// (A check against a published vector: what it got, keys among it, is said on a mismatch on
+// purpose, as Mote's key-bytes check allows for a test against a standard's bytes, H460.)
+fn expectSame(got: string, want: string, what: string): bool
+  if got != want fail(`${what}: got ${crypto.reveal(got)}, not ${crypto.reveal(want)}`)?
+  return true
+
+fn encodingChecks(): string
+  // RFC 4648 section 10's base32 examples, lower case and unpadded.
+  let cases = [["", ""], ["f", "my"], ["fo", "mzxq"], ["foo", "mzxw6"], ["foob", "mzxw6yq"], ["fooba", "mzxw6ytb"], ["foobar", "mzxw6ytboi"]]
+  for c in cases
+    expectSame(b32(bytes(c[0])), c[1], `b32 of "${c[0]}"`)?
+    expectSame(unb32(c[1])?.text(), c[0], `unb32 of "${c[1]}"`)?
+  // Strict reading refuses upper case, padding, other letters and impossible lengths.
+  let refused = 0
+  for bad in ["MZXW6", "mzxw6===", "mzxw1", "mzxw6yqa1", "m"]
+    let got = unb32(bad) else err => bytes("refused")
+    if got.text() == "refused" refused += 1
+  if refused != 5 fail(`unb32 refused ${refused} of 5 bad inputs`)?
+  // Loose reading takes what a person types.
+  expectSame(unb32Loose("MZXW-6YTB OI")?.text(), "foobar", "unb32Loose")?
+  // Base64url, no padding.
+  expectSame(b64u(bytes.of([251, 255, 254])), "-__-", "b64u")?
+  expectSame(unb64u("-__-")?.hex(), "fbfffe", "unb64u")?
+  let padded = unb64u("-__-=") else err => bytes("refused")
+  if padded.text() != "refused" fail("unb64u took padding")?
+  // Integers.
+  expectSame(u32be(1).hex(), "00000001", "u32be 1")?
+  expectSame(u32be(4294967295).hex(), "ffffffff", "u32be max")?
+  expectSame(u64be(1)?.hex(), "0000000000000001", "u64be 1")?
+  expectSame(u64be(4294967296)?.hex(), "0000000100000000", "u64be 2^32")?
+  expectSame(u64be(9007199254740991)?.hex(), "001fffffffffffff", "u64be 2^53 - 1")?
+  if readU64be(u64be(123456789012345)?, 0) != 123456789012345 fail("readU64be")?
+  let negative = u64be(-1) else err => bytes("refused")
+  if negative.text() != "refused" fail("u64be took a negative number")?
+  // SHA-256 of pieces equals SHA-256 of the whole.
+  expectSame(sha([bytes("ab"), bytes("c")])?.hex(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha of abc")?
+  return "encoding: RFC 4648 base32 both ways, strict and loose; base64url; u32be, u64be; sha of pieces"

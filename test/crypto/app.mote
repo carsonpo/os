@@ -1,0 +1,170 @@
+// The cryptography OS rests on, against its vectors, three times over: on the page, in a worker
+// (an `off fn`), and on the back end (a `server fn`); and once more as `test` blocks
+// (`mote test test/crypto/app.mote`). The page is driven by test/crypto/run.mjs:
+//   mote dev test/crypto/app.mote --port 4890, then
+//   node ~/mote/tests/real.mjs http://localhost:4890/ test/crypto/run.mjs
+// The primitives' vectors were RSPM's (test/vectors/rspm); the protocol's are test/vectors/osid-v1.json.
+app "Crypto vectors"
+
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/encoding_tests.mote"
+use "pkg:crypto/vaultfmt.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/records.mote"
+use "pkg:crypto/totp.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/journal.mote"
+use "pkg:crypto/os_tests.mote"
+use "pkg:crypto/messenger.mote"
+use "pkg:crypto/messenger_tests.mote"
+use "./checks.mote"
+
+data argon: json from "../vectors/rspm/argon2id.json"
+data blake: json from "../vectors/rspm/blake2b.json"
+data sha3: json from "../vectors/rspm/sha3.json"
+data acvp: json from "../vectors/rspm/mlkem768-acvp.json"
+data go: json from "../vectors/rspm/mlkem768.json"
+data osv: json from "../vectors/osid-v1.json"
+
+// One check, by its number; `v` is the vectors it takes (none for the RFCs' own).
+fn runCheck(which: number, v: json): string
+  if which == 0 return rfc7748()?
+  if which == 1 return rfc8032()?
+  if which == 2 return rfc9106()?
+  if which == 3 return aesGcm()?
+  if which == 4 return argonAll(v)?
+  if which == 5 return blakeAll(v)?
+  if which == 6 return sha3All(v)?
+  if which == 7 return mlkemAcvp(v)?
+  if which == 8 return mlkemGo(v)?
+  if which == 9 return vaultWhole()?
+  if which == 10 return others()?
+  if which == 11 return encodingChecks()?
+  if which == 12 return totpChecks()?
+  if which == 13 return osVectors(v)?
+  return osWhole()?
+
+// The same, in a worker.
+off fn checkAway(which: number, v: json): string = runCheck(which, v)?
+
+// The same, on the back end, with the back end's own copy of the vectors.
+server fn checkBack(which: number): string requires anyone
+  return runCheck(which, [none, none, none, none, argon, blake, sha3, acvp, go, none, none, none, none, osv, none][which])?
+
+state lines: string[] = []
+state where = ""
+state took = 0
+
+// How long a proof of work of 18 bits takes here, eight of them: the longest, in ms.
+state powLongest = 0
+
+action run(place: string)
+  where = ""
+  lines = []
+  let began = now()
+  let vectors = [none, none, none, none, argon, blake, sha3, acvp, go, none, none, none, none, osv, none]
+  for which in [...Array(15).keys()]
+    let said = ""
+    if place == "page"
+      said = runCheck(which, vectors[which]) else err => `FAILED ${err}`
+    else if place == "worker"
+      said = checkAway(which, vectors[which]) else err => `FAILED ${err}`
+    else
+      said = checkBack(which) else err => `FAILED ${err}`
+    lines.push(said)
+  took = now() - began
+  where = place
+
+// A key the browser keeps (`crypto.aes.key`): kept with `db.set`, read back, and still the key;
+// what a `persist` state or a call to the back end would write of it.
+state heldSays = ""
+state keptKey: json = none persist
+
+action held
+  heldSays = ""
+  let raw = bytes.hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")?
+  let nonce = bytes.hex("cafebabefacedbaddecaf888")?
+  let key = crypto.aes.key(raw)?
+  db.set("vault-key", key)?
+  let back = db.get("vault-key")?
+  let same = crypto.aes.seal(back, nonce, "x")?.hex() == crypto.aes.seal(raw, nonce, "x")?.hex()
+  keptKey = key
+  heldSays = `read back from db and seals the same: ${same}; as JSON: ${JSON.stringify(back)}`
+
+action timePow
+  powLongest = 0
+  let longest = 0
+  for n in [...Array(8).keys()]
+    let began = now()
+    crypto.pow(`a request ${n}`, {bits: 18})?
+    longest = Math.max(longest, now() - began)
+  powLongest = longest
+
+column gap=8 padding=16
+  row gap=8
+    button "Page" press={run("page")}
+    button "Worker" press={run("worker")}
+    button "Back end" press={run("back")}
+    button "Pow" press=timePow
+    button "Held" press=held
+  text `done: ${where}` id="done"
+  text `${took} ms` id="took"
+  text `${powLongest}` id="pow"
+  text heldSays id="held"
+  for line, i in lines key=i
+    text line class="line"
+  text `${failure(run) ?? ""}${failure(timePow) ?? ""}${failure(held) ?? ""}` id="failure"
+
+test "the RFCs' own vectors, on the back end"
+  trusted
+    expect rfc7748()?.startsWith("RFC 7748")
+    expect rfc8032()?.startsWith("RFC 8032")
+    expect rfc9106()? == "RFC 9106: 5.3"
+    expect aesGcm()?.startsWith("AES-256-GCM")
+
+test "argon2id.json, blake2b.json and sha3.json"
+  trusted
+    expect argonAll(argon)? == "argon2id.json: 368 cases, 1 at m = 65536, t = 3, p = 1"
+    expect blakeAll(blake)? == "blake2b.json: 434 cases, 218 with a key"
+    expect sha3All(sha3)? == "sha3.json: 401 lengths of each of the four, 78 SHAKE lengths"
+
+test "mlkem768-acvp.json and mlkem768.json"
+  trusted
+    expect mlkemAcvp(acvp)? == "mlkem768-acvp.json: 25 keyGen, 25 encapsulation, 10 decapsulation, 20 key checks (10 refused)"
+    expect mlkemGo(go)? == "mlkem768.json: 2000 keygen, 1000 honest (2000 tampered), 150 random ciphertexts, 200 keys out of range refused"
+
+test "the vault's blocks, shares, proof of work and backup"
+  trusted
+    expect vaultWhole()?.startsWith("vault:")
+    expect others()?.startsWith("and: random bytes")
+
+test "encoding"
+  trusted
+    expect encodingChecks()?.startsWith("encoding:")
+
+test "osid-v1.json, and the protocol's objects, slots and grants"
+  trusted
+    expect osVectors(osv)?.startsWith("osid-v1.json:")
+    expect osWhole()?.startsWith("osid/v1 and os/v1:")
+
+test "conversations: osid-v1.json's vectors, and a key sealed, opened and checked"
+  trusted
+    expect messengerVectors(osv)?.startsWith("conversations:")
+    expect messengerRoundTrip()?.startsWith("conversations:")
+
+test "totp"
+  trusted
+    expect totpChecks()?.startsWith("totp:")
+
+test "phrases: BIP39's own vectors, read back, and mistakes caught"
+  let vectors = [["00000000000000000000000000000000", "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"], ["7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f", "legal winner thank year wave sausage worth useful legal winner thank yellow"], ["80808080808080808080808080808080", "letter advice cage absurd amount doctor acoustic avoid letter advice cage above"], ["ffffffffffffffffffffffffffffffff", "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong"]]
+  for v in vectors
+    expect osidPhraseShown(bytes.hex(v[0])?)? == v[1]
+    expect osidPhraseRead(`  ${v[1].toUpperCase()}\n`)?.hex() == v[0]
+  let k = crypto.randomBytes(16)
+  expect osidPhraseRead(osidPhraseShown(k)?)?.hex() == k.hex()
+  expect osidPhraseRead("zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo") fails
+  expect osidPhraseRead("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon") fails
+  expect osidPhraseRead("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abuot") fails
+  expect osidPhraseProblem("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abuot")? == "\"abuot\" isn't one of the phrase's words."

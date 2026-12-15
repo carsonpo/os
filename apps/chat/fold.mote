@@ -1,0 +1,104 @@
+// Chat's journal (PLAN.md §24.5.7): its ops, and the state they fold into. A message names its
+// parent, so an edit or a retry is a branch of one tree; a conversation shows one path through it
+// and offers the others.
+//
+//   conv.add {id, title, model, system, at}
+//   conv.set {id, title?, model?, system?, folder?, pinned?}
+//   conv.del {id}
+//   msg.add  {conv, id, parent, role, text, model, usage, files, at}
+//   msg.more {conv, id, text}       (the rest of a long message: an entry holds 64 KiB of ops)
+//   msg.del  {conv, id}
+//   prefs.set {model?, system?, favs?}   (the defaults for a new conversation, the favourite models)
+
+fn journalEmpty(): json = {convs: {}}
+
+fn journalFold(state: json, e: OsEntry): json
+  let convs: json = {...(state?.convs ?? {})}
+  let prefs: json = {...(state?.prefs ?? {})}
+  for op in e.ops
+    let id = `${op.id ?? ""}`
+    if op.op == "conv.add"
+      convs[id] = {id, title: `${op.title ?? ""}`, model: `${op.model ?? ""}`, system: `${op.system ?? ""}`, folder: "", pinned: false, at: op.at ?? e.at, last: op.at ?? e.at, msgs: {}}
+    else if op.op == "conv.set" && convs[id] != none
+      let c: json = {...convs[id]}
+      for k in ["title", "model", "system", "folder"]
+        if op[k] != none
+          c[k] = `${op[k]}`
+      if op.pinned != none
+        c.pinned = op.pinned == true
+      convs[id] = c
+    else if op.op == "conv.del"
+      convs[id] = none
+    else if op.op == "prefs.set"
+      for k in ["model", "system", "favs", "providerRules", "effort"]
+        if op[k] != none
+          prefs[k] = op[k]
+    else if (op.op == "msg.add" || op.op == "msg.more" || op.op == "msg.del") && convs[`${op.conv}`] != none
+      let cid = `${op.conv}`
+      let msgs: json = {...convs[cid].msgs}
+      if op.op == "msg.add"
+        msgs[id] = {id, parent: `${op.parent ?? ""}`, role: `${op.role}`, text: `${op.text ?? ""}`, reasoning: `${op.reasoning ?? ""}`, sources: op.sources ?? [], model: `${op.model ?? ""}`, usage: op.usage, files: op.files ?? [], at: op.at ?? e.at}
+      else if op.op == "msg.more" && msgs[id] != none
+        msgs[id] = {...msgs[id], text: `${msgs[id].text}${op.text ?? ""}`}
+      else if op.op == "msg.del"
+        msgs[id] = none
+      convs[cid] = {...convs[cid], msgs, last: Math.max(Number(convs[cid].last ?? 0), Number(op.at ?? e.at))}
+  return {...state, convs, prefs}
+
+// ── Reading the state ─────────────────────────────────────────────────────────────────────
+
+fn convsAll(): json[] = Object.values(folded?.convs ?? {}).filter(c => c != none)
+
+fn foldersAll(): string[]
+  let out: string[] = []
+  for c in convsAll()
+    let f = `${c.folder ?? ""}`.trim()
+    if f != "" && !out.includes(f)
+      out.push(f)
+  return out.toSorted((a, b) => a.localeCompare(b))
+
+// Pinned first, then the most recently used (optional folder filter).
+fn convsListed(q: string): json[]
+  let words = q.trim().toLowerCase()
+  return convsAll().filter(c => words == "" || `${c.title}`.toLowerCase().includes(words) || Object.values(c.msgs ?? {}).some(m => m != none && `${m.text}`.toLowerCase().includes(words))).toSorted((a, b) => (a.pinned == b.pinned ? 0 : (a.pinned ? -1 : 1)) || (Number(b.last) - Number(a.last)))
+
+fn convsInFolder(q: string, folder: string): json[]
+  let list = convsListed(q)
+  return folder == "" ? list : list.filter(c => `${c.folder ?? ""}` == folder)
+
+fn convOf(id: string): json = folded == none || folded.convs == none ? none : folded.convs[id]
+
+// Total prompt/cached/completion tokens for a conversation's latest turn and cumulative spend.
+fn latestUsageOf(conv: json, path: json[]): json
+  let last = path.slice().reverse().find(m => m.role == "assistant" && m.usage != none)
+  return last == none ? none : last.usage
+
+// A message's children, oldest first.
+fn kidsOf(conv: json, parent: string): json[] = Object.values(conv?.msgs ?? {}).filter(m => m != none && m.parent == parent).toSorted((a, b) => Number(a.at) - Number(b.at))
+
+// The path shown: from the top, at each fork the child picked (`picked[parent]`, an index), else
+// the newest.
+fn pathOf(conv: json, picked: json): json[]
+  let out: json[] = []
+  if conv == none return out
+  let parent = ""
+  let going = true
+  while going
+    let kids = kidsOf(conv, parent)
+    if kids.length == 0
+      going = false
+    else
+      let i = picked[parent] == none ? kids.length - 1 : Math.min(Number(picked[parent]), kids.length - 1)
+      let m = kids[i]
+      out.push(m)
+      parent = `${m.id}`
+  return out
+
+// The conversation's cost so far: what each answer's usage said.
+fn costOf(conv: json): number = Object.values(conv?.msgs ?? {}).filter(m => m != none && m.usage != none).map(m => Number(m.usage.cost ?? 0)).reduce((a, b) => a + b, 0)
+
+// A title from the first thing said: its first six words.
+fn titleFrom(text: string): string
+  let words = text.replaceAll("\n", " ").replaceAll("\t", " ").split(" ").filter(w => w != "")
+  let t = words.slice(0, 6).join(" ")
+  return words.length > 6 ? `${t}…` : (t == "" ? "New conversation" : t)

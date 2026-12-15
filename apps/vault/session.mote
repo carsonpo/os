@@ -1,0 +1,218 @@
+// The vault's session (PLAN.md §24.5.5; docs/PROTOCOL.md §4, §8): the vault opens with the account,
+// through the identity app's hand-off of AK_vault (as mail's does), or with one passkey touch from
+// this device's own record, or with no touch from a kept session (packages/session). Keys live in
+// plain state while unlocked and go on lock; they are never in `persist`, `store`, a log or a URL.
+
+data idOrigins: json from "./id-origins.json"
+data storeOrigins: json from "./store-origins.json"
+
+fn local(): bool = route.url.startsWith("http://localhost:")
+fn idOrigin(): string = local() ? `${idOrigins.development}` : `${idOrigins.production}`
+// The block store, on an origin of its own (PROTOCOL §8.1).
+fn vaultApi(): string = `${local() ? storeOrigins.development : storeOrigins.production}/v1`
+// For packages/session/appsignin.mote: which app, where the identity app is, who passkeys are for.
+fn appName(): string = "vault"
+fn appIdOrigin(): string = idOrigin()
+fn appRpId(): string = local() ? "localhost" : "os.software"
+
+// The vault open: today always the account's own (SCOPE §9: a shared vault is another `vk`).
+shape OpenVault
+  name: string
+  vk: bytes
+
+// ---- What is open now. All of it goes on lock.
+state vAccount = ""
+state vAddress = ""
+state vAk: bytes? = none
+state vVault: OpenVault? = none
+state vStore: json = none
+state vLoc: bytes? = none
+state vEnc: bytes? = none
+state vState: json = none
+state vRollback = ""
+state vBusy = ""
+state vSaid = ""
+state lastActive = now()
+
+fn unlocked(): bool = vState != none
+
+fn vaultDoc(): json = vState == none ? vaultEmpty() : vState.doc
+
+fn vaultItems(): json[] = vaultDoc().items ?? []
+
+// ---- Locking. With "also lock after 15 minutes" on, the kept session goes too.
+
+fn strictLock(): bool = store.get("vault-strict") == "on"
+
+every 15000
+  if unlocked() && strictLock() && !screen.visible && now() - lastActive > 900000
+    lock()
+  if screen.visible
+    lastActive = now()
+  if unlocked()
+    keepTouch("vault")
+
+action lock
+  appLocked()
+  vAk = none
+  vVault = none
+  vStore = none
+  vLoc = none
+  vEnc = none
+  vState = none
+  vRollback = ""
+  go("/")
+
+// ---- Opening
+
+// However the key came (packages/session/appsignin.mote: the identity app, one touch, or the
+// kept session), the vault opens with it.
+watch appArrived
+  if appArrived != none && !unlocked()
+    openVault(appArrived?.ak ?? bytes.new(32), appArrived?.account ?? "", appArrived?.address ?? "")
+
+// The account's own vault, from AK_vault: opened, or made empty on the first visit.
+action openVault(ak: bytes, account: string, address: string)
+  vBusy = "Opening the vault…"
+  let vk = vaultPersonalKey(ak)?
+  let keys = vaultKeys(vk)?
+  let s = storeOpen(vaultApi()) else err => none
+  if s == none
+    vBusy = ""
+    fail("The vault's store can't be reached. Try again in a moment.")?
+  let o = vaultOpen(s ?? {base: "", bits: 18}, keys.loc, keys.enc) else err => none
+  if o == none
+    vBusy = "Making your vault…"
+    let made = vaultCreate(s ?? {base: "", bits: 18}, keys.loc, keys.enc, vaultEmpty()) else err => none
+    vBusy = ""
+    if made == none fail("Couldn't open or make your vault. Try again.")?
+    vState = made
+    vRollback = ""
+  else
+    vState = o?.state
+    vRollback = o?.rollback ?? ""
+  vBusy = ""
+  vStore = s
+  vAk = ak
+  vAccount = account
+  vAddress = address
+  vVault = {name: "Personal", vk}
+  vLoc = keys.loc
+  vEnc = keys.enc
+  lastActive = now()
+  appKeep(ak, account, address)
+  if route.path == "/"
+    go("/items")
+
+// ---- Saving
+
+// Saves `doc` as the next generation (§8.5) and gives the new state. The caller assigns it.
+fn saveNow(doc: json): VaultState
+  if vLoc == none || vEnc == none fail("The vault is locked.")?
+  let s: VaultStore = vStore
+  let base: VaultState = vState
+  return vaultSave(s, vLoc ?? bytes.new(0), vEnc ?? bytes.new(0), base, doc, vRollback)?
+
+action refreshVault
+  if vLoc == none || vEnc == none return
+  let s: VaultStore = vStore
+  let o = vaultOpen(s, vLoc ?? bytes.new(0), vEnc ?? bytes.new(0))?
+  vState = o.state
+  vRollback = o.rollback
+
+// ---- The backup file (PROTOCOL §8.8)
+
+action exportBackup
+  if vEnc == none fail("Unlock the vault first.")?
+  fs.save(vaultBackupMake(vEnc ?? bytes.new(0), vaultDoc(), none)?, `vault-backup-${time.stamp(now()).slice(0, 10)}.json`)?
+
+// ---- Link shares (§8.6)
+
+state shareUrl = ""
+state sharing: json = none
+
+fn nowHour(): number = Math.floor(now() / 3600000)
+
+action shareItem(item: json, hours: number, burn: bool)
+  if hours < 1 || hours > 720 fail("A link lasts 1 to 720 hours.")?
+  vBusy = "Making the link…"
+  let st: VaultStore = vStore
+  let s = crypto.randomBytes(32)
+  let hour = nowHour() + hours
+  let copy: json = {...item}
+  let n = shareWrite(st, s, hour, copy, burn) else err => -1
+  if n < 0
+    vBusy = ""
+    fail("Couldn't make the link. Try again.")?
+  let entry = {kind: "link", s: b32(s), hour, n, created: vaultNow(), name: `${item.name ?? ""}`, item: `${item.id ?? ""}`, burn}
+  let doc = vaultDoc()
+  let next = saveNow({...doc, shares: [...(doc.shares ?? []), entry]}) else err => none
+  vBusy = ""
+  if next == none fail("The link was made but not recorded in the vault. Try again.")?
+  vState = next
+  // (The link carries the share's secret in its fragment, to be given to someone: that is what
+  // it is for. Said so to Mote's key-bytes check, H460.)
+  shareUrl = crypto.reveal(shareLink(route.origin, hour, s))
+
+action revokeShare(sText: string)
+  let doc = vaultDoc()
+  let entry = (doc.shares ?? []).find(x => x.s == sText)
+  if entry == none return
+  vBusy = "Revoking…"
+  let st: VaultStore = vStore
+  let s = unb32(sText)?
+  if Number(entry.hour) > nowHour()
+    shareDelete(st, s, Number(entry.hour), Number(entry.n))?
+  let stones: json = {}
+  for e in Object.entries(doc.tombstones ?? {})
+    stones[e[0]] = e[1]
+  stones[`share:${sText}`] = vaultNow() + 1
+  let next = saveNow({...doc, shares: (doc.shares ?? []).filter(x => x.s != sText), tombstones: stones}) else err => none
+  vBusy = ""
+  if next == none fail("Couldn't record the revoke. Try again.")?
+  vState = next
+
+// ---- Opening a link (no vault needed)
+
+state sharedFrag = ""
+state sharedItem: json = none
+state sharedNote = ""
+
+// (One task takes the fragment, whatever it holds: a link share or the identity app's answer.)
+task readFragment
+  let f = route.takeFragment()
+  if f.startsWith("l1.")
+    sharedFrag = f
+    openSharedLink(f)
+  if f.startsWith("take1.")
+    appArrive(f)
+
+action openSharedLink(f: string)
+  let parts = shareParse(f)?
+  let st = storeOpen(vaultApi())?
+  let got = shareRead(st, parts.s, parts.hour)?
+  sharedItem = got.item
+  sharedNote = `Expires ${time.date(parts.hour * 3600000)} at ${time.clock(parts.hour * 3600000)}.`
+  if got.meta.burn == true
+    let gone = shareDelete(st, parts.s, parts.hour, Number(got.meta.n)) else err => -1
+    sharedNote = gone < 0 ? "This link was meant to be opened once, but it couldn't be deleted from the server. Treat it as still open." : "This link has now been deleted from the server. Save what you need: it won't open again."
+
+// ---- Restoring a backup (§8.8): merged into the vault as it is now (§8.5), then saved. An item
+// deleted after the backup was made stays deleted.
+
+state restoreSaid = ""
+
+action restoreBackup
+  if vEnc == none fail("Unlock the vault first.")?
+  let f = fs.pick(".json,application/json")?
+  if f == none return
+  let theirs = vaultBackupOpen(vEnc ?? bytes.new(0), f.data.text())?
+  let merged = vaultMerge(vaultDoc(), theirs)
+  let had = vaultItems().map(i => `${i.id}`)
+  let added = (merged.items ?? []).filter(i => !had.includes(`${i.id}`)).length
+  vBusy = "Restoring…"
+  let next = saveNow(merged) else err => none
+  vBusy = ""
+  if next == none fail("Couldn't save the restored items. Try again.")?
+  vState = next
+  restoreSaid = added == 0 ? "Nothing to add: everything in the backup is already here, or was deleted since." : `${added} item${added == 1 ? "" : "s"} added back.`

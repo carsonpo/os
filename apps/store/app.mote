@@ -1,0 +1,10 @@
+// store.os.software: the vault's block store (docs/PROTOCOL.md §8.7). No page, no accounts, no
+// cookies: see store.mote. Run: APP_ORIGINS=http://localhost:4871 POW_BITS=10 mote dev apps/store/app.mote --port 4881
+app "Store" "The vault's anonymous block store"
+
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/vaultfmt.mote"
+use "./store.mote"

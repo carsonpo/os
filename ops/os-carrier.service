@@ -1,0 +1,30 @@
+# The mail carrier (apps/carrier): mail to and from the outside world, the one place it is in the
+# clear; no page. Installed as /etc/systemd/system/os-carrier.service. Its secrets are in
+# /etc/os/carrier.env (root only): IN_SECRET (the Email Worker's too), MAIL_KEY (Cloudflare's Email
+# Service token), MAIL_ACCOUNT, OPERATOR_PK, MOTE_PEER_SECRET (the same as id's and mail's).
+# The tunnel sends https://mail.os.software/in here (a `path` rule before mail's own line).
+[Unit]
+Description=OS mail carrier (mail.os.software/in)
+After=network.target os-mail.service
+
+[Service]
+User=os
+Group=os
+WorkingDirectory=/srv/os/carrier/current
+ExecStart=/usr/local/bin/bun server/main.js --port 4902
+Restart=always
+RestartSec=1
+KillSignal=SIGTERM
+TimeoutStopSec=10
+EnvironmentFile=/etc/os/carrier.env
+Environment=MOTE_DATA=/srv/os/carrier/data
+Environment=MOTE_PROXY=1
+Environment=ID_BACKEND=http://127.0.0.1:4900
+Environment=MAIL_BACKEND=http://127.0.0.1:4901
+Environment=MAIL_PROVIDER=cloudflare
+# Whose ARC seal is believed for SPF (Cloudflare Email Routing seals as cloudflare-email.net; its
+# Worker is not given the Received-SPF it writes). packages/mail/carrier-in.mote, arcSpf.
+Environment=MAIL_ARC_TRUSTED=cloudflare-email.net
+
+[Install]
+WantedBy=multi-user.target

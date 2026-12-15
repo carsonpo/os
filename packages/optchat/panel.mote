@@ -1,0 +1,81 @@
+// Shared OptChat v3 Cost & Configuration Panel + Live View Inspector.
+// Reused by both code.os.software and climb.os.software so users can configure Main, Subagent,
+// and Compactor models, view/tail context budgets, and see live Expected Cost per Request.
+
+component OptChatCostPanel(cfg: Oc3Config, catalog: json[], change: (next: Oc3Config) => none, pickRole: (role: string) => none)
+  fn findModel(id: string): json
+    let found = catalog.find(m => `${m.id}` == id)
+    if found != none return found
+    // Sensible fallback pricing before catalog loads.
+    if id.includes("flash") || id.includes("mini") || id.includes("haiku")
+      return {id, pricing: {prompt: 0.0000003, completion: 0.0000012, input_cache_read: 0.00000003}}
+    return {id, pricing: {prompt: 0.000003, completion: 0.000015, input_cache_read: 0.0000003}}
+
+  let viewKb = Math.round(cfg.viewSoftBytes / 1024)
+  let workK = Math.round(cfg.workingTailTokens / 1000)
+  let est = orEstimateOptChat(findModel(cfg.mainModel), findModel(cfg.subagentModel), findModel(cfg.compactorModel), viewKb, workK, 10)
+
+  column gap=14 padding=14 border="1px solid" border-color=line border-radius=9 background=bg
+    row justify-content=space-between align-items=baseline flex-wrap=wrap gap=8
+      column gap=2
+        text "OptChat v3 & Expected Cost" font-size=14.5 font-weight=600
+        text `Epoch-frozen prefix (~${Math.round(est.viewTokens * 0.78 / 1000)}k cached) · token-budget sliding fold (no 20m timer)` font-size=12 color=dim
+      Badge `${orUsd(est.estHour)} / active hr` variant="secondary"
+    // Role model selectors
+    column gap=8
+      row gap=10 align-items=center padding="8px 10px" background=card border-radius=7
+        column flex=1 min-width=0 gap=1
+          text "Main Agent" font-size=12 color=dim
+          text cfg.mainModel font-family=mono() font-size=12.5 white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text `${orUsd(est.mainStep)}/step` font-size=12.5 font-weight=600 font-variant-numeric=tabular-nums
+        Button "Change" press={pickRole("main")} variant="outline" size="xs"
+      row gap=10 align-items=center padding="8px 10px" background=card border-radius=7
+        column flex=1 min-width=0 gap=1
+          text "Subagents" font-size=12 color=dim
+          text cfg.subagentModel font-family=mono() font-size=12.5 white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text `${orUsd(est.subagentTask)}/10-step` font-size=12.5 font-weight=600 font-variant-numeric=tabular-nums
+        Button "Change" press={pickRole("subagent")} variant="outline" size="xs"
+      row gap=10 align-items=center padding="8px 10px" background=card border-radius=7
+        column flex=1 min-width=0 gap=1
+          text "Compactor" font-size=12 color=dim
+          text cfg.compactorModel font-family=mono() font-size=12.5 white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text `${orUsd(est.compactorPerMsg)}/msg` font-size=12.5 font-weight=600 font-variant-numeric=tabular-nums
+        Button "Change" press={pickRole("compactor")} variant="outline" size="xs"
+    // Context & Fold Budget Controls
+    row gap=14 flex-wrap=wrap align-items=center
+      column gap=4 flex=1 min-width=140
+        row justify-content=space-between font-size=12
+          text "OptChat View" color=dim
+          text `${viewKb} KB (~${Math.round(est.viewTokens / 1000)}k tok)` font-weight=500
+        select value=`${viewKb}` change={change({...cfg, viewSoftBytes: Number(it) * 1024, viewHardBytes: Math.round(Number(it) * 1.35) * 1024})} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12.5
+          option "48 KB (~20k tok · Lean)" value="48"
+          option "96 KB (~40k tok · Standard)" value="96"
+          option "128 KB (~55k tok · Deep)" value="128"
+          option "192 KB (~82k tok · Max)" value="192"
+      column gap=4 flex=1 min-width=140
+        row justify-content=space-between font-size=12
+          text "Fold Trigger" color=dim
+          text `${workK}k working tok` font-weight=500
+        select value=`${workK}` change={change({...cfg, workingTailTokens: Number(it) * 1000})} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12.5
+          option "24k tokens (Tight)" value="24"
+          option "48k tokens (Balanced)" value="48"
+          option "64k tokens (Long turns)" value="64"
+          option "96k tokens (Deep)" value="96"
+      column gap=4 min-width=120
+        row justify-content=space-between font-size=12
+          text "Carry Window" color=dim
+          text `${cfg.carryExchanges} steps` font-weight=500
+        select value=`${cfg.carryExchanges}` change={change({...cfg, carryExchanges: Number(it)})} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12.5
+          option "0 (Fresh fold)" value="0"
+          option "1 exchange" value="1"
+          option "2 exchanges (Rec.)" value="2"
+          option "3 exchanges" value="3"
+    // Cost breakdown strip
+    row gap=10 flex-wrap=wrap padding="8px 10px" border-top="1px solid" border-color=line font-size=12 color=dim
+      text `Cached step: ${orUsd(est.mainStep)}`
+      text `·`
+      text `Sliding fold: ${orUsd(est.mainFold)}`
+      text `·`
+      text `Subagent (10 steps): ${orUsd(est.subagentTask)}`
+      text `·`
+      text `Compactor: ${orUsd(est.compactorPerMsg)}/msg`

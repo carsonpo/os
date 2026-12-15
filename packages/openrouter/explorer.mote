@@ -1,0 +1,335 @@
+// Shared OpenRouter Model Explorer & Provider Switcher Modal (desktop Dialog + mobile Sheet).
+// Displays OpenRouter models enriched with Artificial Analysis Intelligence Index, live workload
+// cost simulation, and per-model provider endpoint inspection + whitelisting (`provider.only` /
+// `provider.order` / `allow_fallbacks` / ZDR).
+//
+// Usage:
+//   use "pkg:openrouter/pricing.mote"
+//   use "pkg:openrouter/explorer.mote"
+//   OpenRouterExplorer open=picking apiBase="https://openrouter.ai/api/v1" aaUrl="https://id.os.software/v1/aa-index" value=currentModel config=orConfig select=onSelect saveConfig=onSaveConfig
+
+component OpenRouterExplorer(open: bool, apiBase: string, aaUrl: string?, value: string, config: json, title: string?, select: (modelId: string) => none, saveConfig: (nextConfig: json) => none)
+  state catalog: json[] = []
+  state aaModels: json[] = []
+  state loadingCatalog = false
+  state catalogErr = ""
+  state q = ""
+  state filterFav = false
+  state filterTools = false
+  state filterVision = false
+  state filterReason = false
+  state filterCache = false
+  state sortBy = "iq"
+  state workloadId = "agent"
+  state customIn = 64000
+  state customCache = 85
+  state customOut = 1200
+  state customReason = 1500
+  state inspecting = ""
+  state mobileDetail = false
+  state endpoints: json = {}
+  state loadingEp = false
+  state epErr = ""
+
+  fn activeWorkload(): OrWorkload
+    if workloadId == "custom"
+      return {id: "custom", name: "Custom", inputTokens: customIn, cacheHit: customCache / 100, outputTokens: customOut, reasoningTokens: customReason}
+    return orWorkloadById(workloadId)
+
+  fn favs(): string[] = config?.favorites ?? []
+  fn isFav(id: string): bool = favs().includes(id)
+  fn ruleOf(id: string): json = (config?.providerRules ?? {})[id] ?? {only: [], order: [], allowFallbacks: true, zdrOnly: false}
+
+  fn normalizeModel(m: json, aa: json[]): json
+    let id = `${m.id}`
+    let params: string[] = m.supported_parameters ?? []
+    let mods: string[] = m.architecture?.input_modalities ?? []
+    let pr = orPricingOf(m)
+    let bench = orAaFor(id, aa)
+    return {id, name: `${m.name ?? id}`, creator: id.split("/")[0], ctx: orNum(m.context_length), pricing: m.pricing ?? {}, prompt: pr.prompt, completion: pr.completion, cacheRead: pr.cacheRead, hasCache: pr.hasCache, hasTools: params.includes("tools"), hasReason: params.includes("reasoning") || params.includes("include_reasoning"), hasVision: mods.includes("image"), iq: bench == none ? 0 : orNum(bench.iq), coding: bench == none ? 0 : orNum(bench.coding), math: bench == none ? 0 : orNum(bench.math), speed: bench == none ? 0 : orNum(bench.speed), ttft: bench == none ? 0 : orNum(bench.ttft)}
+
+  fn matchModel(m: json, term: string): bool
+    if filterFav && !isFav(`${m.id}`) return false
+    if filterTools && !m.hasTools return false
+    if filterVision && !m.hasVision return false
+    if filterReason && !m.hasReason return false
+    if filterCache && !m.hasCache return false
+    if term != "" && !`${m.name}`.toLowerCase().includes(term) && !`${m.id}`.toLowerCase().includes(term) return false
+    return true
+
+  fn compareModel(a: json, b: json, w: OrWorkload): number
+    let fa = isFav(`${a.id}`) ? 1 : 0
+    let fb = isFav(`${b.id}`) ? 1 : 0
+    if sortBy == "iq" return (Number(b.iq) - Number(a.iq)) || (fb - fa) || `${a.name}`.localeCompare(`${b.name}`)
+    if sortBy == "value"
+      let va = Number(a.iq) / Math.max(0.0001, orEstimateRequest(a, w))
+      let vb = Number(b.iq) / Math.max(0.0001, orEstimateRequest(b, w))
+      return (vb - va) || (Number(b.iq) - Number(a.iq))
+    if sortBy == "price" return (orEstimateRequest(a, w) - orEstimateRequest(b, w)) || `${a.name}`.localeCompare(`${b.name}`)
+    if sortBy == "ctx" return (Number(b.ctx) - Number(a.ctx)) || (Number(b.iq) - Number(a.iq))
+    return `${a.name}`.localeCompare(`${b.name}`)
+
+  action loadCatalog
+    if catalog.length > 0 || loadingCatalog return
+    loadingCatalog = true
+    catalogErr = ""
+    let res: json = net.get(`${apiBase}/models`) else err => none
+    if res == none
+      catalogErr = "Couldn't load OpenRouter models."
+      loadingCatalog = false
+      return
+    let aaRes: json = (aaUrl ?? "") == "" ? none : (net.get(`${aaUrl}`) else err => none)
+    if aaRes != none && aaRes.models != none
+      aaModels = aaRes.models
+    let raw: json[] = res.data ?? []
+    catalog = raw.map(m => normalizeModel(m, aaModels))
+    loadingCatalog = false
+    if inspecting == "" && value != ""
+      inspectModel(value)
+
+  action inspectModel(id: string)
+    inspecting = id
+    if screen.phone
+      mobileDetail = true
+    if endpoints[id] != none return
+    let parts = id.split("/")
+    if parts.length < 2 return
+    loadingEp = true
+    epErr = ""
+    let r: json = net.get(`${apiBase}/models/${parts[0]}/${parts.slice(1).join("/")}/endpoints`) else err => none
+    loadingEp = false
+    if r == none
+      epErr = "Couldn't load provider endpoints for this model."
+      return
+    let eps: json[] = r.data?.endpoints ?? r.endpoints ?? []
+    let next: json = {...endpoints}
+    next[id] = eps.map(e => ({
+      slug: `${e.provider_name ?? e.name ?? ""}`.toLowerCase().replaceAll(" ", "-"),
+      name: `${e.provider_name ?? e.name ?? ""}`,
+      tag: `${e.tag ?? ""}`,
+      ctx: orNum(e.context_length),
+      quant: `${e.quantization ?? ""}`,
+      pricing: e.pricing ?? {},
+      pr: orPricingOf(e),
+      uptime: orNum(e.uptime_last_30m),
+      zdr: e.supported_parameters != none ? false : false
+    }))
+    endpoints = next
+
+  watch open
+    if open
+      mobileDetail = false
+      if inspecting == "" && value != ""
+        inspecting = value
+      loadCatalog()
+      if inspecting != "" && catalog.length > 0
+        inspectModel(inspecting)
+
+  fn filteredModels(): json[]
+    let w = activeWorkload()
+    let term = q.trim().toLowerCase()
+    return catalog.filter(m => matchModel(m, term)).toSorted((a, b) => compareModel(a, b, w)).slice(0, 120)
+
+  action toggleFav(id: string)
+    let cur = favs()
+    let nextFavs = cur.includes(id) ? cur.filter(x => x != id) : [...cur, id]
+    saveConfig({...(config ?? {}), favorites: nextFavs})
+
+  action updateRule(id: string, nextRule: json)
+    let rules: json = {...(config?.providerRules ?? {})}
+    rules[id] = nextRule
+    saveConfig({...(config ?? {}), providerRules: rules})
+
+  action toggleProviderWhitelist(modelId: string, slug: string)
+    let r = ruleOf(modelId)
+    let only: string[] = r.only ?? []
+    let order: string[] = r.order ?? []
+    let has = only.includes(slug)
+    let nextOnly = has ? only.filter(x => x != slug) : [...only, slug]
+    let nextOrder = has ? order.filter(x => x != slug) : (order.includes(slug) ? order : [...order, slug])
+    updateRule(modelId, {...r, only: nextOnly, order: nextOrder})
+
+  action moveProvider(modelId: string, slug: string, dir: number)
+    let r = ruleOf(modelId)
+    let order: string[] = [...(r.order ?? [])]
+    let i = order.indexOf(slug)
+    if i < 0 return
+    let j = i + dir
+    if j < 0 || j >= order.length return
+    let tmp = order[i]
+    order[i] = order[j]
+    order[j] = tmp
+    updateRule(modelId, {...r, order})
+
+  action chooseModel(id: string)
+    select(id)
+    open = false
+
+  fn currentInspect(): json
+    let found = catalog.find(m => m.id == inspecting)
+    return found ?? (catalog.length > 0 ? catalog[0] : none)
+
+  fn ctxWords(n: number): string = n >= 1000000 ? `${(n / 1000000).toFixed(1)}M` : (n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`)
+
+  let w = activeWorkload()
+  let rows = filteredModels()
+  let sel = currentInspect()
+  let selId = sel == none ? "" : `${sel.id}`
+  let selRule = selId == "" ? {only: [], order: [], allowFallbacks: true, zdrOnly: false} : ruleOf(selId)
+  let selEps: json[] = selId == "" ? [] : (endpoints[selId] ?? [])
+
+  if open
+    Dialog open=open title=(title ?? "Models & Providers") width=1040 max-width="95vw" padding=0 overflow=hidden
+      column height=(screen.phone ? "86dvh" : "min(760px, 86dvh)") min-height=0 background=bg color=fg
+        // ── Top Filter & Workload Bar ──
+        column gap=10 padding="12px 16px" border-bottom="1px solid" border-color=line flex-shrink=0
+          row gap=8 flex-wrap=wrap align-items=center
+            view flex=1 min-width=180
+              Search value=q placeholder="Search OpenRouter models…"
+            select value=workloadId height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
+              for wk in orWorkloads() key=wk.id
+                option wk.name value=wk.id
+              option "Custom workload…" value="custom"
+            select value=sortBy height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
+              option "Sort: Intelligence ↓" value="iq"
+              option "Sort: Value (IQ/$) ↓" value="value"
+              option "Sort: Workload Cost ↑" value="price"
+              option "Sort: Context ↓" value="ctx"
+              option "Sort: Name A–Z" value="name"
+          row gap=6 flex-wrap=wrap align-items=center
+            Button "★ Favorites" press={filterFav = !filterFav} variant=(filterFav ? "default" : "outline") size="xs"
+            Button "Tools" press={filterTools = !filterTools} variant=(filterTools ? "default" : "outline") size="xs"
+            Button "Reasoning" press={filterReason = !filterReason} variant=(filterReason ? "default" : "outline") size="xs"
+            Button "Vision" press={filterVision = !filterVision} variant=(filterVision ? "default" : "outline") size="xs"
+            Button "Prompt Cache" press={filterCache = !filterCache} variant=(filterCache ? "default" : "outline") size="xs"
+            view flex=1
+            text `${rows.length} of ${catalog.length} models · ${w.name} (${Math.round(w.inputTokens / 1000)}k in, ${Math.round(w.cacheHit * 100)}% cache, ${w.outputTokens + w.reasoningTokens} out)` font-size=12 color=dim
+          if workloadId == "custom"
+            row gap=12 flex-wrap=wrap padding="8px 10px" background=card border-radius=7 font-size=12 align-items=center
+              row gap=6 align-items=center
+                text `Input ${Math.round(customIn / 1000)}k` color=dim min-width=68
+                Slider value=customIn min=1000 max=200000 step=1000 width=110
+              row gap=6 align-items=center
+                text `Cache ${customCache}%` color=dim min-width=68
+                Slider value=customCache min=0 max=98 step=2 width=100
+              row gap=6 align-items=center
+                text `Out ${customOut}` color=dim min-width=60
+                Slider value=customOut min=100 max=16000 step=100 width=100
+              row gap=6 align-items=center
+                text `Reason ${customReason}` color=dim min-width=76
+                Slider value=customReason min=0 max=16000 step=100 width=100
+        // ── Main Split Pane (Desktop) / Drill-In (Phone) ──
+        row flex=1 min-height=0
+          if !screen.phone || !mobileDetail
+            column width=(screen.phone ? "100%" : "44%") flex-shrink=0 min-height=0 border-right=(screen.phone ? "none" : "1px solid") border-color=line overflow-y=auto
+              if loadingCatalog
+                text "Loading OpenRouter catalog…" color=dim font-size=13.5 padding=24 text-align=center
+              else if catalogErr != ""
+                column gap=8 padding=24 align-items=center
+                  text catalogErr color=danger font-size=13
+                  Button "Retry" press=loadCatalog variant="outline" size="sm"
+              else if rows.length == 0
+                text "No models match these filters." color=dim font-size=13.5 padding=24 text-align=center
+              for m in rows key=m.id
+                let active = m.id == selId
+                let est = orEstimateRequest(m, w)
+                let hasRule = ((config?.providerRules ?? {})[m.id]?.only ?? []).length > 0
+                row gap=8 align-items=center padding="10px 14px" border-bottom="1px solid" border-color=line background=(active ? "card" : "transparent") cursor=pointer press={inspectModel(`${m.id}`)}
+                  hover background=card
+                  button type=button aria-label="Favorite" press={toggleFav(`${m.id}`)} border=none background=transparent color=(isFav(`${m.id}`) ? "warn" : "dim") cursor=pointer padding=2 font-size=14 flex-shrink=0
+                    text (isFav(`${m.id}`) ? "★" : "☆")
+                  column flex=1 min-width=0 gap=2
+                    row gap=6 align-items=center
+                      text `${m.name}` font-size=13.5 font-weight=(active ? 600 : 500) white-space=nowrap overflow=hidden text-overflow=ellipsis
+                      if m.id == value
+                        Badge "Active" variant="secondary"
+                      if hasRule
+                        Badge "Pinned" variant="outline"
+                    row gap=8 align-items=center font-size=12 color=dim
+                      text `${ctxWords(Number(m.ctx))} ctx`
+                      if m.hasCache
+                        text "Cache" color=ok
+                      if m.hasTools
+                        text "Tools"
+                      if m.hasReason
+                        text "Reason"
+                  column align-items=flex-end gap=2 flex-shrink=0
+                    if Number(m.iq) > 0
+                      text `IQ ${m.iq}` font-size=12.5 font-weight=600 font-variant-numeric=tabular-nums
+                    text `${orUsd(est)}/req` font-size=12 color=dim font-variant-numeric=tabular-nums
+          if !screen.phone || mobileDetail
+            column flex=1 min-width=0 min-height=0 overflow-y=auto padding=18 gap=18
+              if screen.phone
+                Button "← All models" press={mobileDetail = false} variant="ghost" size="xs" align-self=flex-start
+              if sel == none
+                text "Select a model to inspect benchmarks, pricing, and providers." color=dim font-size=13.5 padding=24
+              else
+                // Header
+                row gap=10 align-items=flex-start
+                  column flex=1 min-width=0 gap=3
+                    text `${sel.name}` font-size=17 font-weight=600
+                    text selId font-family=mono() font-size=12 color=dim
+                  Button (isFav(selId) ? "★ Favorited" : "☆ Favorite") press={toggleFav(selId)} variant="outline" size="sm"
+                  Button "Use model" press={chooseModel(selId)} size="sm"
+                // Artificial Analysis Intelligence Index cards
+                row gap=8 flex-wrap=wrap
+                  column flex=1 min-width=95 padding="10px 12px" border="1px solid" border-color=line border-radius=8 gap=2
+                    text "AA Intelligence" font-size=11.5 color=dim
+                    text (Number(sel.iq) > 0 ? `${sel.iq}` : "—") font-size=18 font-weight=600 font-variant-numeric=tabular-nums
+                  column flex=1 min-width=95 padding="10px 12px" border="1px solid" border-color=line border-radius=8 gap=2
+                    text "Coding" font-size=11.5 color=dim
+                    text (Number(sel.coding) > 0 ? `${sel.coding}` : "—") font-size=18 font-weight=600 font-variant-numeric=tabular-nums
+                  column flex=1 min-width=95 padding="10px 12px" border="1px solid" border-color=line border-radius=8 gap=2
+                    text "Math" font-size=11.5 color=dim
+                    text (Number(sel.math) > 0 ? `${sel.math}` : "—") font-size=18 font-weight=600 font-variant-numeric=tabular-nums
+                  column flex=1 min-width=95 padding="10px 12px" border="1px solid" border-color=line border-radius=8 gap=2
+                    text "Speed" font-size=11.5 color=dim
+                    text (Number(sel.speed) > 0 ? `${sel.speed} t/s` : "—") font-size=18 font-weight=600 font-variant-numeric=tabular-nums
+                // Workload Pricing Summary
+                column gap=6 padding="12px 14px" background=card border-radius=8
+                  row justify-content=space-between align-items=baseline
+                    text `Estimated cost (${w.name})` font-size=13 font-weight=600
+                    text `${orUsd(orEstimateRequest(sel, w))} / req  ·  ${orUsd(orEstimateRequest(sel, w) * 100)} / 100 reqs` font-size=13.5 font-weight=600 font-variant-numeric=tabular-nums
+                  text `Base / 1M tokens: ${orPerMillion(Number(sel.prompt))} in · ${sel.hasCache ? `${orPerMillion(Number(sel.cacheRead))} cache read` : "no prompt cache"} · ${orPerMillion(Number(sel.completion))} out · ${ctxWords(Number(sel.ctx))} context` font-size=12 color=dim
+                  if !sel.hasCache && w.cacheHit >= 0.5
+                    text "Note: This model reports no prompt-cache discount; high-cache agent workloads pay full input price." font-size=12 color=warn
+                // Provider Whitelisting & Priority Order
+                column gap=8
+                  row justify-content=space-between align-items=center flex-wrap=wrap gap=8
+                    column gap=2
+                      text "Providers & Whitelisting" font-size=14 font-weight=600
+                      text ((selRule.only ?? []).length == 0 ? "Routing automatically across all providers. Check providers below to whitelist (`provider.only`)." : `Restricted to ${(selRule.only ?? []).length} whitelisted provider${(selRule.only ?? []).length == 1 ? "" : "s"}.`) font-size=12 color=dim
+                    row gap=10 align-items=center
+                      Checkbox "Allow fallbacks" value=(selRule.allowFallbacks != false) change={updateRule(selId, {...selRule, allowFallbacks: it})}
+                      Checkbox "ZDR only" value=(selRule.zdrOnly == true) change={updateRule(selId, {...selRule, zdrOnly: it})}
+                  if loadingEp
+                    text "Loading hosting providers from OpenRouter…" color=dim font-size=13 padding="10px 0"
+                  else if epErr != ""
+                    text epErr color=danger font-size=12.5
+                  else if selEps.length == 0
+                    text "No separate provider endpoints returned for this model." color=dim font-size=12.5
+                  else
+                    column border="1px solid" border-color=line border-radius=8 overflow=hidden
+                      for ep in selEps key=`${ep.slug}-${ep.tag}`
+                        let checked = (selRule.only ?? []).includes(`${ep.slug}`)
+                        let ordIdx = (selRule.order ?? []).indexOf(`${ep.slug}`)
+                        let epEst = orEstimateRequest(ep, w)
+                        row gap=10 align-items=center padding="10px 12px" border-bottom="1px solid" border-color=line background=(checked ? "card" : "transparent")
+                          Checkbox "" value=checked change={toggleProviderWhitelist(selId, `${ep.slug}`)}
+                          column flex=1 min-width=0 gap=2
+                            row gap=6 align-items=center flex-wrap=wrap
+                              text `${ep.name}` font-size=13.5 font-weight=500
+                              if `${ep.quant}` != ""
+                                Badge `${ep.quant}` variant="outline"
+                              if ep.pr?.hasCache
+                                text "Cache" font-size=11.5 color=ok
+                              else if w.cacheHit >= 0.5
+                                text "No cache" font-size=11.5 color=warn
+                            text `${orPerMillion(Number(ep.pr?.prompt ?? 0))} in · ${orPerMillion(Number(ep.pr?.cacheRead ?? 0))} cache · ${orPerMillion(Number(ep.pr?.completion ?? 0))} out · ${ctxWords(Number(ep.ctx))} ctx` font-size=12 color=dim
+                          column align-items=flex-end gap=2 flex-shrink=0
+                            text `${orUsd(epEst)}/req` font-size=12.5 font-weight=600 font-variant-numeric=tabular-nums
+                            if checked && (selRule.order ?? []).length > 1
+                              row gap=4 align-items=center
+                                text `#${ordIdx + 1}` font-size=11.5 color=dim
+                                Button "↑" press={moveProvider(selId, `${ep.slug}`, -1)} variant="ghost" size="xs" disabled=(ordIdx <= 0)
+                                Button "↓" press={moveProvider(selId, `${ep.slug}`, 1)} variant="ghost" size="xs" disabled=(ordIdx >= (selRule.order ?? []).length - 1)

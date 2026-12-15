@@ -1,0 +1,127 @@
+// The device matrix of PLAN.md §18, phase 1 step 5: open this page on each device and browser,
+// press the buttons in order, and copy the report into docs/DEVICES.md.
+//
+// It needs HTTPS (passkeys and WebCrypto refuse plain http except on localhost) and no back end:
+//   mote build test/devices/app.mote, then serve test/devices/dist/ from any HTTPS host.
+// On iOS, also add it to the Home Screen and run it again from there: an installed app is the
+// case that matters most.
+//
+// Nothing secret is shown: a PRF output is reduced to a short print, and only whether two prints
+// match is reported.
+app "OS device check" routes=paths
+
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/encoding_tests.mote"
+use "pkg:crypto/rspm.mote"
+use "../crypto/checks.mote"
+
+data rspm: json from "../vectors/rspm/rspm.json"
+data argon: json from "../vectors/rspm/argon2id.json"
+data sha3: json from "../vectors/rspm/sha3.json"
+data acvp: json from "../vectors/rspm/mlkem768-acvp.json"
+
+// The checks that matter on a device. (The two largest vector files are left out to keep the
+// page small; they add nothing a device could get wrong that these do not catch.)
+fn deviceCheck(which: number): string
+  if which == 0 return rfc7748()?
+  if which == 1 return rfc8032()?
+  if which == 2 return aesGcm()?
+  if which == 3 return argonAll(argon)?
+  if which == 4 return sha3All(sha3)?
+  if which == 5 return mlkemAcvp(acvp)?
+  if which == 6 return rspmAll(rspm)?
+  if which == 7 return rspmWhole()?
+  return encodingChecks()?
+
+fn checkNames(): string[] = ["X25519", "Ed25519", "AES-GCM", "Argon2id", "SHA-3", "ML-KEM", "RSPM vectors", "RSPM blocks and shares", "Encodings"]
+
+off fn deviceCheckAway(which: number, a: json, s: json, k: json, r: json): string
+  if which == 3 return argonAll(a)?
+  if which == 4 return sha3All(s)?
+  if which == 5 return mlkemAcvp(k)?
+  if which == 6 return rspmAll(r)?
+  if which == 0 return rfc7748()?
+  if which == 1 return rfc8032()?
+  if which == 2 return aesGcm()?
+  if which == 7 return rspmWhole()?
+  return encodingChecks()?
+
+state results: string[] = []
+state busy = false
+
+action runChecks
+  busy = true
+  results = []
+  for i in [...Array(9).keys()]
+    let page = deviceCheck(i) else err => `FAIL ${err}`
+    let worker = deviceCheckAway(i, argon, sha3, acvp, rspm) else err => `FAIL ${err}`
+    let ok = !page.startsWith("FAIL") && !worker.startsWith("FAIL")
+    results.push(`${ok ? "pass" : "FAIL"}  ${checkNames()[i]}${ok ? "" : `: page: ${page.slice(0, 160)} / worker: ${worker.slice(0, 160)}`}`)
+  busy = false
+
+// ── Passkeys with PRF, as OS uses them ─────────────────────────────────────────────────
+// The server's salt goes in `first` and the device's in `second` (PLAN.md §22.2). Both must come
+// back from one touch, and each must come back the same every time.
+
+state serverSalt = ""
+state deviceSalt = ""
+state ids: string[] = []
+state firstPrints: string[] = []
+state secondPrints: string[] = []
+state keyLines: string[] = []
+state supported = ""
+
+fn printOf(out: bytes?): string = out == none ? "none" : (crypto.hkdf(out, {salt: "os/v1", info: "device check print", length: 8})?).hex()
+
+action look
+  supported = `${passkey.prfSupported() else false}`
+
+action addKey
+  if serverSalt == "" serverSalt = b64u(crypto.randomBytes(32))
+  if deviceSalt == "" deviceSalt = b64u(crypto.randomBytes(32))
+  let made = passkey.create({user: {name: "OS device check"}, userVerification: "required", residentKey: "discouraged", attestation: "none", excludeCredentials: ids.map(id => ({id})), extensions: {prf: {eval: {first: serverSalt, second: deviceSalt}}}})?
+  let firstOut = made.prf.first
+  let secondOut = made.prf.second
+  let neededAnother = firstOut == none
+  if firstOut == none
+    let got = passkey.get({allowCredentials: [{id: made.id}], userVerification: "required", extensions: {prf: {eval: {first: serverSalt, second: deviceSalt}}}})?
+    firstOut = got.prf.first
+    secondOut = got.prf.second
+  ids = [...ids, made.id]
+  firstPrints = [...firstPrints, printOf(firstOut)?]
+  secondPrints = [...secondPrints, printOf(secondOut)?]
+  keyLines.push(`${firstOut != none && secondOut != none ? "pass" : "FAIL"}  passkey ${ids.length} made: prf enabled ${made.prf.enabled}; both salts answered ${firstOut != none && secondOut != none}; needed a second touch ${neededAnother}; attachment ${made.attachment}`)
+
+action unlock
+  let got = passkey.get({allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {eval: {first: serverSalt, second: deviceSalt}}}})?
+  let at = ids.indexOf(got.id)
+  let sameFirst = at >= 0 && printOf(got.prf.first)? == firstPrints[at]
+  let sameSecond = at >= 0 && printOf(got.prf.second)? == secondPrints[at]
+  keyLines.push(`${sameFirst && sameSecond ? "pass" : "FAIL"}  unlocked with passkey ${at + 1}: first salt same ${sameFirst}, second salt same ${sameSecond}`)
+
+action unlockEach
+  let salts: json = {}
+  for id in ids
+    salts[id] = {first: serverSalt, second: deviceSalt}
+  let got = passkey.get({allowCredentials: ids.map(id => ({id})), userVerification: "required", extensions: {prf: {evalByCredential: salts}}})?
+  let at = ids.indexOf(got.id)
+  let ok = at >= 0 && printOf(got.prf.first)? == firstPrints[at] && printOf(got.prf.second)? == secondPrints[at]
+  keyLines.push(`${ok ? "pass" : "FAIL"}  unlocked with salts named per passkey (evalByCredential), passkey ${at + 1}`)
+
+fn report(): string = [`OS device check · ${screen.width} wide · installed ${screen.full}`, `PRF reported supported: ${supported}`, ...results, ...keyLines].join("\n")
+
+column gap=14 padding=20 max-width=640 font-family="-apple-system, system-ui, sans-serif" font-size=14
+  text "OS device check" font-size=20 font-weight=600
+  text "Press the buttons in order. Nothing secret is shown or sent." color=dim
+  row gap=8 flex-wrap=wrap
+    button "1. Cryptography" press=runChecks disabled=busy
+    button "2. Is PRF supported?" press=look
+    button "3. Add passkey" press=addKey
+    button "4. Add a second" press=addKey disabled=(ids.length == 0)
+    button "5. Unlock" press=unlock disabled=(ids.length == 0)
+    button "6. Unlock, per-key salts" press=unlockEach disabled=(ids.length == 0)
+  if busy
+    text "Running… (Argon2id at 64 MiB takes a few seconds)" color=dim
+  text `${failure(runChecks) ?? ""}${failure(addKey) ?? ""}${failure(unlock) ?? ""}${failure(unlockEach) ?? ""}${failure(look) ?? ""}` color=danger
+  pre report() white-space=pre-wrap font-size=12.5 padding=12 background=card border-radius=8
+  button "Copy the report" press={copy(report())}

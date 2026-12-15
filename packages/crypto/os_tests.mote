@@ -1,0 +1,291 @@
+// The checks of osid.mote, os.mote, records.mote, journal.mote and vaultfmt.mote: against test/vectors/osid-v1.json (written by code that shares nothing
+// with this), and round trips with every way of tampering the protocol says is caught. Each
+// fails with what it got; each returns one line saying what it checked. test/crypto runs both on
+// a page, in a worker and on the back end.
+
+fn osHx(text: string): bytes = bytes.hex(`${text}`)?
+
+fn osVectors(v: json): string
+  if v.version != "osid/v1 and os/v1" fail("these are not osid/v1's vectors")?
+  // §2.2 The phrase.
+  for c in v.phrase
+    expectSame(osidPhraseShown(osHx(c.key)?)?, c.words, "a phrase shown")?
+    expectSame(osidPhraseRead(`  ${c.words.toUpperCase()} `)?.hex(), c.key, "a phrase read back")?
+  let words = `${v.phrase[4].words}`.split(" ")
+  if (osidPhraseProblem([...words.slice(0, 10), words[11], words[10]].join(" ")) else "")== "" && words[10] != words[11] fail("a phrase with two words swapped was taken")?
+  // §2.3
+  for c in v.salt
+    expectSame(osidSalt(c.address)?.hex(), c.salt, `the salt of ${c.address}`)?
+  for c in v.subkeys
+    let k = osidSubkeys(osHx(c.argon2_output)?, osHx(c.phrase_key)?)?
+    expectSame(k.loc.hex(), c.loc_key, "loc_key")?
+    expectSame(k.authSeed.hex(), c.auth_seed, "auth_seed")?
+    expectSame(k.authPk.hex(), c.auth_pk, "auth_pk")?
+    expectSame(k.kek.hex(), c.kek, "kek")?
+    expectSame(k.loginId, c.login_id, "login_id")?
+  let d = v.derive
+  if d.argon2.m != 65536 || d.argon2.t != 3 || d.argon2.p != 1 fail("the vector's Argon2id parameters are not the protocol's")?
+  expectSame(osidPhraseRead(d.phrase)?.hex(), d.phrase_key, "the phrase of the derivation")?
+  let whole = osidDerive(d.address, d.password, osHx(d.phrase_key)?)?
+  expectSame(whole.loc.hex(), d.loc_key, "loc_key from a password")?
+  expectSame(whole.kek.hex(), d.kek, "kek from a password")?
+  expectSame(whole.loginId, d.login_id, "login_id from a password")?
+  // §2.4 Slots, and a slot rewrapped for a new password.
+  for c in v.slot
+    let account = osHx(c.account_id)?
+    let cred = osHx(c.credential_id)?
+    expectSame(osidSlotInnerKey(osHx(c.prf_first)?)?.hex(), c.k_in, "a slot's inner key")?
+    expectSame(osidSlotOuterKey(osHx(c.kek)?)?.hex(), c.k_out, "a slot's outer key")?
+    let inner = osidSlotInner(osHx(c.prf_first)?, account, cred, osHx(c.mk)?, osHx(c.n_in)?)?
+    expectSame(inner.hex(), c.inner, "a slot's inner layer")?
+    let slot = osidSlotOuterSeal(osHx(c.kek)?, account, cred, inner, osHx(c.n_out)?)?
+    expectSame(slot.ct.hex(), c.ct, "a slot's outer layer")?
+    expectSame(osidSlotOpen(osHx(c.kek)?, osHx(c.prf_first)?, account, cred, slot)?.hex() ?? "nothing", c.mk, "MK from its slot")?
+    let out = osidSlotOuterOpen(osHx(c.kek)?, account, cred, slot)?
+    let again = osidSlotOuterSeal(osHx(c.rewrap.kek)?, account, cred, out ?? bytes.new(60), osHx(c.rewrap.n_out)?)?
+    expectSame(again.ct.hex(), c.rewrap.ct, "a slot rewrapped for a new password")?
+    expectSame(osidSlotOpen(osHx(c.rewrap.kek)?, osHx(c.prf_first)?, account, cred, again)?.hex() ?? "nothing", c.mk, "MK from the rewrapped slot")?
+    if osidSlotOpen(osHx(c.kek)?, osHx(c.prf_first)?, account, cred, again)? != none fail("a rewrapped slot opened with the old password's key")?
+  // §4.1, §7.1, §7.2
+  let a = v.app_keys
+  let mkA = osHx(a.mk)?
+  for app in osidApps()
+    if a.apps[app] != none
+      expectSame(osidAppKey(mkA, app)?.hex(), a.apps[app], `the key of ${app}`)?
+  let chat = osidAppKey(mkA, "chat")?
+  expectSame(osJournalKey(chat, osHx(a.journal_id)?)?.hex(), a.chat_journal_key, "a journal key")?
+  expectSame(osCacheKey(chat, osHx(a.device_id)?)?.hex(), a.chat_cache_key, "a cache key")?
+  let mailAk = osidAppKey(mkA, "mail")?
+  expectSame(osCacheKey(mailAk, osHx(a.device_id)?)?.hex(), a.mail_cache_key, "mail's cache key")?
+  expectSame(osNotifyKey(mailAk, osHx(a.device_id)?)?.hex(), a.mail_notify_key, "a notification key")?
+  expectSame(osNamedJournalId(a.named_journal.app, osHx(a.account_id)?, a.named_journal.name)?.hex(), a.named_journal.journal_id, "a named journal's id")?
+  for c in v.entry_id
+    expectSame(osEntryId(osHx(c.journal_id)?, Number(c.n))?.hex(), c.id, `the id of entry ${c.n}`)?
+  for c in v.padding
+    expectSame(`${osPaddedSize(Number(c.length))}`, `${c.padded}`, `the padded size of ${c.length} bytes`)?
+  for c in v.small
+    let key = osHx(c.key)?
+    let id = osHx(c.id)?
+    expectSame(osSealSmall(key, c.kind, id, osHx(c.plaintext)?, osHx(c.nonce)?)?.hex(), c.stored, `a small ${c.kind} object sealed`)?
+    expectSame(osOpenSmall(key, c.kind, id, osHx(c.stored)?)?.hex() ?? "nothing", c.plaintext, `a small ${c.kind} object opened`)?
+  let l = v.large
+  let plain = osHx(v.large_plaintext_hex)?
+  let stored = osSealLarge(osHx(l.key)?, l.kind, osHx(l.id)?, plain, none, l.nonces.map(n => osHx(n)?))?
+  expectSame(`${stored.length}`, `${l.length}`, "a large object's length")?
+  expectSame(stored.slice(0, 100).hex(), l.head, "a large object's first bytes")?
+  expectSame(sha([stored])?.hex(), l.sha256, "a large object's hash")?
+  expectSame(sha([osOpenLarge(osHx(l.key)?, l.kind, osHx(l.id)?, stored)? ?? bytes.new(0)])?.hex(), l.plaintext_sha256, "a large object opened")?
+  let s = v.sealed_to
+  let kem = crypto.mlkem768.keyPair(osHx(s.recipient_mlkem_seed)?)?
+  let x = crypto.x25519.keyPair(osHx(s.recipient_x_seed)?)?
+  expectSame(x.public.hex(), s.recipient_x_pk, "the recipient's X25519 key")?
+  expectSame(crypto.mlkem768.decaps(kem.decaps, osHx(s.ct_k)?)?.hex(), s.ss_k, "the ML-KEM secret")?
+  let eph = crypto.x25519.keyPair(osHx(s.eph_seed)?)?
+  expectSame(osHybridSecret(osHx(s.ss_x)?, osHx(s.ss_k)?, eph.public, osHx(s.ct_k)?, x.public, kem.encaps)?.hex(), s.secret, "the hybrid secret")?
+  expectSame(osObjectKey(osHx(s.secret)?, s.kind)?.hex(), s.object_key, "an object key from the hybrid secret")?
+  expectSame(osOpenSealed(x.private, osHx(s.recipient_mlkem_seed)?, s.kind, osHx(s.id)?, osHx(s.stored)?)?.hex() ?? "nothing", s.plaintext, "an object sealed to a public key, opened")?
+  let t = v.login_transcript
+  let msg = osidLoginMessage(osHx(t.challenge)?, osHx(t.authenticator_data)?, osHx(t.client_data_json)?)?
+  expectSame(msg.hex(), t.message, "the sign-in transcript")?
+  expectSame(crypto.ed25519.sign(osHx(t.auth_seed)?, msg)?.hex(), t.signature, "its signature")?
+  let al = v.app_login
+  let amsg = osidAppLoginMessage(al.app, osHx(al.challenge)?)?
+  expectSame(amsg.hex(), al.message, "an app's sign-in message")?
+  expectSame(crypto.ed25519.sign(osHx(al.signing_seed)?, amsg)?.hex(), al.signature, "its signature")?
+  let f = v.fingerprint
+  expectSame(osFingerprint(osHx(f.identity_pk)?, crypto.x25519.keyPair(osHx(f.mailbox_x_seed)?)?.public, crypto.mlkem768.keyPair(osHx(f.mailbox_mlkem_seed)?)?.encaps)?, f.shown, "a fingerprint")?
+  // §6.1 A handle, its app keys and its mailbox.
+  let h = v.handle
+  expectSame(osSigned("handle", osHx(h.body)?).hex(), h.message, "a handle's signed message")?
+  expectSame(osSign(osHx(h.operator_seed)?, "handle", osHx(h.body)?)?.hex(), h.sig, "a handle's signature")?
+  let hc = osHandleCheck({type: "handle", body: osHx(h.body)?, sig: osHx(h.sig)?}, [osHx(h.operator_pk)?])?
+  expectSame(hc.identity.hex(), h.identity_pk, "a handle's identity key")?
+  expectSame(`${hc.apps.length}`, "4", "a handle's apps")?
+  expectSame(osSign(osHx(h.identity_seed)?, "mailbox", osHx(h.mailbox.body)?)?.hex(), h.mailbox.sig, "a mailbox record's signature")?
+  expectSame(hc.mailbox.addr, "ada@os.email", "a handle's mailbox")?
+  let wrongOp = osHandleCheck({type: "handle", body: osHx(h.body)?, sig: osHx(h.sig)?}, [osHx(h.identity_pk)?]) else err => none
+  if wrongOp != none fail("a handle checked under a key that did not sign it")?
+  let sr = v.send_record
+  expectSame(osSign(osHx(sr.signing_seed)?, "send", osHx(sr.body)?)?.hex(), sr.sig, "a send record's signature")?
+  if osVerify(osHx(sr.signing_pk)?, "handle", osHx(sr.body)?, osHx(sr.sig)?)? fail("a send record verified as a handle")?
+  for c in v.paths.handles
+    expectSame(osHandlePath(c.address)?, c.path, `the handle path of ${c.address}`)?
+  for c in v.paths.domains
+    expectSame(osDomainPath(c.domain, Number(c.n))?, c.path, `the path of ${c.domain} entry ${c.n}`)?
+  expectSame(osDomainPrint(osHx(v.paths.domain_fp.body)?)?, v.paths.domain_fp.fp, "a domain's DNS fingerprint")?
+  for c in v.fake_answer
+    let got = osidFakeAnswer(osHx(c.fake_secret)?, c.login_id)?
+    expectSame(JSON.stringify(got.map(g => [g.id.hex(), g.salt.hex()])), JSON.stringify(c.creds.map(g => [g.id, g.salt])), `the made-up answer for ${c.login_id}`)?
+  let dr = v.device_record
+  let salt = `${dr.dev_salt}`
+  let dk = deviceUnwrapKey("osid/v1", osHx(dr.prf_second)?, dr.wrap, salt)?
+  expectSame(dk?.hex() ?? "nothing", dr.dk, "the device key from its passkey")?
+  expectSame(deviceRecover("osid/v1", osHx(dr.kek)?, dr.escrow, salt)?.hex() ?? "nothing", dr.dk, "the device key from its escrow")?
+  let opened = osidDeviceOpen(osHx(dr.dk)?, dr.sealed, salt)?
+  expectSame(opened == none ? "nothing" : bytes.join([opened.phraseKey, opened.loc, opened.authSeed, opened.kek]).hex(), [dr.phrase_key, dr.loc_key, dr.auth_seed, dr.kek].join(""), "the secrets a device keeps")?
+  // §4.2 A kept session's ciphertext.
+  let kp = v.kept
+  expectSame(crypto.aes.seal(osHx(kp.key)?, osHx(kp.nonce)?, osHx(kp.secrets)?, {aad: osidKeptAad(kp.app, kp.account)})?.hex(), kp.ct, "a kept session sealed")?
+  let g = v.grant
+  let asked = osidGrantRead(`${g.request}`.split("#")[1])?
+  expectSame(asked.appPk.hex(), g.app_x_pk, "a grant request read")?
+  expectSame(`https://id.os.software/#${osidGrantRequest(g.app, asked.appPk, g.state)?}`, g.request, "a grant request made")?
+  let answer = osidGrantAnswer(asked, g.origin, osHx(g.ak_app)?, osHx(g.token)?, osHx(g.id_x_seed)?, osHx(g.nonce)?)?
+  expectSame(`${g.origin}/#${answer}`, g.answer, "a grant answer made")?
+  let took = osidGrantOpen(`${g.answer}`.split("#")[1], g.app, osHx(g.app_x_seed)?, g.origin, g.state)?
+  expectSame(took == none ? "nothing" : bytes.join([took.akApp, took.token]).hex(), `${g.ak_app}${g.token}`, "a grant answer opened")?
+  let sl = v.sealed_large
+  let big = osHx(v.sealed_large_hex)?
+  let xk = crypto.x25519.keyPair(osHx(sl.recipient_x_seed)?)?
+  let okey = osSealedKey(xk.private, osHx(sl.recipient_mlkem_seed)?, sl.kind, big)?
+  expectSame(okey?.hex() ?? "nothing", sl.object_key, "a sealed message's object key")?
+  expectSame(sha([osOpenLarge(okey ?? bytes.new(32), sl.kind, osHx(sl.id)?, big)? ?? bytes.new(0)])?.hex(), sl.plaintext_sha256, "a sealed message of two segments opened")?
+  // A mailbox's journal: its key from MBK, each entry sealed again to the byte, the run checked.
+  let jv = v.journal
+  expectSame(osMailboxJournalId(osHx(jv.mailbox_id)?)?.hex(), jv.journal_id, "a mailbox's journal id")?
+  let jkey = osMailboxJournalKey(osHx(jv.mbk)?, osHx(jv.mailbox_id)?)?
+  expectSame(jkey.hex(), jv.journal_key, "a mailbox's journal key")?
+  let jstored: bytes[] = []
+  let prevS: bytes? = none
+  for e in jv.entries
+    let made = osEntrySeal(jkey, osHx(jv.journal_id)?, Number(e.n), prevS, Number(e.at), `${jv.device}`, e.ops, osHx(e.nonce)?)?
+    expectSame(made.hex(), e.stored, `journal entry ${e.n} sealed`)?
+    jstored.push(made)
+    prevS = made
+  let read = osJournalCheck(jkey, osHx(jv.journal_id)?, 1, jstored, none, none)?
+  expectSame(JSON.stringify(read.map(e => e.ops)), JSON.stringify(jv.entries.map(e => e.ops)), "a journal's entries read back")?
+  let cp = jv.checkpoint
+  let part = osCheckpointSeal(jkey, osHx(jv.journal_id)?, Number(cp.up_to), `${cp.part}`, cp.state, [osHx(cp.nonce)?])?
+  expectSame(part.stored.hex(), cp.stored, "a checkpoint part sealed")?
+  expectSame(JSON.stringify(osCheckpointOpen(jkey, osHx(jv.journal_id)?, Number(cp.up_to), {part: cp.part, hash: cp.hash}, part.stored)?), JSON.stringify(cp.state), "a checkpoint part opened")?
+  // §8 The vault.
+  let vv = v.vault
+  let vk = vaultPersonalKey(osHx(vv.ak_vault)?)?
+  expectSame(vk.hex(), vv.vk, "the personal vault key")?
+  let vkeys = vaultKeys(vk)?
+  expectSame(vkeys.loc.hex(), vv.v_loc, "the vault's locator key")?
+  expectSame(vkeys.enc.hex(), vv.v_enc, "the vault's block key")?
+  let hl = vaultLocate(vkeys.loc, vaultLabelHead(1)?)?
+  expectSame(vaultLabelHead(1)?.hex(), vv.head.label, "a head's label")?
+  expectSame(hl.token.hex(), vv.head.token, "a head's delete token")?
+  expectSame(hl.name, vv.head.locator, "a head's locator")?
+  let hb = vaultSealBlock(vkeys.enc, hl.locator, 1, osHx(vv.head.payload)?, osHx(vv.head.nonce)?)?
+  expectSame(hb.hex(), v.vault_head_block_hex, "a head block sealed")?
+  expectSame(vaultOpenBlock(vkeys.enc, hl.locator, hb)?.payload.hex(), vv.head.payload, "a head block opened")?
+  let wantData = vaultLabelData(1, osHx(vv.w)?, 0)?
+  expectSame(wantData.hex(), vv.data0.label, "a data block's label")?
+  let dl = vaultLocate(vkeys.loc, wantData)?
+  expectSame(dl.name, vv.data0.locator, "a data block's locator")?
+  expectSame(sha([vaultSealBlock(vkeys.enc, dl.locator, 2, osHx(vv.data0.payload)?, osHx(vv.data0.nonce)?)?])?.hex(), vv.data0.block_sha256, "a data block sealed")?
+  expectSame(b32(vaultLocatorOfToken(osHx(v.locator_of_token.token)?)?), v.locator_of_token.locator, "a locator from its token")?
+  let sh = v.share
+  expectSame(vaultShareLoc(osHx(sh.s)?)?.hex(), sh.share_loc, "a share's locator key")?
+  expectSame(vaultShareEnc(osHx(sh.s)?)?.hex(), sh.share_enc, "a share's block key")?
+  expectSame(vaultLocate(vaultShareLoc(osHx(sh.s)?)?, vaultLabelShare(0))?.name, sh.locator0, "a share's head locator")?
+  let bk = v.backup
+  expectSame(vaultBackupKey(osHx(bk.v_enc)?)?.hex(), bk.backup_key, "the backup key")?
+  let backed = vaultBackupMake(osHx(bk.v_enc)?, vv.document, osHx(bk.nonce)?)?
+  expectSame(`${JSON.parse(backed).ct}`, bk.ct_b64, "a backup sealed")?
+  expectSame(JSON.stringify(vaultBackupOpen(osHx(bk.v_enc)?, backed)?), JSON.stringify(vv.document), "a backup opened")?
+  let pw = v.pow
+  let nonce = unb32(`${pw.nonce_b32}`)?
+  expectSame(sha([bytes(`osid/v1/pow${pw.ts} ${pw.method} ${pw.path}`), osHx(pw.body_sha256)?, nonce])?.hex(), pw.digest, "a proof of work's digest (the prefix's layout)")?
+  expectSame(vaultPowPrefix(Number(pw.ts), pw.method, pw.path, bytes("x"))?.slice(0, `osid/v1/pow${pw.ts} ${pw.method} ${pw.path}`.length).text(), `osid/v1/pow${pw.ts} ${pw.method} ${pw.path}`, "a proof of work's prefix")?
+  return `osid-v1.json: ${v.phrase.length} phrases, ${v.salt.length} salts, ${v.subkeys.length} subkeys and one from a password, ${v.slot.length} slots and their rewraps, 8 app keys and 4 under them, a named journal, ${v.entry_id.length} entry ids, ${v.padding.length} padded sizes, ${v.small.length} small objects, a large one, two sealed to a public key, a mailbox's journal and checkpoint, the sign-in and app sign-in messages, a fingerprint, a handle with its app keys and mailbox, a send record, ${v.paths.handles.length + v.paths.domains.length + 1} paths, ${v.fake_answer.length} made-up answers, a device record, a kept session, a grant, and the vault's keys, blocks, share, backup and proof of work`
+
+// Whether a run of entries is taken as good.
+fn osJournalTaken(jk: bytes, jid: bytes, from: number, got: bytes[], before: bytes?, mark: OsJournalMark?): bool
+  let r = osJournalCheck(jk, jid, from, got, before, mark) else err => none
+  return r != none
+
+// Round trips, and every change the protocol says is caught, caught.
+fn osWhole(): string
+  let key = crypto.randomBytes(32)
+  let id = crypto.randomBytes(16)
+  let other = crypto.randomBytes(16)
+  let msg = bytes("a message of no great length")
+  let small = osSealSmall(key, "env", id, msg, none)?
+  if osOpenSmall(key, "env", id, small)?.text() != msg.text() fail("a small object did not open")?
+  if osOpenSmall(key, "env", other, small)? != none fail("a small object opened under another id")?
+  if osOpenSmall(key, "msg", id, small)? != none fail("a small object opened as another kind")?
+  let flipped = cat([small.slice(0, 40), bytes.of([small[40] ^ 1]), small.slice(41)])
+  if osOpenSmall(key, "env", id, flipped)? != none fail("a changed small object opened")?
+  // Padding that is not zero is refused, even under the right key.
+  let bad = cat([u32be(3), bytes("abc"), bytes.of([7]), bytes.new(248)])
+  let nonce = crypto.randomBytes(12)
+  let badStored = cat([bytes.of([1]), nonce, crypto.aes.seal(key, nonce, bad, {aad: osAad("env", id)?})?])
+  if osOpenSmall(key, "env", id, badStored)? != none fail("padding that is not zero was taken")?
+  // A large object of three segments: whole, cut short, reordered.
+  let big = crypto.randomBytes(140000)
+  let large = osSealLarge(key, "att", id, big, none, none)?
+  if osOpenLarge(key, "att", id, large)?.hex() != big.hex() fail("a large object did not open")?
+  let seg = 12 + 65536 + 16
+  let cut = large.slice(0, 2 + 2 * seg)
+  if osOpenLarge(key, "att", id, cut)? != none fail("a large object cut after a whole segment opened")?
+  let swapped = cat([large.slice(0, 2), large.slice(2 + seg, 2 + 2 * seg), large.slice(2, 2 + seg), large.slice(2 + 2 * seg)])
+  if osOpenLarge(key, "att", id, swapped)? != none fail("a large object with two segments swapped opened")?
+  // Sealing to a public key, and opening with the wrong keys.
+  let xs = crypto.x25519.keyPair()?
+  let kem = crypto.mlkem768.keyPair()?
+  let sealed = osSealTo(xs.public, kem.encaps, "env", id, msg)?
+  if osOpenSealed(xs.private, kem.seed, "env", id, sealed)?.text() != msg.text() fail("a sealed object did not open")?
+  let wrongX = crypto.x25519.keyPair()?
+  if osOpenSealed(wrongX.private, kem.seed, "env", id, sealed)? != none fail("a sealed object opened with another X25519 key")?
+  if osOpenSealed(xs.private, crypto.mlkem768.keyPair()?.seed, "env", id, sealed)? != none fail("a sealed object opened with another ML-KEM key")?
+  // A slot opens with all four of its inputs and with nothing less; a rewrap keeps the passkey's layer.
+  let kek = crypto.randomBytes(32)
+  let prf = crypto.randomBytes(32)
+  let account = crypto.randomBytes(16)
+  let cred = crypto.randomBytes(20)
+  let mk = crypto.randomBytes(32)
+  let slot = osidSlotMake(kek, prf, account, cred, mk)?
+  if osidSlotOpen(kek, prf, account, cred, slot)?.hex() != mk.hex() fail("a slot did not open")?
+  if osidSlotOpen(crypto.randomBytes(32), prf, account, cred, slot)? != none fail("a slot opened with another kek")?
+  if osidSlotOpen(kek, crypto.randomBytes(32), account, cred, slot)? != none fail("a slot opened with another passkey's PRF")?
+  if osidSlotOpen(kek, prf, crypto.randomBytes(16), cred, slot)? != none fail("a slot opened for another account")?
+  if osidSlotOpen(kek, prf, account, crypto.randomBytes(20), slot)? != none fail("a slot opened for another credential")?
+  let flippedSlot = {nonce: slot.nonce, ct: bytes.join([slot.ct.slice(0, 30), bytes.of([slot.ct[30] ^ 1]), slot.ct.slice(31)])}
+  if osidSlotOpen(kek, prf, account, cred, flippedSlot)? != none fail("a changed slot opened")?
+  let kek2 = crypto.randomBytes(32)
+  let rewrapped = osidSlotOuterSeal(kek2, account, cred, osidSlotOuterOpen(kek, account, cred, slot)? ?? bytes.new(60), none)?
+  if osidSlotOpen(kek2, prf, account, cred, rewrapped)?.hex() != mk.hex() fail("a rewrapped slot did not open")?
+  if osidSlotOpen(kek, prf, account, cred, rewrapped)? != none fail("a rewrapped slot opened with the old kek")?
+  // A grant opens for its app, origin and state only.
+  let a = crypto.x25519.keyPair()?
+  let ask = osidGrantRead(osidGrantRequest("mail", a.public, "s1")?)?
+  let ans = osidGrantAnswer(ask, "https://mail.os.software", crypto.randomBytes(32), crypto.randomBytes(32), none, none)?
+  if osidGrantOpen(ans, "mail", a.private, "https://mail.os.software", "s1")? == none fail("a grant did not open")?
+  if osidGrantOpen(ans, "chat", a.private, "https://mail.os.software", "s1")? != none fail("a grant for mail opened for chat")?
+  if osidGrantOpen(ans, "mail", a.private, "https://evil.example", "s1")? != none fail("a grant opened for another origin")?
+  if osidGrantOpen(ans, "mail", a.private, "https://mail.os.software", "s2")? != none fail("a grant opened with another state")?
+  let refusedApp = osidGrantRequest("id", a.public, "s1") else err => "refused"
+  if refusedApp != "refused" fail("a grant to the identity app itself was asked")?
+  // A phrase is the only text form: no hex, no base32, no OS1-.
+  let own = crypto.randomBytes(16)
+  if osidPhraseRead(osidPhraseShown(own)?)?.hex() != own.hex() fail("a phrase was not read back")?
+  let hexForm = osidPhraseRead(own.hex()) else err => bytes("refused")
+  if hexForm.text() != "refused" fail("a key as hex was taken as a phrase")?
+  // A journal of five entries, and every way the store could misgive it.
+  let jk = crypto.randomBytes(32)
+  let jid = crypto.randomBytes(16)
+  let run: bytes[] = []
+  let p: bytes? = none
+  for n in [1, 2, 3, 4, 5]
+    let e = osEntrySeal(jk, jid, n, p, 1790000000000 + n, "d", [{op: "x", n}], none)?
+    run.push(e)
+    p = e
+  if osJournalCheck(jk, jid, 1, run, none, none)?.length != 5 fail("a journal did not check")?
+  if osJournalTaken(jk, jid, 1, [run[0], run[2], run[3]], none, none) fail("a dropped entry was not caught")?
+  if osJournalTaken(jk, jid, 1, [run[0], run[2], run[1]], none, none) fail("reordered entries were not caught")?
+  if osJournalTaken(jk, jid, 1, [run[0], run[1], run[1]], none, none) fail("an entry given twice was not caught")?
+  if osJournalTaken(jk, jid, 4, [run[3], run[4]], run[1], none) fail("a run after the wrong entry was not caught")?
+  let forgedEntry = osEntrySeal(jk, jid, 3, run[1], 1790000000003, "d", [{op: "forged"}], none)?
+  let mark = osJournalMarkOf(3, run[2])?
+  let rolled = osJournalCheck(jk, jid, 1, [run[0], run[1]], none, mark) else err => none
+  if rolled != none fail("a journal shorter than the mark was not caught")?
+  let swapped2 = osJournalCheck(jk, jid, 1, [run[0], run[1], forgedEntry], none, mark) else err => none
+  if swapped2 != none fail("an entry other than the one seen was not caught")?
+  if osJournalCheck(jk, jid, 4, [run[3], run[4]], run[2], mark)?.length != 2 fail("a run after the mark did not check")?
+  let elsewhere = osJournalCheck(jk, crypto.randomBytes(16), 1, run, none, none) else err => none
+  if elsewhere != none fail("another journal's entries were taken")?
+  return "osid/v1 and os/v1: small and large objects, sealing to a public key, slots and grants open as they should and refuse a changed id, kind, byte, order, length, key, account, app, origin or state; a journal catches an entry dropped, reordered, given twice, from another journal, or rolled back"

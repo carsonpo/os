@@ -1,0 +1,21 @@
+{
+  "note": "Where each app is, compiled into the identity page (PROTOCOL \u00a74.4): a grant is only ever sent to these. `development` applies only while the identity page itself is on http://localhost.",
+  "production": {
+    "mail": "https://mail.os.software",
+    "vault": "https://vault.os.software",
+    "chat": "https://chat.os.software",
+    "code": "https://code.os.software",
+    "climb": "https://climb.os.software",
+    "messenger": "https://messenger.os.software",
+    "docs": "https://docs.os.software",
+    "photos": "https://photos.os.software"
+  },
+  "development": {
+    "mail": "http://localhost:4883",
+    "vault": "http://localhost:4871",
+    "chat": "http://localhost:4873",
+    "code": "http://localhost:4875",
+    "climb": "http://localhost:4879",
+    "messenger": "http://localhost:4897"
+  }
+}

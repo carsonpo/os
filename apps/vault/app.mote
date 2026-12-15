@@ -1,0 +1,48 @@
+// vault.os.software: the vault (PLAN.md §24.5.5; docs/PROTOCOL.md §8). It opens with the OS
+// account; its blocks are in the anonymous store at store.os.software (apps/store), on an origin of
+// its own. Run: sh test/dev/up.sh vault store
+app "Vault" "Passwords and two-factor codes" accent=#be123c routes=paths policy=strict update=ask connect="https://store.os.software http://localhost:4882"
+
+use "pkg:ui/ui.mote"
+use "pkg:crypto/encoding.mote"
+use "pkg:crypto/os.mote"
+use "pkg:crypto/osid.mote"
+use "pkg:crypto/vaultfmt.mote"
+use "pkg:session/keep.mote"
+use "pkg:session/relay.mote"
+use "pkg:session/member.mote"
+use "pkg:session/appsignin.mote"
+use "pkg:crypto/device.mote"
+use "pkg:crypto/device_tests.mote"
+use "pkg:crypto/totp.mote"
+use "pkg:vault/vault.mote"
+use "pkg:vault/share.mote"
+use "./accounts.mote"
+use "./session.mote"
+use "./screens.mote"
+
+// A new version, when one waits (packages/ui).
+UpdateBar
+
+route "/items/:id"
+  if unlocked()
+    Items open=id
+  else
+    Door
+route "/items"
+  if unlocked()
+    Items open=""
+  else
+    Door
+route "/settings"
+  if unlocked()
+    Settings
+  else
+    Door
+route "*"
+  if sharedFrag != ""
+    SharedView
+  else if unlocked()
+    Items open=""
+  else
+    Door

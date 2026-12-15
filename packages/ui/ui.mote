@@ -1,0 +1,241 @@
+// The shared look of every OS app: the palette (black on white, or the reverse), one
+// typeface, and the small parts each app is built from. Rules of the look: PLAN.md §12.
+// Taken with `use "pkg:ui/ui.mote"`. Icons named through a value must also be listed by the
+// app in its own `fn glyphs()` with `icon("…")`, or they draw as dashed boxes.
+
+// The palette, light and dark. Each colour role is re-coloured on the root.
+root var-bg=(screen.dark ? "#0f0f0f" : "#ffffff") var-fg=(screen.dark ? "#ededed" : "#111111") var-dim=(screen.dark ? "#8b8b8b" : "#737373") var-card=(screen.dark ? "#1a1a1a" : "#f5f5f5") var-line=(screen.dark ? "#262626" : "#e8e8e8") var-accent=(screen.dark ? "#ededed" : "#111111") var-ok=(screen.dark ? "#4cc38a" : "#18794e") var-warn=(screen.dark ? "#e2a336" : "#ad5700") var-danger=(screen.dark ? "#ff6369" : "#cd2b31") font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size=14 -webkit-font-smoothing="antialiased"
+
+fn mono(): string = "ui-monospace, 'SF Mono', Menlo, monospace"
+
+fn initials(name: string): string = name.split(" ").map(w => w.slice(0, 1)).join("").slice(0, 2)
+
+// ---- The frame: a slim rail of icons on a desktop, a bar of tabs on a phone.
+
+component Note(glyph: string, tone: string?)
+  row display=inline-flex gap=6 align-items=center min-width=0 max-width=100% font-size=12.5 color=(tone == "warn" ? "warn" : (tone == "danger" ? "danger" : "dim"))
+    icon glyph size=13 flex-shrink=0 stroke-width=1.75 color=(tone == "ok" ? "ok" : (tone == "warn" ? "warn" : (tone == "danger" ? "danger" : "dim")))
+    view min-width=0 overflow=hidden text-overflow=ellipsis white-space=nowrap
+      slot
+
+// The page's own Button (compatible with all Mote kit Button variants and sizes).
+// variant: default | secondary | outline | ghost | destructive | link
+// size: xs | sm | md | lg | icon | icon-xs | icon-sm | icon-lg
+
+component Button(variant: string?, size: string?, press: () => none, disabled: bool?, type: string?, title: string?)
+  let iconOnly = size == "icon" || size == "icon-xs" || size == "icon-sm" || size == "icon-lg"
+  let h = size == "xs" || size == "icon-xs" ? 26 : (size == "sm" || size == "icon-sm" ? 30 : (size == "lg" || size == "icon-lg" ? 40 : 34))
+  let filled = variant == none || variant == "default" || variant == "destructive"
+  let secondary = variant == "secondary"
+  let isLink = variant == "link"
+  button press={if disabled != true press()} disabled=disabled type=(type ?? "button") title=title display=inline-flex align-items=center justify-content=center gap=7 flex-shrink=0 white-space=nowrap height=h width=(iconOnly ? h : "auto") padding=(iconOnly ? "0" : (size == "xs" ? "0 9px" : (size == "lg" ? "0 18px" : "0 13px"))) box-sizing=border-box border-radius=7 border="1px solid" font=inherit font-size=(size == "xs" ? 12.5 : (size == "lg" ? 14.5 : 13.5)) font-weight=500 cursor=pointer transition="opacity 120ms, background 120ms" background=(variant == "destructive" ? "danger" : (filled ? "fg" : (secondary ? "card" : "transparent"))) color=(variant == "destructive" ? "#ffffff" : (filled ? "bg" : "fg")) border-color=(variant == "outline" ? "line" : "transparent") text-decoration=(isLink ? "underline" : "none")
+    hover opacity=(filled ? 0.85 : 1) background=(filled ? (variant == "destructive" ? "danger" : "fg") : (isLink ? "transparent" : "card"))
+    disabled opacity=0.35
+    disabled cursor=not-allowed
+    focus outline="2px solid" outline-offset=2
+    slot
+
+// A text field (named OsField so Mote's kit Field stays available).
+
+component OsField(value: string, placeholder: string?, type: string?, code: bool?)
+  input value=value placeholder=placeholder type=(type ?? "text") width=100% min-width=0 box-sizing=border-box height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-size=14 font-family=(code == true ? mono() : "inherit") outline=none transition="border-color 120ms"
+    focus border-color=fg
+
+// A search field, with its magnifier.
+
+component Search(value: string, placeholder: string, fieldId: string?)
+  row flex=1 gap=8 align-items=center height=34 padding="0 10px" border-radius=7 background=card min-width=0
+    icon "search" size=15 color=dim stroke-width=1.75
+    input value=value placeholder=placeholder id=fieldId border=none background=transparent color=fg font=inherit font-size=13.5 flex=1 min-width=0 outline=none
+
+// A plain icon button (named IconBtn so Mote's kit Tool stays available for AI tool calls).
+
+component IconBtn(glyph: string, label: string, press: () => none)
+  button type=button aria-label=label title=label press=press display=flex align-items=center justify-content=center width=32 height=32 flex-shrink=0 border=none border-radius=7 background=transparent color=dim cursor=pointer
+    hover color=fg background=card
+    icon glyph size=17 stroke-width=1.75
+
+// The head of a pane.
+
+component PaneHead(title: string, back: string?)
+  row flex-shrink=0 align-items=center gap=6 height=52 box-sizing=border-box padding="0 12px 0 16px" border-bottom="1px solid" border-color=line
+    phone padding="0 8px 0 10px"
+    if back
+      link href=back aria-label="Back" color=fg display=flex padding=5 margin-left=-6 border-radius=7
+        hover background=card
+        icon "chevron-left" size=20 stroke-width=1.75
+    text title font-size=14.5 font-weight=600 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    view flex=1
+    slot
+
+// A section of a settings page: a heading, a note, and lines under it.
+
+component Section(title: string, note: string?)
+  column gap=4
+    text title font-size=14 font-weight=600
+    if note
+      text note font-size=13.5 color=dim max-width=560 line-height=1.5
+    column margin-top=8 border-top="1px solid" border-color=line
+      slot
+
+// A line of a section.
+
+component SetRow(glyph: string)
+  row gap=12 align-items=center padding="12px 0" border-bottom="1px solid" border-color=line min-height=36
+    icon glyph size=16 color=dim stroke-width=1.75 flex-shrink=0
+    slot
+
+// A title and a line under it, for rows.
+
+component Two(title: string, sub: string)
+  column flex=1 min-width=0 gap=1
+    text title font-size=14 font-weight=500 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    text sub font-size=12.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+
+// A settings or reading page: one column, centred.
+
+component Page(width: number)
+  column flex=1 overflow-y=auto
+    column max-width=width width=100% box-sizing=border-box margin="0 auto" padding="32px 28px 64px" gap=36
+      phone padding="20px 16px 40px" gap=28
+      slot
+
+component OsEmpty(words: string)
+  column flex=1 align-items=center justify-content=center color=dim font-size=13.5
+    text words
+
+// ---- Cross-app OS Shell: slim 56px desktop icon rail linking all OS apps (PLAN.md §12.2).
+// Each icon is written as a literal `icon("…")` so Mote bundles it automatically for every app.
+
+fn osAppUrl(app: string): string
+  let local = route.url.startsWith("http://localhost:")
+  if local
+    if app == "id" return "http://localhost:4877"
+    if app == "mail" return "http://localhost:4883"
+    if app == "chat" return "http://localhost:4873"
+    if app == "code" return "http://localhost:4875"
+    if app == "climb" return "http://localhost:4879"
+    if app == "vault" return "http://localhost:4871"
+    if app == "messenger" return "http://localhost:4897"
+  return `https://${app}.os.software`
+
+component OsRailLink(app: string, label: string, active: bool)
+  a href=osAppUrl(app) title=label aria-label=label display=flex align-items=center justify-content=center width=36 height=36 border-radius=8 text-decoration=none background=(active ? "card" : "transparent") color=(active ? "fg" : "dim")
+    hover color=fg background=card
+    slot
+
+component OsRail(active: string)
+  if !screen.phone
+    column width=56 flex-shrink=0 align-items=center padding="10px 0 12px" gap=6 border-right="1px solid" border-color=line background=bg
+      a href=osAppUrl("id") title="OS" aria-label="OS" display=flex align-items=center justify-content=center width=36 height=36 font-weight=700 font-size=15 letter-spacing="-0.04em" color=fg text-decoration=none margin-bottom=4
+        text "os"
+      OsRailLink app="mail" label="Mail" active=(active == "mail")
+        icon "mail" size=18 stroke-width=1.75
+      OsRailLink app="chat" label="Chat" active=(active == "chat")
+        icon "message-square" size=18 stroke-width=1.75
+      OsRailLink app="code" label="Code" active=(active == "code")
+        icon "terminal" size=18 stroke-width=1.75
+      OsRailLink app="climb" label="Climb" active=(active == "climb")
+        icon "trending-up" size=18 stroke-width=1.75
+      OsRailLink app="messenger" label="Messenger" active=(active == "messenger")
+        icon "messages-square" size=18 stroke-width=1.75
+      OsRailLink app="vault" label="Vault" active=(active == "vault")
+        icon "shield" size=18 stroke-width=1.75
+      view flex=1
+      button type=button press={uiHardReload()} title=(uiUpdateReady ? "Update ready — click to reload" : "Check for updates & reload") aria-label="Check for updates" position=relative display=flex align-items=center justify-content=center width=36 height=36 border=none border-radius=8 background=(uiUpdateReady ? "card" : "transparent") color=(uiUpdateReady ? "fg" : "dim") cursor=pointer opacity=(uiCheckingUpdate ? 0.5 : 1)
+        hover color=fg background=card
+        icon "refresh-cw" size=16 stroke-width=1.75
+        if uiUpdateReady
+          view position=absolute top=6 right=6 width=7 height=7 border-radius=999 background=ok
+      OsRailLink app="id" label="Account & Keys" active=(active == "id")
+        icon "user" size=18 stroke-width=1.75
+
+// ---- A new version (apps built with `update=ask`). Found as the page opens, it is taken at
+// once (nothing is on the page yet to lose); found later, a bar offers it, so what is being
+// written is not lost. Taking it lets the old build's cached files go.
+
+state uiOpenedAt = now()
+state uiUpdateReady = false
+state uiCheckingUpdate = false
+state uiUpdateMsg = ""
+
+action uiCheckUpdate
+  let next = app.check()
+  if next != ""
+    if now() - uiOpenedAt < 20000
+      app.update()
+    else
+      uiUpdateReady = true
+
+action uiHardReload
+  if uiCheckingUpdate return
+  uiCheckingUpdate = true
+  uiUpdateMsg = ""
+  let next = app.check()
+  if next != ""
+    uiUpdateReady = true
+    let switched = app.update()
+    uiCheckingUpdate = false
+    if !switched
+      uiUpdateMsg = "Update fetched — refresh to apply."
+    return
+  let switched = app.update()
+  uiCheckingUpdate = false
+  if !switched
+    uiUpdateMsg = "Up to date"
+
+watch screen.visible
+  if screen.visible
+    uiCheckUpdate()
+
+every 120000
+  if screen.visible
+    uiCheckUpdate()
+
+on app.update(u: {build: string, forced: bool})
+  if u.forced || now() - uiOpenedAt < 20000
+    app.update()
+  else
+    uiUpdateReady = true
+
+component UpdateBar
+  if uiUpdateReady
+    row position=fixed top=12 left=50% transform="translateX(-50%)" z-index=50 gap=12 align-items=center padding="6px 8px 6px 14px" background=fg color=bg border-radius=8 font-size=13 box-shadow="0 8px 24px #00000030" id="update-bar"
+      text "A new version is ready."
+      button type=button press={app.update()} border=none background=bg color=fg font=inherit font-size=12.5 font-weight=600 cursor=pointer padding="4px 10px" border-radius=6
+        text "Reload"
+  else if uiUpdateMsg != ""
+    row position=fixed top=12 left=50% transform="translateX(-50%)" z-index=50 gap=10 align-items=center padding="6px 12px" background=fg color=bg border-radius=8 font-size=12.5 box-shadow="0 8px 24px #00000030"
+      text uiUpdateMsg
+      button type=button press={uiUpdateMsg = ""} border=none background=transparent color=bg opacity=0.75 font=inherit font-size=12 cursor=pointer padding="0 2px"
+        text "×"
+
+// ---- Shared os-daemon Setup Guide (used by code.os.software and climb.os.software) ----
+
+state uiCopiedCmd = ""
+
+action uiCopyCmd(cmd: string)
+  clipboard.put(cmd) else false
+  uiCopiedCmd = cmd
+
+component CmdCopyRow(label: string, cmd: string)
+  column gap=4
+    if label != ""
+      text label font-size=12 font-weight=600 color=dim
+    row gap=8 align-items=center padding="8px 10px" background=card border="1px solid" border-color=line border-radius=7
+      text cmd font-family=mono() font-size=12 flex=1 overflow-x=auto white-space=nowrap
+      button type=button press={uiCopyCmd(cmd)} border="1px solid" border-color=line background=bg color=fg font=inherit font-size=11.5 font-weight=500 padding="3px 8px" border-radius=5 cursor=pointer flex-shrink=0
+        text (uiCopiedCmd == cmd ? "Copied" : "Copy")
+
+component DaemonSetupSteps(relayUrl: string, machineExample: string)
+  let linkCmd = `bun run src/index.ts link --relay ${relayUrl} --name ${machineExample}`
+  let runCmd = `bun run src/index.ts run --relay ${relayUrl}`
+  column gap=10 padding=12 border="1px solid" border-color=line border-radius=9 background=bg
+    row justify-content=space-between align-items=center
+      text "Quick Setup Guide" font-size=13.5 font-weight=600
+      text "Outbound HTTPS only · E2EE" font-size=11.5 color=dim
+    CmdCopyRow label="1. Install Bun & daemon deps (once per machine)" cmd="curl -fsSL https://bun.sh/install | bash && cd os/daemon && bun install"
+    CmdCopyRow label="2. Generate a 16-character pairing code on your machine" cmd=linkCmd
+    text "3. Paste the pairing code below to cryptographically verify and link the machine to your OS account." font-size=12 color=dim line-height=1.45
+    CmdCopyRow label="4. Start the daemon (keep running or wrap with launchd / systemd)" cmd=runCmd
+    text "Full macOS launchd, Linux systemd, API key sync, and troubleshooting docs live in os/daemon/README.md." font-size=11.5 color=dim line-height=1.45
