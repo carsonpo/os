@@ -35,6 +35,21 @@ export class MoteApp extends DurableObject {
       for (const [k, v] of Object.entries(this.env)) {
         if (PASS.test(k) && typeof v === "string") env[k] = v;
       }
+      // On PlanetScale Postgres (`*.pg.psdb.cloud`), route through built-in PgBouncer (:6432) in
+      // transaction mode so all 9 containers share Postgres slots cleanly without permanent LISTEN
+      // connections (unneeded with max_instances: 1). Pass `?pooler=none` in MOTE_SQL to opt out.
+      if (env.MOTE_SQL && env.MOTE_SQL.includes(".pg.psdb.cloud")) {
+        try {
+          const u = new URL(env.MOTE_SQL);
+          if (!u.searchParams.has("pooler")) {
+            u.port = "6432";
+            u.searchParams.set("pooler", "transaction");
+            if (!u.searchParams.has("pool")) u.searchParams.set("pool", "3");
+            if (!u.searchParams.has("idle")) u.searchParams.set("idle", "10000");
+            env.MOTE_SQL = u.toString();
+          }
+        } catch {}
+      }
       c.start({ env, enableInternet: true });
       this.ctx.waitUntil(
         c.monitor().then(

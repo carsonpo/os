@@ -65,5 +65,12 @@ for app in $APPS; do
   parse_check "$app" "$cfg_dir/dist"
 
   echo "=== Deploying $app ${DRY:+(dry-run)} ==="
-  (cd "$cfg_dir" && wrangler deploy $DRY)
+  if ! (cd "$cfg_dir" && wrangler deploy $DRY); then
+    if [ -n "$DRY" ]; then
+      exit 1
+    fi
+    echo "=== Retrying $app deploy (first-time Worker propagation) ==="
+    sleep 2
+    (cd "$cfg_dir" && wrangler deploy)
+  fi
 done

@@ -19,8 +19,7 @@
     "ID_BACKEND": "https://id.os.software",
     "CARRIER_BACKEND": "https://carrier.os.software"
   },
-  // Uncomment once os-carrier is deployed:
-  // "services": [{ "binding": "CARRIER", "service": "os-carrier" }],
+  "services": [{ "binding": "CARRIER", "service": "os-carrier" }],
   "containers": [
     {
       "class_name": "MoteApp",
