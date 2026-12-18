@@ -73,7 +73,12 @@ server fn signInWith(token: bytes, appPk: bytes): AppSignedIn requires anyone li
     Member.add({account: r.account, user, address: r.address, keyring: r.keyring})?
   else
     Member.set(r.account, {keyring: r.keyring})?
-  auth.signInAs(user, {second: true})?
+  let ok = (auth.signInAs(user, {second: true}) else err => none) != none
+  if !ok
+    // Recover cleanly if a Member row outlived its auth user record (e.g. DB migration).
+    user = auth.create()?.id
+    Member.set(r.account, {user})?
+    auth.signInAs(user, {second: true})?
   return {account: r.account, address: r.address}
 
 fn me(): Member
