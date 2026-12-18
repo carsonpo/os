@@ -243,6 +243,13 @@ test "the Emergency Kit holds the address and the phrase, numbered, and nothing 
   expect kitRead(kitQrText("ada@os.email", phrase))?.key == phrase
   expect kitRead(kitQrText("ada@os.email", phrase))?.address == "ada@os.email"
   expect kitRead("OSKIT1 ada@os.email OS1-ABCD") == none
+  // Round-trip reading the generated PDF text directly (with numbered words "1. legal ... 12. yellow")
+  let fromPdf = kitReadText(pages.join("\n"))
+  expect fromPdf?.address == "ada@os.email"
+  expect fromPdf?.key == phrase
+  // Numbered seed phrase pasted directly works too
+  let numbered = phrase.split(" ").map((w, i) => `${i + 1}. ${w}`).join(" ")
+  expect osidPhraseRead(numbered)?.hex() == key.hex()
 
 test "a sign-in token is good once, for its app and key, for 120 seconds"
   given env "ID_RP_ID" is "localhost"

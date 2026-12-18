@@ -22,6 +22,8 @@ task readMailDevice
   // A session kept on this device opens with no touch (PROTOCOL §4.2).
   if mAk == none
     openKeptMail()
+  if mAk == none
+    prepareMailGrant()
   mailDeviceRead = true
 
 // Opened with a passkey next time: the device key wrapped by each passkey's PRF output for this

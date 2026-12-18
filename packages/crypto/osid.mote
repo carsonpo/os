@@ -23,8 +23,25 @@ fn osidPhraseShown(key: bytes): string
     words.push(`${bip39Words()[parseInt(bits.slice(i * 11, i * 11 + 11), 2)]}`)
   return words.join(" ")
 
-// A phrase's words, lower case, split on any white space.
-fn phraseWords(text: string): string[] = text.replaceAll("\n", " ").replaceAll("\r", " ").replaceAll("\t", " ").trim().toLowerCase().split(" ").map(w => w.trim()).filter(w => w != "")
+// A phrase's words, lower case, tolerant of newlines, tabs, commas, and numbered lists ("1. word",
+// "2) word", "3: word") such as text copied from the OS Emergency Kit PDF.
+fn phraseWords(text: string): string[]
+  let norm = text.replaceAll("\n", " ").replaceAll("\r", " ").replaceAll("\t", " ").replaceAll(",", " ").replaceAll(";", " ").trim().toLowerCase()
+  let raw = norm.split(" ").map(w => w.trim()).filter(w => w != "")
+  let out: string[] = []
+  for tok in raw
+    // Skip standalone list numbers like "1.", "12.", "1)", "1:", "1"
+    let stripped = tok.endsWith(".") || tok.endsWith(")") || tok.endsWith(":") ? tok.slice(0, -1) : tok
+    if stripped != "" && onlyOf(stripped, "0123456789")
+      continue
+    // Handle glued prefix like "1.word" or "12)word"
+    let i = 0
+    while i < tok.length && "0123456789".includes(tok[i])
+      i += 1
+    let clean = i > 0 && i < tok.length && (tok[i] == "." || tok[i] == ")" || tok[i] == ":") ? tok.slice(i + 1) : tok
+    if clean != ""
+      out.push(clean)
+  return out
 
 // What is wrong with a phrase, in words; "" when nothing is: twelve words of the list,
 // their check holding.

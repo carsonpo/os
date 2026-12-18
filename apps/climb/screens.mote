@@ -155,6 +155,7 @@ component Door
           text "Autonomous hill-climbing" font-size=20 font-weight=600
           text "Optimize any measurable North Star with OpenRouter agents, custom tools, MCP servers, pluggable cloud compute, and hard budget caps." font-size=14 color=dim line-height=1.5
         Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      AppWaitingNotice
       text `${clSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13 color=danger
 
 component ClimbLinkDialog

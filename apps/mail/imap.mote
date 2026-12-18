@@ -1,0 +1,469 @@
+// Pure-Mote IMAPS (RFC 3501 + Gmail X-GM-EXT-1) and SMTPS/STARTTLS (RFC 5321) bridge for
+// syncing Gmail, Google Workspace, Fastmail, iCloud, or any standard IMAP/SMTP mailbox into
+// OS Mail's end-to-end encrypted journal.
+//
+// Zero-knowledge guarantee: credentials are NEVER stored, logged, or cached on the server.
+// They live encrypted in the user's own E2EE mailbox journal on their devices and are passed
+// in-memory over TLS strictly for the lifetime of one IMAP/SMTP session.
+
+shape ImapCfg
+  host: string
+  port: number
+  email: string
+  password: string
+
+shape SmtpCfg
+  host: string
+  port: number
+  email: string
+  password: string
+
+shape ImapFolderInfo
+  name: string
+  delimiter: string
+  flags: string[]
+  noselect: bool
+  special: string
+
+shape ImapInspectResult
+  ok: bool
+  error: string
+  isGmail: bool
+  folders: ImapFolderInfo[]
+  inboxCount: number
+  allMailCount: number
+  defaultMailbox: string
+
+shape ImapBatchReq
+  mailbox: string
+  // Incremental mode: fetch UIDs > sinceUid. Backlog mode: sinceUid == 0 (optionally beforeUid > 0).
+  sinceUid: number
+  beforeUid: number
+  limit: number
+  isGmail: bool
+
+shape ImapFetchedMsg
+  uid: number
+  flags: string[]
+  gmLabels: string[]
+  gmThreadId: string
+  internalDate: string
+  size: number
+  raw: bytes
+
+shape ImapBatchResult
+  ok: bool
+  error: string
+  uidValidity: number
+  exists: number
+  highestUid: number
+  lowestUid: number
+  hasMoreOlder: bool
+  messages: ImapFetchedMsg[]
+
+shape SmtpOutMsg
+  from: string
+  to: string[]
+  cc: string[]
+  raw: bytes
+
+// Reject private/loopback hosts so this bridge cannot be abused as an internal SSRF relay.
+fn mailHostSafe(host: string): bool
+  let h = host.trim().toLowerCase()
+  if h == "" || h.length > 253 || !h.includes(".") return false
+  if h.includes(" ") || h.includes("\r") || h.includes("\n") || h.includes("[") || h.includes(":") return false
+  if h == "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") return false
+  if h.startsWith("127.") || h.startsWith("10.") || h.startsWith("192.168.") || h.startsWith("169.254.") || h.startsWith("0.") return false
+  if h.startsWith("172.")
+    let second = Number(h.split(".")[1] ?? "0")
+    if second >= 16 && second <= 31 return false
+  return true
+
+fn imapQuote(s: string): string
+  let clean = s.replaceAll("\r", "").replaceAll("\n", "")
+  return `"${clean.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`
+
+// Parse trailing IMAP literal length `{12345}` on a response line, or -1 if none.
+fn imapLiteralLen(line: string): number
+  if !line.endsWith("}") return -1
+  let open = line.lastIndexOf("{")
+  if open < 0 return -1
+  let inner = line.slice(open + 1, -1)
+  if inner == "" || !onlyOf(inner, "0123456789") return -1
+  return Number(inner)
+
+shape ImapLineLit
+  line: string
+  lit: bytes
+
+shape ImapCmdResp
+  ok: bool
+  status: string
+  items: ImapLineLit[]
+
+fn imapExec(c: socket, tag: string, cmd: string): ImapCmdResp
+  c.write(`${tag} ${cmd}\r\n`)?
+  let items: ImapLineLit[] = []
+  let guard = 0
+  while guard < 8000
+    guard += 1
+    let ln = c.line(45000, 262144)?
+    if ln == none fail("IMAP server closed the connection unexpectedly.", {kind: "offline"})?
+    let line = `${ln}`
+    if line.startsWith(`${tag} `)
+      let rest = line.slice(tag.length + 1)
+      return {ok: rest.toUpperCase().startsWith("OK"), status: rest, items}
+    let litLen = imapLiteralLen(line)
+    if litLen >= 0
+      if litLen > 12000000 fail("IMAP literal exceeded 12 MB safety cap.", {kind: "limited"})?
+      let lit = litLen == 0 ? bytes.new(0) : c.read(litLen, 60000)?
+      items.push({line, lit})
+    else
+      items.push({line, lit: bytes.new(0)})
+  fail("IMAP response exceeded line limit.", {kind: "limited"})?
+  return {ok: false, status: "limit", items}
+
+fn imapConnect(cfg: ImapCfg): socket
+  let host = cfg.host.trim()
+  let port = Number(cfg.port)
+  if !mailHostSafe(host) fail("Invalid or disallowed IMAP host.", {kind: "invalid"})?
+  if port != 993 && port != 143 fail("IMAP port must be 993 (TLS) or 143 (STARTTLS).", {kind: "invalid"})?
+  let c = tcp.open(host, port, {tls: port == 993, servername: host, timeout: 15000}) else err => fail(`Couldn't connect to IMAP server ${host}:${port}.`, {kind: "offline"})?
+  let greet = c.line(15000, 16384) else err => none
+  if greet == none || !`${greet}`.toUpperCase().includes("OK")
+    c.close()
+    fail("IMAP server did not greet with OK.", {kind: "offline"})?
+  if port == 143
+    let st = imapExec(c, "A0", "STARTTLS") else err => {ok: false, status: "STARTTLS failed", items: []}
+    if !st.ok
+      c.close()
+      fail("IMAP server refused STARTTLS (plaintext passwords are never sent).", {kind: "invalid"})?
+    c.startTls({servername: host}) else err => fail("IMAP TLS handshake failed.", {kind: "offline"})?
+  let login = imapExec(c, "A1", `LOGIN ${imapQuote(cfg.email.trim())} ${imapQuote(cfg.password)}`) else err => {ok: false, status: "Login failed", items: []}
+  if !login.ok
+    c.close()
+    fail(`IMAP login rejected: ${login.status}. For Gmail, create an App Password in Google Account → Security.`, {kind: "auth"})?
+  return c
+
+// Unescape a single IMAP quoted string token.
+fn imapUnquote(s: string): string
+  let t = s.trim()
+  if t.startsWith("\"") && t.endsWith("\"") && t.length >= 2
+    t = t.slice(1, -1)
+  return t.replaceAll("\\\"", "\"").replaceAll("\\\\", "\\")
+
+// Parse a parenthesized list of IMAP atoms and quoted strings: e.g. `(\Inbox "Work" "[Superhuman]/AI")`.
+fn imapParseListTokens(inner: string): string[]
+  let out: string[] = []
+  let i = 0
+  let n = inner.length
+  while i < n
+    while i < n && (inner[i] == " " || inner[i] == "\t")
+      i += 1
+    if i >= n break
+    if inner[i] == "\""
+      i += 1
+      let buf: string[] = []
+      while i < n && inner[i] != "\""
+        if inner[i] == "\\" && i + 1 < n
+          i += 1
+        buf.push(inner[i])
+        i += 1
+      if i < n && inner[i] == "\""
+        i += 1
+      out.push(buf.join(""))
+    else
+      let start = i
+      while i < n && inner[i] != " " && inner[i] != "\t" && inner[i] != ")"
+        i += 1
+      let tok = inner.slice(start, i)
+      if tok != ""
+        out.push(tok)
+  return out
+
+// Extract the balanced parenthesized substring immediately after `marker` (case-insensitive).
+fn imapExtractParensAfter(s: string, marker: string): string
+  let idx = s.toUpperCase().indexOf(marker.toUpperCase())
+  if idx < 0 return ""
+  let open = s.indexOf("(", idx + marker.length)
+  if open < 0 return ""
+  let depth = 0
+  let inQ = false
+  let i = open
+  while i < s.length
+    let ch = s[i]
+    if inQ
+      if ch == "\\" && i + 1 < s.length
+        i += 2
+        continue
+      if ch == "\""
+        inQ = false
+    else
+      if ch == "\""
+        inQ = true
+      else if ch == "("
+        depth += 1
+      else if ch == ")"
+        depth -= 1
+        if depth == 0
+          return s.slice(open + 1, i)
+    i += 1
+  return ""
+
+fn imapExtractNumberAfter(s: string, marker: string): number
+  let idx = s.toUpperCase().indexOf(marker.toUpperCase())
+  if idx < 0 return 0
+  let i = idx + marker.length
+  while i < s.length && s[i] == " "
+    i += 1
+  let start = i
+  while i < s.length && "0123456789".includes(s[i])
+    i += 1
+  return i > start ? Number(s.slice(start, i)) : 0
+
+fn imapExtractWordAfter(s: string, marker: string): string
+  let idx = s.toUpperCase().indexOf(marker.toUpperCase())
+  if idx < 0 return ""
+  let i = idx + marker.length
+  while i < s.length && s[i] == " "
+    i += 1
+  let start = i
+  while i < s.length && s[i] != " " && s[i] != ")"
+    i += 1
+  return s.slice(start, i)
+
+fn imapParseListLine(line: string): ImapFolderInfo?
+  if !line.toUpperCase().startsWith("* LIST ") return none
+  let flagsStr = imapExtractParensAfter(line, "* LIST ")
+  let flags = imapParseListTokens(flagsStr)
+  let close = line.indexOf(")", 7)
+  if close < 0 return none
+  let rest = line.slice(close + 1).trim()
+  // Delimiter is either NIL or a quoted character like "/" or "."
+  let delim = "/"
+  let afterDelim = ""
+  if rest.toUpperCase().startsWith("NIL ")
+    delim = ""
+    afterDelim = rest.slice(4).trim()
+  else if rest.startsWith("\"")
+    let endQ = rest.indexOf("\"", 1)
+    if endQ < 0 return none
+    delim = rest.slice(1, endQ)
+    afterDelim = rest.slice(endQ + 1).trim()
+  else
+    let sp = rest.indexOf(" ")
+    if sp < 0 return none
+    delim = rest.slice(0, sp)
+    afterDelim = rest.slice(sp + 1).trim()
+  let name = imapUnquote(afterDelim)
+  if name == "" return none
+  let lowerFlags = flags.map(f => f.toLowerCase())
+  let noselect = lowerFlags.includes("\\noselect")
+  let special = lowerFlags.includes("\\all") ? "all" : (lowerFlags.includes("\\inbox") || name.toUpperCase() == "INBOX" ? "inbox" : (lowerFlags.includes("\\sent") ? "sent" : (lowerFlags.includes("\\trash") ? "trash" : (lowerFlags.includes("\\junk") ? "spam" : (lowerFlags.includes("\\drafts") ? "drafts" : (lowerFlags.includes("\\flagged") ? "starred" : ""))))))
+  return {name, delimiter: delim, flags, noselect, special}
+
+fn imapStatusCount(c: socket, tag: string, mailbox: string): number
+  let r = imapExec(c, tag, `STATUS ${imapQuote(mailbox)} (MESSAGES)`) else err => {ok: false, status: "", items: []}
+  if !r.ok return 0
+  for it in r.items
+    let n = imapExtractNumberAfter(it.line, "MESSAGES ")
+    if n > 0 return n
+  return 0
+
+server fn imapInspect(cfg: ImapCfg): ImapInspectResult requires signedIn limit 30 per minute
+  let c = imapConnect(cfg)?
+  let cap = imapExec(c, "A2", "CAPABILITY") else err => {ok: false, status: "", items: []}
+  let capText = cap.items.map(it => it.line).join(" ").toUpperCase()
+  let isGmail = capText.includes("X-GM-EXT-1") || cfg.host.toLowerCase().includes("gmail.com")
+  let listR = imapExec(c, "A3", "LIST \"\" \"*\"") else err => {ok: false, status: err.words, items: []}
+  let folders: ImapFolderInfo[] = []
+  for it in listR.items
+    let f = imapParseListLine(it.line)
+    if f != none
+      folders.push(f ?? {name: "", delimiter: "/", flags: [], noselect: false, special: ""})
+  let allBox = folders.find(f => f.special == "all" && !f.noselect)?.name ?? ""
+  let inboxCount = imapStatusCount(c, "A4", "INBOX")
+  let allMailCount = allBox != "" ? imapStatusCount(c, "A5", allBox) : inboxCount
+  imapExec(c, "A9", "LOGOUT") else {ok: false, status: "", items: []}
+  c.close()
+  return {ok: true, error: "", isGmail, folders, inboxCount, allMailCount, defaultMailbox: allBox != "" ? allBox : "INBOX"}
+
+fn imapParseUidList(resp: ImapCmdResp): number[]
+  let uids: number[] = []
+  for it in resp.items
+    if it.line.toUpperCase().startsWith("* SEARCH")
+      let parts = it.line.slice(8).trim().split(" ").filter(p => p != "" && onlyOf(p, "0123456789"))
+      for p in parts
+        uids.push(Number(p))
+  return uids
+
+server fn imapFetchBatch(cfg: ImapCfg, req: ImapBatchReq): ImapBatchResult requires signedIn limit 120 per minute
+  let lim = Math.min(25, Math.max(1, Number(req.limit) || 15))
+  let mbox = req.mailbox.trim() == "" ? "INBOX" : req.mailbox.trim()
+  let c = imapConnect(cfg)?
+  let ex = imapExec(c, "A2", `EXAMINE ${imapQuote(mbox)}`) else err => {ok: false, status: err.words, items: []}
+  if !ex.ok
+    c.close()
+    return {ok: false, error: `Couldn't open mailbox ${mbox}: ${ex.status}`, uidValidity: 0, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+  let exists = 0
+  let uidValidity = 0
+  for it in ex.items
+    let up = it.line.toUpperCase()
+    if up.includes(" EXISTS")
+      let parts = it.line.trim().split(" ")
+      if parts.length >= 3 && onlyOf(parts[1], "0123456789")
+        exists = Number(parts[1])
+    if up.includes("UIDVALIDITY ")
+      let uv = imapExtractNumberAfter(it.line, "UIDVALIDITY ")
+      if uv > 0 uidValidity = uv
+  if exists == 0
+    imapExec(c, "A9", "LOGOUT") else {ok: false, status: "", items: []}
+    c.close()
+    return {ok: true, error: "", uidValidity, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+
+  // Determine the exact UIDs to fetch cleanly.
+  let targetUids: number[] = []
+  let hasMoreOlder = false
+  if req.sinceUid > 0
+    let sr = imapExec(c, "A3", `UID SEARCH UID ${req.sinceUid + 1}:*`) else err => {ok: false, status: "", items: []}
+    let found = imapParseUidList(sr).filter(u => u > req.sinceUid)
+    // Take newest up to lim
+    if found.length > lim
+      targetUids = found.slice(found.length - lim)
+    else
+      targetUids = found
+  else if req.beforeUid > 1
+    let sr = imapExec(c, "A3", `UID SEARCH UID 1:${req.beforeUid - 1}`) else err => {ok: false, status: "", items: []}
+    let found = imapParseUidList(sr).filter(u => u < req.beforeUid)
+    if found.length > lim
+      targetUids = found.slice(found.length - lim)
+      hasMoreOlder = true
+    else
+      targetUids = found
+  else
+    // Initial pull: sequence range of the newest `lim` messages (instant even on 100k-message Gmail!).
+    let startSeq = Math.max(1, exists - lim + 1)
+    hasMoreOlder = startSeq > 1
+    let sr = imapExec(c, "A3", `UID SEARCH ${startSeq}:${exists}`) else err => {ok: false, status: "", items: []}
+    targetUids = imapParseUidList(sr)
+
+  if targetUids.length == 0
+    imapExec(c, "A9", "LOGOUT") else {ok: false, status: "", items: []}
+    c.close()
+    return {ok: true, error: "", uidValidity, exists, highestUid: req.sinceUid, lowestUid: req.beforeUid, hasMoreOlder, messages: []}
+
+  // Check sizes first so giant attachments never blow the RPC frame; skip > 3.5 MB bodies cleanly.
+  let uidSet = targetUids.map(u => `${u}`).join(",")
+  let fetchFields = req.isGmail ? "(UID FLAGS INTERNALDATE X-GM-LABELS X-GM-THRID RFC822.SIZE BODY.PEEK[])" : "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])"
+  let fr = imapExec(c, "A4", `UID FETCH ${uidSet} ${fetchFields}`) else err => {ok: false, status: err.words, items: []}
+  imapExec(c, "A9", "LOGOUT") else {ok: false, status: "", items: []}
+  c.close()
+
+  if !fr.ok
+    return {ok: false, error: `IMAP fetch failed: ${fr.status}`, uidValidity, exists, highestUid: 0, lowestUid: 0, hasMoreOlder, messages: []}
+
+  let msgs: ImapFetchedMsg[] = []
+  let idx = 0
+  while idx < fr.items.length
+    let it = fr.items[idx]
+    if it.line.startsWith("* ") && it.line.toUpperCase().includes(" FETCH ")
+      let meta = it.line
+      let raw = it.lit
+      // Combine any trailing continuation lines belonging to this FETCH item (Gmail often puts
+      // X-GM-LABELS or FLAGS on the line right after the literal).
+      let j = idx + 1
+      while j < fr.items.length && !fr.items[j].line.startsWith("* ")
+        meta = `${meta} ${fr.items[j].line}`
+        if raw.length == 0 && fr.items[j].lit.length > 0
+          raw = fr.items[j].lit
+        j += 1
+      idx = j
+      let uid = imapExtractNumberAfter(meta, "UID ")
+      if uid > 0 && raw.length > 0
+        let flags = imapParseListTokens(imapExtractParensAfter(meta, "FLAGS "))
+        let gmLabels = req.isGmail ? imapParseListTokens(imapExtractParensAfter(meta, "X-GM-LABELS ")) : []
+        let gmThreadId = req.isGmail ? imapExtractWordAfter(meta, "X-GM-THRID ") : ""
+        let size = imapExtractNumberAfter(meta, "RFC822.SIZE ")
+        msgs.push({uid, flags, gmLabels, gmThreadId, internalDate: "", size: size > 0 ? size : raw.length, raw})
+    else
+      idx += 1
+
+  let highestUid = targetUids.reduce((a, b) => Math.max(a, b), 0)
+  let lowestUid = targetUids.reduce((a, b) => a == 0 ? b : Math.min(a, b), 0)
+  return {ok: true, error: "", uidValidity, exists, highestUid, lowestUid, hasMoreOlder, messages: msgs}
+
+// ── External SMTP send (for replying/sending from connected Gmail / custom IMAP accounts) ──
+
+shape ExtSmtpReply
+  code: number
+  text: string
+
+fn extSmtpReply(c: socket): ExtSmtpReply
+  let lines: string[] = []
+  while true
+    let ln = c.line(45000, 16384)?
+    if ln == none fail("SMTP server closed the connection.", {kind: "offline"})?
+    let line = `${ln}`
+    lines.push(line.slice(4))
+    if line.slice(3, 4) != "-"
+      return {code: Number(line.slice(0, 3)), text: lines.join("\n")}
+  return {code: 0, text: ""}
+
+fn extSmtpSay(c: socket, cmd: string, want: number): ExtSmtpReply
+  c.write(`${cmd}\r\n`)?
+  let r = extSmtpReply(c)?
+  if Math.floor(r.code / 100) != want
+    c.close()
+    let kind = r.code == 535 || r.code == 534 || r.code == 530 ? "auth" : "invalid"
+    fail(`SMTP refused (${r.code}): ${r.text}`, {kind})?
+  return r
+
+fn smtpDotStuff(raw: bytes): bytes
+  // RFC 5321 §4.5.2 transparency: double leading dots on lines and normalize lone LF to CRLF.
+  let txt = raw.text().replaceAll("\r\n", "\n").replaceAll("\r", "\n")
+  let lines = txt.split("\n").map(l => l.startsWith(".") ? `.${l}` : l)
+  return bytes(`${lines.join("\r\n")}\r\n.\r\n`)
+
+server fn smtpSendExternal(cfg: SmtpCfg, msg: SmtpOutMsg): string requires signedIn limit 60 per hour
+  let host = cfg.host.trim()
+  let port = Number(cfg.port)
+  if !mailHostSafe(host) fail("Invalid or disallowed SMTP host.", {kind: "invalid"})?
+  if port != 465 && port != 587 fail("SMTP port must be 465 (TLS) or 587 (STARTTLS).", {kind: "invalid"})?
+  let rcpts = [...msg.to, ...msg.cc].map(a => a.trim()).filter(a => a != "" && !a.includes("\r") && !a.includes("\n"))
+  if rcpts.length == 0 || rcpts.length > 50 fail("Choose 1 to 50 recipients.", {kind: "invalid"})?
+  let c = tcp.open(host, port, {tls: port == 465, servername: host, timeout: 20000}) else err => fail(`Couldn't connect to SMTP server ${host}:${port}.`, {kind: "offline"})?
+  let hello = extSmtpReply(c)?
+  if hello.code != 220
+    c.close()
+    fail(`SMTP server rejected connection (${hello.code}).`, {kind: "offline"})?
+  let ehlo = extSmtpSay(c, "EHLO os.software", 2)?
+  if port == 587
+    if !ehlo.text.toUpperCase().includes("STARTTLS")
+      c.close()
+      fail("SMTP server does not advertise STARTTLS.", {kind: "invalid"})?
+    extSmtpSay(c, "STARTTLS", 2)?
+    c.startTls({servername: host}) else err => fail("SMTP TLS handshake failed.", {kind: "offline"})?
+    ehlo = extSmtpSay(c, "EHLO os.software", 2)?
+  let up = ehlo.text.toUpperCase()
+  let user = cfg.email.trim()
+  if up.includes("PLAIN")
+    extSmtpSay(c, `AUTH PLAIN ${bytes(`\0${user}\0${cfg.password}`).base64()}`, 2)?
+  else if up.includes("LOGIN")
+    extSmtpSay(c, "AUTH LOGIN", 3)?
+    extSmtpSay(c, bytes(user).base64(), 3)?
+    extSmtpSay(c, bytes(cfg.password).base64(), 2)?
+  else
+    c.close()
+    fail("SMTP server does not support PLAIN or LOGIN authentication.", {kind: "auth"})?
+  extSmtpSay(c, `MAIL FROM:<${user}>`, 2)?
+  for r in rcpts
+    extSmtpSay(c, `RCPT TO:<${r}>`, 2)?
+  extSmtpSay(c, "DATA", 3)?
+  c.write(smtpDotStuff(msg.raw))?
+  let done = extSmtpReply(c)?
+  if Math.floor(done.code / 100) != 2
+    c.close()
+    fail(`SMTP rejected message (${done.code}): ${done.text}`, {kind: "invalid"})?
+  c.write("QUIT\r\n") else none
+  c.close()
+  return done.text

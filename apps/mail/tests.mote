@@ -160,3 +160,19 @@ test "with no model set up, rules are built by hand; and the model's day has a l
 
 test "Ada's mailbox id, as testHandle names it"
   expect adaBox() == b32(sha([bytes("test mailbox "), bytes("ada@os.email")])?.slice(0, 16))
+
+test "Gmail IMAP parsing, Superhuman label ignore/accept filters, and encrypted journal fold"
+  let sh = imapParseListLine("* LIST (\\HasNoChildren) \"/\" \"[Superhuman]/AI\"")
+  expect sh?.name == "[Superhuman]/AI" && sh?.noselect == false
+  let allMail = imapParseListLine("* LIST (\\HasNoChildren \\All) \"/\" \"[Gmail]/All Mail\"")
+  expect allMail?.special == "all" && allMail?.name == "[Gmail]/All Mail"
+  let toks = imapParseListTokens("\\Inbox \"[Superhuman]/Split/VIP\" \"Work/Clients\" CATEGORY_PROMOTIONS")
+  expect toks.length == 4 && toks[1] == "[Superhuman]/Split/VIP" && toks[2] == "Work/Clients"
+  let acc: json = {ignoreLabels: defaultIgnorePatterns(), excludeLabels: defaultExcludePatterns(), acceptLabels: ["Work/Clients"], acceptAllOther: true}
+  expect folderModeOf(acc, "[Superhuman]/Split/VIP") == "ignore"
+  expect folderModeOf(acc, "[Gmail]/Trash") == "exclude"
+  expect folderModeOf(acc, "Work/Clients") == "accept"
+  expect !mailHostSafe("127.0.0.1") && !mailHostSafe("localhost") && mailHostSafe("imap.gmail.com")
+  let st0 = journalEmpty()
+  let st1 = journalFold(st0, {n: 1, prev: "", at: 1000, device: "dev1", ops: [{op: "ext.put", id: "acc1", account: {id: "acc1", email: "ada@gmail.com"}}, {op: "reviewer.put", instructions: "Archive promos", model: "google/gemini-2.5-flash"}]})
+  expect extAccountsIn(st1).length == 1 && `${st1.reviewer?.instructions}` == "Archive promos"

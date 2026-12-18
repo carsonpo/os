@@ -1,7 +1,11 @@
-// Rules on this device (PLAN.md §8.3, §8.5, §8.10): kept in the mailbox journal (`rule.put`,
-// `rule.del`), run here on what arrives, in order, by packages/rules. A sentence becomes a rule
-// through compileRule; the chips are drawn by our own code from the rule, can be built by hand,
-// tried over the whole mailbox at no cost, and applied to mail already here.
+// Rules & AI Backlog Reviewer on this device (PLAN.md §8.3, §8.5, §8.10):
+// - Deterministic rules live in the E2EE mailbox journal (`rule.put`, `rule.del`) and run locally
+//   on arrival & import at $0 cost.
+// - Natural-language rule compilation uses your OpenRouter key from ID OS (client-side, zero
+//   server key needed), falling back to server `compileRule` when configured.
+// - The AI Backlog Reviewer scans any Gmail / Inbox backlog in batches of 15 envelopes using your
+//   OpenRouter model, proposes triage actions + recurring deterministic rules, and applies
+//   approved changes with full journal Undo support.
 
 // The rules in order.
 fn rulesIn(state: json): json[] = state == none ? [] : Object.values(state.rules ?? {}).filter(r => r != none).sort((a, b) => Number(a.order) - Number(b.order))
@@ -32,8 +36,65 @@ fn rulesOn(state: json, msgId: string, env: json, folders: json): json[]
         moved = true
   return ops
 
-// ── The Rules page's state ────────────────────────────────────────────────────────────────
+// ── Shared OpenRouter helper (client-side, using global key from ID OS) ───────────────────
 
+fn mailOrModel(): string
+  let saved = `${folded?.reviewer?.model ?? ""}`
+  if saved != "" return saved
+  let def = `${sharedOrConfig?.defaultChatModel ?? ""}`
+  return def != "" ? def : "google/gemini-2.5-flash"
+
+fn mailExtractJsonObj(raw: string): json
+  let s = raw.trim()
+  if s.startsWith("```")
+    let nl = s.indexOf("\n")
+    if nl > 0 s = s.slice(nl + 1)
+    let end = s.lastIndexOf("```")
+    if end > 0 s = s.slice(0, end)
+  s = s.trim()
+  let first = s.indexOf("{")
+  let last = s.lastIndexOf("}")
+  if first >= 0 && last > first
+    s = s.slice(first, last + 1)
+  return JSON.parse(s) else none
+
+fn mailCallOpenRouter(systemPrompt: string, userPrompt: string, model: string, maxTokens: number): json
+  let key = sharedOpenRouterKey.trim()
+  if key == "" return {ok: false, error: "Set your OpenRouter key in ID OS → AI & Keys first.", text: ""}
+  let body: json = {
+    model,
+    temperature: 0.1,
+    max_tokens: maxTokens,
+    response_format: {type: "json_object"},
+    messages: [
+      {role: "system", content: systemPrompt},
+      {role: "user", content: userPrompt}
+    ]
+  }
+  let r = net.send("POST", "https://openrouter.ai/api/v1/chat/completions", {
+    headers: {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+      "http-referer": "https://mail.os.software",
+      "x-title": "OS Mail Reviewer"
+    },
+    body,
+    timeout: 60000
+  }) else err => none
+  if r == none
+    return {ok: false, error: "Couldn't reach OpenRouter. Check your connection.", text: ""}
+  if !r.ok
+    let msg = `${r.json?.error?.message ?? `HTTP ${r.status}`}`
+    return {ok: false, error: `OpenRouter error: ${msg}`, text: ""}
+  let text = `${(r.json?.choices ?? [])[0]?.message?.content ?? ""}`
+  return {ok: true, error: "", text}
+
+// ── Rules page state ──────────────────────────────────────────────────────────────────────
+
+state rulesTab = "reviewer"
+state mailOrExplorerOpen = false
+
+// Deterministic rule composer state
 state sentence = ""
 state remark = ""
 state draft: Rule? = none
@@ -41,7 +102,7 @@ state draftId = ""
 state draftProblems: string[] = []
 state compiling = false
 state showPattern = ""
-// By hand: one test at a time.
+state appliedSaid = ""
 state hField = "from"
 state hMatch = "domain"
 state hValue = ""
@@ -49,17 +110,65 @@ state hHeader = ""
 state hAction = "move"
 state hActionValue = ""
 
+// AI Backlog Reviewer state
+state revInstructions = "Archive automated newsletters, marketing promos, and cold outreach. Move receipts, invoices, and order confirmations to Receipts. Move notifications from dev tools / GitHub / Linear to Updates. Keep direct human conversations, team, and important replies in Inbox and star anything that needs my response."
+state revScope = "inbox"
+state revLimit = 50
+state revRunning = false
+state revStop = false
+state revProgress = ""
+state revError = ""
+state revAppliedSaid = ""
+// Each item: {id, from, subject, snippet, action, folder, label, star, markRead, reason, confidence, approved}
+state revQueue: json[] = []
+// Suggested recurring deterministic rules from the backlog review: [{name, sentence, count}]
+state revSuggestedRules: json[] = []
+state revHydrated = false
+
+watch folded
+  if folded != none && !revHydrated
+    let savedInstr = `${folded?.reviewer?.instructions ?? ""}`
+    if savedInstr != ""
+      revInstructions = savedInstr
+    revHydrated = true
+
+action revSaveGuidelines
+  writeOps([{op: "reviewer.put", instructions: revInstructions.trim(), model: mailOrModel()}])
+  revAppliedSaid = "Saved reviewer guidelines encrypted in your journal."
+
+action revPickModel(modelId: string)
+  writeOps([{op: "reviewer.put", instructions: revInstructions.trim(), model: modelId}])
+  mailOrExplorerOpen = false
+
 fn blankRule(): Rule = {name: "", when: [], do: [], tests: {match: [], skip: []}}
 
+// Compile a natural-language rule using the user's OpenRouter key (client-side), falling back to
+// server `compileRule` when no OpenRouter key is present.
 action writeRule
   let s = sentence.trim()
   if s == "" && draft == none return
   compiling = true
   draftProblems = []
+  if sharedOpenRouterKey.trim() != ""
+    let sys = ruleGuide() + "\n\nRespond with ONLY valid JSON matching: {\"name\": string, \"when\": [{\"not\": boolean, \"any\": [{\"field\": string, \"match\": string, \"value\": string, \"header\": string}]}], \"do\": [{\"action\": string, \"value\": string}], \"tests\": {\"match\": [string], \"skip\": [string]}}."
+    let res = mailCallOpenRouter(sys, ruleAsk(s, draft, remark, []), mailOrModel(), 2000)
+    compiling = false
+    if !res.ok
+      draftProblems = [res.error]
+      return
+    let parsed = mailExtractJsonObj(res.text)
+    if parsed == none
+      draftProblems = ["Model didn't return valid JSON. Try rephrasing or build by hand below."]
+      return
+    let r = ruleOfJson(parsed)
+    draft = r
+    draftProblems = ruleProblems(r)
+    remark = ""
+    return
   let c = compileRule(s, draft, remark) else err => none
   compiling = false
   if c == none
-    draftProblems = [failure(writeRule) ?? "The rule couldn't be written. Build it by hand below."]
+    draftProblems = [failure(writeRule) ?? "Set your OpenRouter key in ID OS → AI & Keys, or build the rule by hand below."]
     return
   if c?.rule != none
     draft = c?.rule
@@ -70,7 +179,6 @@ action startByHand
   draft = {...blankRule(), name: sentence.trim()}
   draftProblems = []
 
-// One test, from the by-hand fields: as a new "and" clause, or as an "or" of the last.
 action addTest(asOr: bool, negate: bool)
   let d = draft ?? blankRule()
   let t: RuleTest = {field: hField, match: hMatch, value: hValue.trim(), header: hHeader.trim()}
@@ -105,8 +213,6 @@ action toggleNot(i: number)
 watch hField
   hMatch = matchesOf(hField)[0] ?? ""
 
-// What the draft catches, over the whole mailbox, here (§8.3 step 5): the matches, and those it
-// nearly catches (all but one part).
 fn tryDraft(d: Rule?): json
   if d == none || folded == none || (d?.when ?? []).length == 0 return {hits: [], near: []}
   let r = d ?? blankRule()
@@ -142,6 +248,7 @@ action editRule(id: string)
   draft = ruleOfStored(stored)
   draftId = id
   draftProblems = []
+  rulesTab = "rules"
 
 action deleteRule(id: string)
   writeOps([{op: "rule.del", id}])
@@ -151,7 +258,7 @@ action switchRule(id: string)
   if stored == none return
   writeOps([{op: "rule.put", id, rule: stored.rule, order: stored.order, on: stored.on == false}])
 
-// "Apply to mail already here": one press, nothing sent; the inbox only.
+// Apply one rule (or all active rules) to backlog messages in Inbox.
 action applyRule(id: string)
   let stored = (folded?.rules ?? {})[id]
   if stored == none return
@@ -164,139 +271,427 @@ action applyRule(id: string)
       ops.push(op)
       if op.op == "folder.add"
         have[`${op.id}`] = `${op.name}`
-  // Up to 200 ops to an entry.
   let i = 0
   while i < ops.length
     writeOps(ops.slice(i, i + 200))
     i = i + 200
-  appliedSaid = `${ops.filter(o => o.op == "msg.move" || o.op == "msg.label" || o.op == "msg.flags").length} change${ops.length == 1 ? "" : "s"} made.`
+  let cnt = ops.filter(o => o.op == "msg.move" || o.op == "msg.label" || o.op == "msg.flags").length
+  appliedSaid = `${cnt} change${cnt == 1 ? "" : "s"} made.`
 
-state appliedSaid = ""
+action applyAllRulesToBacklog
+  let ops: json[] = []
+  let have: json = {...(folded?.folders ?? {})}
+  for m in inFolder(folded, "inbox")
+    for op in rulesOn(folded, `${m.id}`, m.env ?? {}, have)
+      ops.push(op)
+      if op.op == "folder.add"
+        have[`${op.id}`] = `${op.name}`
+  let i = 0
+  while i < ops.length
+    writeOps(ops.slice(i, i + 200))
+    i = i + 200
+  let cnt = ops.filter(o => o.op == "msg.move" || o.op == "msg.label" || o.op == "msg.flags").length
+  appliedSaid = cnt == 0 ? "No inbox messages matched your active rules." : `Applied all active rules: ${cnt} change${cnt == 1 ? "" : "s"} made.`
 
-// Undo a rule's move (§8.5): back where it was.
 action undoMove(id: string)
   let m = msgOf(id)
   if m?.moved == none return
   writeOps([{op: "msg.move", id, folder: `${m?.moved?.from ?? "inbox"}`}])
 
-// ── The page ──────────────────────────────────────────────────────────────────────────────
+// ── AI Backlog Reviewer Engine ────────────────────────────────────────────────────────────
+
+fn revCandidates(): json[]
+  if folded == none return []
+  let all = Object.values(folded.msgs ?? {}).filter(m => m != none && m.folder != "trash" && m.folder != "sent" && m.folder != "spam").sort((a, b) => newestFirst(a, b))
+  if revScope == "inbox"
+    return all.filter(m => m.folder == "inbox")
+  if revScope == "gmail"
+    return all.filter(m => `${m.env?.extId ?? ""}` != "")
+  if revScope == "unread"
+    return all.filter(m => m.flags?.read != true)
+  return all
+
+fn revSystemPrompt(): string
+  let existingFolders = Object.values(folded?.folders ?? {}).filter(f => f != none).join(", ")
+  let existingRules = rulesIn(folded).filter(r => r.on != false).map(r => `${r.rule?.name ?? ""}`).filter(n => n != "").join("; ")
+  return [
+    "You are the OS Mail AI Reviewer. You triage a batch of email envelopes according to the user's guidelines and existing folders/rules.",
+    `Existing folders: ${existingFolders}`,
+    existingRules == "" ? "" : `Existing active rules: ${existingRules}`,
+    "",
+    "For each email in the input list, decide ONE action:",
+    "- \"keep\": stays in Inbox (important human mail, direct replies, urgent items)",
+    "- \"archive\": remove from Inbox cleanly (newsletters, promos, FYI noise, already handled)",
+    "- \"move\": move to a specific folder (set `folder` to a concise name like \"Receipts\", \"Updates\", \"Finance\", \"Newsletters\", or an existing folder name)",
+    "",
+    "Optional modifiers on any decision:",
+    "- `label`: optional short label name (or \"\")",
+    "- `star`: true if this clearly needs the user's reply/attention",
+    "- `markRead`: true if it's low-priority automated noise",
+    "- `confidence`: \"high\" | \"medium\" | \"low\"",
+    "- `reason`: concise 5–12 word explanation",
+    "",
+    "Also identify up to 5 recurring senders/patterns in the batch that should become permanent $0 deterministic rules (`suggestedRules`: [{name, sentence}]).",
+    "Return ONLY valid JSON: {\"decisions\": [{\"id\": string, \"action\": \"keep\"|\"archive\"|\"move\", \"folder\": string, \"label\": string, \"star\": boolean, \"markRead\": boolean, \"confidence\": string, \"reason\": string}], \"suggestedRules\": [{\"name\": string, \"sentence\": string}]}."
+  ].filter(l => l != "").join("\n")
+
+action runBacklogReviewer
+  if revRunning return
+  if sharedOpenRouterKey.trim() == ""
+    revError = "Connect your OpenRouter key in ID OS → AI & Keys (shared with Mail) to run the AI Reviewer."
+    return
+  let pool = revCandidates()
+  if pool.length == 0
+    revError = "No messages in that scope to review. Sync your Gmail backlog first."
+    return
+  let target = revLimit <= 0 ? pool : pool.slice(0, revLimit)
+  revRunning = true
+  revStop = false
+  revError = ""
+  revAppliedSaid = ""
+  revQueue = []
+  revSuggestedRules = []
+
+  let model = mailOrModel()
+  let sys = revSystemPrompt()
+  let batchSize = 15
+  let totalBatches = Math.ceil(target.length / batchSize)
+  let accQueue: json[] = []
+  let accSuggestions: json[] = []
+  let seenSugNames: json = {}
+  let bIdx = 0
+
+  while bIdx < totalBatches && !revStop
+    let slice = target.slice(bIdx * batchSize, (bIdx + 1) * batchSize)
+    bIdx += 1
+    revProgress = `Reviewing batch ${bIdx}/${totalBatches} (${accQueue.length}/${target.length} messages) via ${model}…`
+    let items = slice.map(m => ({
+      id: `${m.id}`,
+      from: `${fromName(m)} <${m.env?.from?.addr ?? ""}>`,
+      subject: `${m.env?.subject ?? ""}`.slice(0, 120),
+      snippet: `${m.env?.snippet ?? ""}`.slice(0, 180),
+      folder: `${m.folder ?? "inbox"}`,
+      labels: m.labels ?? [],
+      unread: m.flags?.read != true,
+      list: `${m.env?.list ?? ""}` != ""
+    }))
+    let userMsg = `User triage guidelines:\n${revInstructions.trim()}\n\nMessages to triage (${items.length}):\n${JSON.stringify(items)}`
+    let res = mailCallOpenRouter(sys, userMsg, model, 3500)
+    if !res.ok
+      revError = res.error
+      break
+    let parsed = mailExtractJsonObj(res.text)
+    if parsed == none
+      revError = `Batch ${bIdx} returned unreadable JSON; continuing.`
+      continue
+    let byId: json = {}
+    for m in slice
+      byId[`${m.id}`] = m
+    for d in parsed.decisions ?? []
+      let mid = `${d.id ?? ""}`
+      let m = byId[mid]
+      if m == none continue
+      let act = `${d.action ?? "keep"}`
+      let folder = `${d.folder ?? ""}`.trim()
+      let label = `${d.label ?? ""}`.trim()
+      let star = d.star == true
+      let markRead = d.markRead == true
+      let hasChange = act == "archive" || (act == "move" && folder != "") || label != "" || star || (markRead && m.flags?.read != true)
+      accQueue.push({
+        id: mid,
+        from: fromName(m),
+        addr: `${m.env?.from?.addr ?? ""}`,
+        subject: `${m.env?.subject ?? "(no subject)"}`,
+        snippet: `${m.env?.snippet ?? ""}`,
+        curFolder: `${m.folder ?? "inbox"}`,
+        action: act,
+        folder,
+        label,
+        star,
+        markRead,
+        confidence: `${d.confidence ?? "medium"}`,
+        reason: `${d.reason ?? ""}`,
+        approved: hasChange && `${d.confidence ?? "medium"}` != "low"
+      })
+    for sr in parsed.suggestedRules ?? []
+      let n = `${sr.name ?? ""}`.trim()
+      let sent = `${sr.sentence ?? ""}`.trim()
+      if n != "" && sent != "" && seenSugNames[n.toLowerCase()] != true
+        seenSugNames[n.toLowerCase()] = true
+        accSuggestions.push({name: n, sentence: sent})
+    revQueue = [...accQueue]
+    revSuggestedRules = [...accSuggestions]
+
+  revProgress = ""
+  revRunning = false
+
+action revToggleApprove(id: string)
+  revQueue = revQueue.map(item => `${item.id}` == id ? {...item, approved: item.approved != true} : item)
+
+action revSelectAllChanges(on: bool)
+  revQueue = revQueue.map(item => ({...item, approved: on && (item.action != "keep" || item.star == true || `${item.label ?? ""}` != "" || item.markRead == true)}))
+
+action revApplyApproved
+  let approved = revQueue.filter(it => it.approved == true)
+  if approved.length == 0 return
+  let ops: json[] = []
+  let have: json = {...(folded?.folders ?? {})}
+  let changedCount = 0
+  for it in approved
+    let id = `${it.id}`
+    let act = `${it.action ?? "keep"}`
+    let reason = `${it.reason ?? "AI Reviewer triage"}`
+    if act == "archive"
+      ops.push({op: "msg.move", id, folder: "archive", rule: "ai-reviewer", ruleName: "AI Reviewer", why: reason})
+      changedCount += 1
+    else if act == "move" && `${it.folder ?? ""}` != ""
+      let fname = `${it.folder}`
+      let fid = folderIdOf(fname)
+      if fid != "inbox" && fid != "sent" && fid != "archive" && fid != "spam" && fid != "trash" && have[fid] == none
+        have[fid] = fname
+        ops.push({op: "folder.add", id: fid, name: fname})
+      ops.push({op: "msg.move", id, folder: fid, rule: "ai-reviewer", ruleName: "AI Reviewer", why: reason})
+      changedCount += 1
+    if `${it.label ?? ""}` != ""
+      ops.push({op: "msg.label", id, add: [`${it.label}`], remove: []})
+    if it.star == true || it.markRead == true
+      let fl: json = {op: "msg.flags", id}
+      if it.star == true fl.starred = true
+      if it.markRead == true fl.read = true
+      ops.push(fl)
+      if act == "keep" changedCount += 1
+  let i = 0
+  while i < ops.length
+    writeOps(ops.slice(i, i + 200))
+    i = i + 200
+  revQueue = revQueue.filter(it => it.approved != true)
+  revAppliedSaid = `Applied ${changedCount} AI triage action${changedCount == 1 ? "" : "s"} (every move can be undone in the message header).`
+
+action revPromoteSuggestion(sent: string)
+  sentence = sent
+  rulesTab = "rules"
+  writeRule()
+
+// ── UI ────────────────────────────────────────────────────────────────────────────────────
 
 fn actionWords(a: RuleAction): string = a.action == "move" ? `move to ${a.value}` : (a.action == "label" ? `label ${a.value}` : a.action)
 
+fn revActionBadge(it: json): string
+  if it.action == "archive" return "Archive"
+  if it.action == "move" && `${it.folder ?? ""}` != "" return `Move → ${it.folder}`
+  if it.star == true return "Keep + Star"
+  if `${it.label ?? ""}` != "" return `Label: ${it.label}`
+  return "Keep in Inbox"
+
 component Chip(words: string, drop: () => none)
-  row display=inline-flex gap=4 align-items=center height=28 padding="0 4px 0 10px" border="1px solid" border-color=line border-radius=14 font-size=13 class="chip"
+  row display=inline-flex gap=4 align-items=center height=26 padding="0 4px 0 9px" border="1px solid" border-color=line border-radius=999 font-size=12.5 background=bg class="chip"
     text words
     button type=button aria-label="Remove" press=drop display=flex border=none background=transparent color=dim cursor=pointer padding=3 border-radius=10
       hover color=fg
-      icon "x" size=12
+      icon "x" size=11
 
 component RulesPage
   let tried = tryDraft(draft)
-  column flex=1 min-height=0
-    PaneHead title="Rules" back="/"
-    Page width=680
-      column gap=10
-        text "Say what should happen to which mail." font-size=14 color=dim
-        row gap=8
-          view flex=1
-            OsField value=sentence placeholder="Uber Eats and DoorDash orders go to Food"
-          Button (compiling ? "Writing…" : "Write rule") press=writeRule disabled=(compiling || sentence.trim() == "")
-        row gap=8
-          Button "Build it by hand" press=startByHand variant="ghost" size="sm"
-        text "Only the sentence is sent, to the model that writes rules: no mail." font-size=12.5 color=dim
-        if draft == none && draftProblems.length > 0
-          column gap=4 id="problems"
-            for p in draftProblems key=p
-              text p color=danger font-size=13
-      if draft != none
-        let d = draft ?? blankRule()
-        column gap=14 id="draft"
-          row gap=8 align-items=center
-            text (d.name == "" ? "New rule" : d.name) font-size=15 font-weight=600 flex=1 id="draft-name"
-          column gap=8
-            text "When" font-size=12.5 color=dim
-            if d.when.length == 0
-              text "Nothing yet." font-size=13 color=dim
-            for c in d.when key=`${c.not}${c.any.map(t => t.field + t.match + t.value).join("|")}`
-              let i = d.when.indexOf(c)
-              row gap=6 align-items=center flex-wrap=wrap
-                if i > 0
-                  text "and" font-size=12.5 color=dim
-                Chip words=(`${c.not ? "not " : ""}${c.any.map(t => testWords(t)).join(" or ")}`) drop={dropClause(i)}
-                for t in c.any.filter(t => t.match == "regex" || t.match == "name_regex") key=`${t.value}`
-                  button type=button press={showPattern = showPattern == t.value ? "" : t.value} border=none background=transparent color=dim font=inherit font-size=12 cursor=pointer text-decoration=underline
-                    text "pattern"
-            if showPattern != ""
-              text showPattern font-family=mono() font-size=12.5 padding="6px 10px" background=card border-radius=6 id="pattern"
-          column gap=8
-            text "Do" font-size=12.5 color=dim
-            row gap=6 flex-wrap=wrap
-              if d.do.length == 0
-                text "Nothing yet." font-size=13 color=dim
-              for a in d.do key=`${a.action}${a.value}`
-                let i = d.do.indexOf(a)
-                Chip words=(actionWords(a) + (a.action == "move" && (folded?.folders ?? {})[folderIdOf(a.value)] == none ? " (new folder)" : "")) drop={dropAction(i)}
-          details
-            summary "Add by hand" font-size=13 cursor=pointer color=dim
-            column gap=8 margin-top=10
-              row gap=6 flex-wrap=wrap align-items=center
-                select value=hField font=inherit font-size=13 height=32
-                  for f in ruleFields().filter(f => f != "label" || ruleLabels().length > 0) key=f
-                    option f value=f
-                select value=hMatch font=inherit font-size=13 height=32
-                  for m in matchesOf(hField) key=m
-                    option m value=m
-                if hField == "header"
-                  view width=130
-                    OsField value=hHeader placeholder="Header"
-                view flex=1 min-width=140
-                  OsField value=hValue placeholder="Value"
-              row gap=6
-                Button "And" press={addTest(false, false)} variant="outline" size="xs"
-                Button "Or" press={addTest(true, false)} variant="outline" size="xs" disabled=(d.when.length == 0)
-                Button "And not" press={addTest(false, true)} variant="outline" size="xs"
-              row gap=6 flex-wrap=wrap align-items=center
-                select value=hAction font=inherit font-size=13 height=32
-                  for a in ruleActions() key=a
-                    option a value=a
-                if hAction == "move" || hAction == "label"
-                  view flex=1 min-width=140
-                    OsField value=hActionValue placeholder=(hAction == "move" ? "Folder" : "Label")
-                Button "Add action" press=addAction variant="outline" size="xs"
-          if draftProblems.length > 0
-            column gap=4 id="problems"
-              for p in draftProblems key=p
-                text p color=danger font-size=13
-          column gap=6
-            text `Matches ${tried.hits.length} message${tried.hits.length == 1 ? "" : "s"} here${tried.near.length > 0 ? `, nearly ${tried.near.length} more` : ""}` font-size=13 font-weight=500 id="tried"
-            for m in tried.hits.slice(0, 8) key=m.id
-              text `${fromName(m)} · ${m.env?.subject ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis class="tried-hit"
-            for m in tried.near.slice(0, 3) key=m.id
-              text `nearly: ${fromName(m)} · ${m.env?.subject ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
-          if draftId == "" || sentence != ""
+  let cands = revCandidates()
+  let approvedCnt = revQueue.filter(it => it.approved == true).length
+  column flex=1 min-height=0 background=bg color=fg
+    PaneHead title="Rules & AI Reviewer" back="/"
+      row gap=6 align-items=center
+        Button "AI Reviewer" press={rulesTab = "reviewer"} variant=(rulesTab == "reviewer" ? "default" : "ghost") size="xs"
+        Button `Rules (${rulesIn(folded).length})` press={rulesTab = "rules"} variant=(rulesTab == "rules" ? "default" : "ghost") size="xs"
+        Button (mailOrModel().split("/").at(-1) ?? "Model") press={mailOrExplorerOpen = true} variant="outline" size="xs"
+    Page width=780
+      if sharedOpenRouterKey.trim() == ""
+        row gap=10 align-items=center padding="12px 14px" border="1px solid" border-color=line border-radius=10 background=card
+          icon "info" size=15 color=warn
+          column flex=1 gap=2
+            text "Connect OpenRouter in ID OS to power the AI Reviewer & natural-language rule writer." font-size=13 font-weight=500
+            text "Open id.os.software/integrations, paste your OpenRouter key, and enable 'mail' in Shared with." font-size=12 color=dim
+          link "Open ID OS Keys" href=`${idOrigin()}/integrations` target="_blank" font-size=12.5 font-weight=500 color=fg text-decoration=underline
+
+      if rulesTab == "reviewer"
+        column gap=18
+          column gap=12 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+            row align-items=center justify-content=space-between flex-wrap=wrap gap=8
+              column gap=2
+                text "AI Backlog Reviewer" font-size=15 font-weight=600
+                text "Scans your Inbox or imported Gmail backlog in batches of 15 envelopes, proposes triage actions, and extracts $0 permanent rules." font-size=12.5 color=dim
+              Button "Save guidelines" press=revSaveGuidelines variant="outline" size="xs"
+            textarea value=revInstructions rows=4 placeholder="Describe how your mail should be triaged…" padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font=inherit font-size=13 line-height=1.5 resize=vertical outline=none
+            row gap=10 align-items=center flex-wrap=wrap
+              row gap=4 align-items=center
+                text "Scope:" font-size=12.5 color=dim
+                select value=revScope height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
+                  option `Inbox (${inFolder(folded, "inbox").length})` value="inbox"
+                  option "Imported Gmail / IMAP" value="gmail"
+                  option "Unread mail" value="unread"
+                  option "All non-trash mail" value="all"
+              row gap=4 align-items=center
+                text "Batch:" font-size=12.5 color=dim
+                select value=`${revLimit}` change={revLimit = Number(it)} height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
+                  option "25 messages" value="25"
+                  option "50 messages" value="50"
+                  option "100 messages" value="100"
+                  option `All (${cands.length})` value="0"
+              view flex=1
+              if revRunning
+                Button "Stop" press={revStop = true} variant="outline" size="sm"
+              else
+                Button `Run AI Reviewer (${Math.min(revLimit == 0 ? cands.length : revLimit, cands.length)})` press=runBacklogReviewer size="sm" disabled=(cands.length == 0)
+            if revProgress != ""
+              row gap=8 align-items=center font-size=12.5 color=dim
+                view width=8 height=8 border-radius=50% background=ok animation="pulse 1.4s ease-in-out infinite"
+                text revProgress
+            if revError != ""
+              text revError color=danger font-size=12.5
+            if revAppliedSaid != ""
+              text revAppliedSaid color=ok font-size=12.5
+
+          // Suggested permanent $0 rules spotted in the backlog
+          if revSuggestedRules.length > 0
+            column gap=8 padding="14px 16px" border="1px solid" border-color=line border-radius=10 background=card
+              text "Suggested permanent rules (run locally at $0 cost)" font-size=13 font-weight=600
+              for sr in revSuggestedRules key=sr.name
+                row gap=10 align-items=center padding="8px 0" border-top="1px solid" border-color=line
+                  column flex=1 min-width=0 gap=1
+                    text `${sr.name}` font-size=13 font-weight=500
+                    text `${sr.sentence}` font-size=12 color=dim
+                  Button "Create rule" press={revPromoteSuggestion(`${sr.sentence}`)} variant="outline" size="xs"
+
+          // Review Queue
+          if revQueue.length > 0
+            column gap=10
+              row align-items=center justify-content=space-between flex-wrap=wrap gap=8
+                text `Review queue (${revQueue.length} triaged · ${approvedCnt} approved)` font-size=14 font-weight=600
+                row gap=6
+                  Button "Select all changes" press={revSelectAllChanges(true)} variant="ghost" size="xs"
+                  Button "Clear" press={revSelectAllChanges(false)} variant="ghost" size="xs"
+                  Button `Apply approved (${approvedCnt})` press=revApplyApproved size="sm" disabled=(approvedCnt == 0)
+              column border="1px solid" border-color=line border-radius=10 overflow=hidden background=card
+                for it in revQueue key=it.id
+                  row gap=10 align-items=flex-start padding="10px 14px" border-bottom="1px solid" border-color=line cursor=pointer press={revToggleApprove(`${it.id}`)}
+                    hover background=bg
+                    view width=16 height=16 margin-top=2 border-radius=4 border="1px solid" border-color=(it.approved == true ? "fg" : "line") background=(it.approved == true ? "fg" : "transparent") display=flex align-items=center justify-content=center flex-shrink=0
+                      if it.approved == true
+                        icon "check" size=11 color=bg
+                    column flex=1 min-width=0 gap=2
+                      row gap=8 align-items=center flex-wrap=wrap
+                        text `${it.from}` font-size=13 font-weight=600
+                        text `${it.subject}` font-size=13 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                        text revActionBadge(it) font-size=11.5 font-weight=500 padding="2px 8px" border-radius=999 border="1px solid" border-color=line background=bg color=(it.action == "keep" ? "dim" : "fg")
+                      text `${it.reason}` font-size=12 color=dim
+
+      else
+        // Deterministic Rules tab
+        column gap=16
+          column gap=10 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+            text "Write a permanent $0 rule" font-size=15 font-weight=600
+            text "Describe what should happen to matching mail. Runs locally on every incoming & imported message." font-size=13 color=dim
             row gap=8
               view flex=1
-                OsField value=remark placeholder="What's wrong with it? (e.g. it also caught the promo mails)"
-              Button "Fix" press=writeRule variant="outline" disabled=(compiling || remark.trim() == "")
-          row gap=8
-            Button "Save rule" press=saveRule disabled=(ruleProblems(d).length > 0)
-            Button "Cancel" press={draft = none; draftId = ""; draftProblems = []} variant="ghost"
-      column gap=4
-        text "Your rules" font-size=14 font-weight=600
-        text "They run in this order on new mail in the inbox, on your devices. The first that moves a message wins." font-size=13 color=dim
-        if appliedSaid != ""
-          text appliedSaid font-size=13 id="applied"
-        column margin-top=8 border-top="1px solid" border-color=line
-          if rulesIn(folded).length == 0
-            text "None yet." font-size=13.5 color=dim padding="12px 0"
-          for stored in rulesIn(folded) key=stored.id
-            let r = ruleOfStored(stored)
-            let ch = ruleChips(r)
-            row gap=10 align-items=center padding="12px 0" border-bottom="1px solid" border-color=line class="rule"
-              column flex=1 min-width=0 gap=2
-                text r.name font-size=14 font-weight=500 color=(stored.on == false ? "dim" : "fg")
-                text `${ch.when.join(" and ")} → ${r.do.map(a => actionWords(a)).join(", ")}` font-size=12.5 color=dim
-              Button "Apply to mail here" press={applyRule(`${stored.id}`)} variant="outline" size="xs"
-              Button (stored.on == false ? "Turn on" : "Turn off") press={switchRule(`${stored.id}`)} variant="ghost" size="xs"
-              Button "Edit" press={editRule(`${stored.id}`)} variant="ghost" size="xs"
-              IconBtn glyph="trash-2" label="Delete rule" press={deleteRule(`${stored.id}`)}
+                OsField value=sentence placeholder="Uber Eats and DoorDash orders go to Food"
+              Button (compiling ? "Writing…" : "Write rule") press=writeRule disabled=(compiling || sentence.trim() == "")
+            row gap=8
+              Button "Build it by hand" press=startByHand variant="ghost" size="sm"
+            text "Only the rule sentence is sent to your OpenRouter model — never your mail." font-size=12 color=dim
+            if draft == none && draftProblems.length > 0
+              column gap=4 id="problems"
+                for p in draftProblems key=p
+                  text p color=danger font-size=13
+          if draft != none
+            let d = draft ?? blankRule()
+            column gap=14 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card id="draft"
+              row gap=8 align-items=center
+                text (d.name == "" ? "New rule" : d.name) font-size=15 font-weight=600 flex=1 id="draft-name"
+              column gap=8
+                text "When" font-size=12.5 color=dim
+                if d.when.length == 0
+                  text "Nothing yet." font-size=13 color=dim
+                for c in d.when key=`${c.not}${c.any.map(t => t.field + t.match + t.value).join("|")}`
+                  let i = d.when.indexOf(c)
+                  row gap=6 align-items=center flex-wrap=wrap
+                    if i > 0
+                      text "and" font-size=12.5 color=dim
+                    Chip words=(`${c.not ? "not " : ""}${c.any.map(t => testWords(t)).join(" or ")}`) drop={dropClause(i)}
+                    for t in c.any.filter(t => t.match == "regex" || t.match == "name_regex") key=`${t.value}`
+                      button type=button press={showPattern = showPattern == t.value ? "" : t.value} border=none background=transparent color=dim font=inherit font-size=12 cursor=pointer text-decoration=underline
+                        text "pattern"
+                if showPattern != ""
+                  text showPattern font-family=mono() font-size=12.5 padding="6px 10px" background=bg border-radius=6 id="pattern"
+              column gap=8
+                text "Do" font-size=12.5 color=dim
+                row gap=6 flex-wrap=wrap
+                  if d.do.length == 0
+                    text "Nothing yet." font-size=13 color=dim
+                  for a in d.do key=`${a.action}${a.value}`
+                    let i = d.do.indexOf(a)
+                    Chip words=(actionWords(a) + (a.action == "move" && (folded?.folders ?? {})[folderIdOf(a.value)] == none ? " (new folder)" : "")) drop={dropAction(i)}
+              details
+                summary "Add conditions or actions by hand" font-size=13 cursor=pointer color=dim
+                column gap=8 margin-top=10
+                  row gap=6 flex-wrap=wrap align-items=center
+                    select value=hField font=inherit font-size=13 height=32
+                      for f in ruleFields().filter(f => f != "label" || ruleLabels().length > 0) key=f
+                        option f value=f
+                    select value=hMatch font=inherit font-size=13 height=32
+                      for m in matchesOf(hField) key=m
+                        option m value=m
+                    if hField == "header"
+                      view width=130
+                        OsField value=hHeader placeholder="Header"
+                    view flex=1 min-width=140
+                      OsField value=hValue placeholder="Value"
+                  row gap=6
+                    Button "And" press={addTest(false, false)} variant="outline" size="xs"
+                    Button "Or" press={addTest(true, false)} variant="outline" size="xs" disabled=(d.when.length == 0)
+                    Button "And not" press={addTest(false, true)} variant="outline" size="xs"
+                  row gap=6 flex-wrap=wrap align-items=center
+                    select value=hAction font=inherit font-size=13 height=32
+                      for a in ruleActions() key=a
+                        option a value=a
+                    if hAction == "move" || hAction == "label"
+                      view flex=1 min-width=140
+                        OsField value=hActionValue placeholder=(hAction == "move" ? "Folder" : "Label")
+                    Button "Add action" press=addAction variant="outline" size="xs"
+              if draftProblems.length > 0
+                column gap=4 id="problems"
+                  for p in draftProblems key=p
+                    text p color=danger font-size=13
+              column gap=6
+                text `Matches ${tried.hits.length} message${tried.hits.length == 1 ? "" : "s"} here${tried.near.length > 0 ? `, nearly ${tried.near.length} more` : ""}` font-size=13 font-weight=500 id="tried"
+                for m in tried.hits.slice(0, 8) key=m.id
+                  text `${fromName(m)} · ${m.env?.subject ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis class="tried-hit"
+                for m in tried.near.slice(0, 3) key=m.id
+                  text `nearly: ${fromName(m)} · ${m.env?.subject ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+              if draftId == "" || sentence != ""
+                row gap=8
+                  view flex=1
+                    OsField value=remark placeholder="What's wrong with it? (e.g. it also caught the promo mails)"
+                  Button "Fix" press=writeRule variant="outline" disabled=(compiling || remark.trim() == "")
+              row gap=8
+                Button "Save rule" press=saveRule disabled=(ruleProblems(d).length > 0)
+                Button "Cancel" press={draft = none; draftId = ""; draftProblems = []} variant="ghost"
+          column gap=8
+            row align-items=center justify-content=space-between
+              column gap=2
+                text "Your rules" font-size=14 font-weight=600
+                text "Run in order on new & imported inbox mail. First move wins." font-size=12.5 color=dim
+              if rulesIn(folded).length > 0
+                Button "Run all rules on Inbox" press=applyAllRulesToBacklog variant="outline" size="xs"
+            if appliedSaid != ""
+              text appliedSaid font-size=13 color=ok id="applied"
+            column border="1px solid" border-color=line border-radius=10 overflow=hidden background=card
+              if rulesIn(folded).length == 0
+                text "No rules yet. Write one above or run the AI Reviewer to extract recurring rules automatically." font-size=13 color=dim padding="18px 16px"
+              for stored in rulesIn(folded) key=stored.id
+                let r = ruleOfStored(stored)
+                let ch = ruleChips(r)
+                row gap=10 align-items=center padding="12px 14px" border-bottom="1px solid" border-color=line class="rule"
+                  column flex=1 min-width=0 gap=2
+                    text r.name font-size=13.5 font-weight=500 color=(stored.on == false ? "dim" : "fg")
+                    text `${ch.when.join(" and ")} → ${r.do.map(a => actionWords(a)).join(", ")}` font-size=12 color=dim
+                  Button "Run on Inbox" press={applyRule(`${stored.id}`)} variant="outline" size="xs"
+                  Button (stored.on == false ? "Enable" : "Pause") press={switchRule(`${stored.id}`)} variant="ghost" size="xs"
+                  Button "Edit" press={editRule(`${stored.id}`)} variant="ghost" size="xs"
+                  IconBtn glyph="trash-2" label="Delete rule" press={deleteRule(`${stored.id}`)}
+  OpenRouterExplorer open=mailOrExplorerOpen apiBase="https://openrouter.ai/api/v1" aaUrl="" value=mailOrModel() config=sharedOrConfig title="Choose AI Reviewer Model" select=revPickModel saveConfig={mailOrExplorerOpen = false}

@@ -7,6 +7,7 @@ data idOrigins: json from "./id-origins.json"
 
 // Where the identity app is: compiled in; the development one only while this page is on localhost.
 fn idOrigin(): string = route.url.startsWith("http://localhost:") ? `${idOrigins.development}` : `${idOrigins.production}`
+fn appName(): string = "mail"
 
 state mAccount = ""
 // The open mailbox's address (today the personal one's), its id, and its key MBK.
@@ -24,36 +25,61 @@ state mSaid = ""
 
 fn mailSignedIn(): bool = mAk != none
 
-// To the identity app, with a one-time key pair; its private half kept in IndexedDB for the round
-// trip and deleted on the way back. An installed app's window may stay where it is while the
-// identity app opens in the system's browser (PROTOCOL §4.4 step 5): it then waits, five minutes
-// at most, for the answer relayed by its state, or for a session the browser's own window of this
-// origin kept where the two share storage.
+// New-tab approval handoff state for desktop PWAs & browser tabs.
 state mWaiting = false
+state mAuthUrl = ""
+state mPreparedState = ""
+state mPreparedUrl = ""
+
+action prepareMailGrant
+  let pair = crypto.x25519.keyPair()?
+  let st = b32(crypto.randomBytes(16))
+  // (Kept in the clear for the round trip on purpose, and deleted on arrival: said so to H460.)
+  db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state: st}))?
+  mPreparedState = st
+  mPreparedUrl = `${idOrigin()}/approve#${osidGrantRequest("mail", pair.public, st)?}`
 
 action signInWithOs
-  let pair = crypto.x25519.keyPair()?
-  let state = b32(crypto.randomBytes(16))
-  // (Kept in the clear for the round trip on purpose, and deleted on arrival: said so to H460.)
-  db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state}))?
-  go(`${idOrigin()}/#${osidGrantRequest("mail", pair.public, state)?}`)
-  time.sleep(1500)
+  let st = mPreparedState
+  let url = mPreparedUrl
+  if st == "" || url == ""
+    let pair = crypto.x25519.keyPair()?
+    st = b32(crypto.randomBytes(16))
+    db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state: st}))?
+    url = `${idOrigin()}/approve#${osidGrantRequest("mail", pair.public, st)?}`
+  mPreparedState = ""
+  mPreparedUrl = ""
+  mAuthUrl = url
+  mSaid = ""
+  let opened = screen.open(url)
   mWaiting = true
-  for i in Array.from({length: 150}, (_, k) => k)
+  if !opened
+    mSaid = "Popup was blocked by the browser. Click 'Open OS ID' below to approve sign-in."
+  for i in Array.from({length: 300}, (_, k) => k)
     if mailSignedIn() || !mWaiting
       mWaiting = false
+      mAuthUrl = ""
       return
-    let answer = relayTake(state) else ""
+    let answer = relayTake(st) else ""
     if answer != ""
       mWaiting = false
+      mAuthUrl = ""
       takeAnswer(answer)
       return
     if keepOpen("mail") != none
       mWaiting = false
+      mAuthUrl = ""
       openKeptMail()
       return
-    time.sleep(2000)
+    time.sleep(1000)
   mWaiting = false
+  mAuthUrl = ""
+
+action cancelMailSignIn
+  mWaiting = false
+  mAuthUrl = ""
+  mSaid = ""
+  prepareMailGrant()
 
 // Back from the identity app: the answer taken out of the address before anything else.
 task arriveFromId
@@ -91,6 +117,7 @@ action takeAnswer(f: string)
     return
   openRing(ring, r?.account ?? "", ak)
   keepMail()
+  loadSharedSecrets(ak, r?.account ?? "")
   startMailbox()
 
 // The mail keyring (PROTOCOL §7.2): the account's own mail keys, then its mailboxes' rings. The
@@ -125,6 +152,7 @@ action openKeptMail
   openRing(s.ring, k?.account ?? "", unb64u(`${s.ak}`)?)
   loadMailboxCache()
   ensureSession()
+  loadSharedSecrets(unb64u(`${s.ak}`)?, k?.account ?? "")
   syncJournal()
   takeArrivals()
 
@@ -148,6 +176,7 @@ watch net.online
 // so one passkey touch opens it again.
 action lockMail
   keepDrop("mail")
+  clearSharedSecrets()
   mAk = none
   mX = none
   mKem = none

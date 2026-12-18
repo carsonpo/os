@@ -10,9 +10,53 @@ fn kitSignInAt(): string = "https://id.os.software/signin"
 fn kitQrText(address: string, phrase: string): string = `OSID1 ${address} ${phrase}`
 
 fn kitRead(text: string): json
-  let p = text.trim().split(" ")
-  if p.length != 14 || p[0] != "OSID1" return none
-  return {address: p[1], key: p.slice(2).join(" ")}
+  let norm = text.replaceAll("\n", " ").replaceAll("\r", " ").replaceAll("\t", " ").trim()
+  let p = norm.split(" ").filter(x => x != "")
+  if p.length >= 14 && p[0] == "OSID1"
+    let addr = p[1]
+    let phrase = phraseWords(p.slice(2).join(" ")).join(" ")
+    if (osidPhraseProblem(phrase) else "bad") == ""
+      return {address: addr, key: phrase}
+  return none
+
+// Extracts the address and 12-word BIP39 seed phrase from the text of an OS Emergency Kit PDF
+// (or plain-text copy of one), ignoring the "1." .. "12." word numbers.
+fn kitReadText(text: string): json
+  let qr = kitRead(text)
+  if qr != none return qr
+  let flat = text.replaceAll("\r", "\n")
+  let tokens = flat.replaceAll("\n", " ").replaceAll("\t", " ").split(" ").map(t => t.trim()).filter(t => t != "")
+  let addr = tokens.find(t => t.includes("@") && t.includes(".") && !t.startsWith("http")) ?? ""
+  // Pull numbered words ("1." .. "12.") in order if present.
+  let numbered: string[] = []
+  let idx = 0
+  while idx < tokens.length
+    let t = tokens[idx]
+    let numStr = t.endsWith(".") || t.endsWith(")") || t.endsWith(":") ? t.slice(0, -1) : ""
+    if numStr != "" && onlyOf(numStr, "0123456789")
+      let n = Number(numStr)
+      if n >= 1 && n <= 12 && idx + 1 < tokens.length
+        let w = tokens[idx + 1].toLowerCase().replaceAll(",", "").replaceAll(".", "")
+        if bip39Words().includes(w)
+          numbered.push(w)
+          idx += 2
+          continue
+    idx += 1
+  if numbered.length == 12
+    let p = numbered.join(" ")
+    if (osidPhraseProblem(p) else "bad") == ""
+      return {address: addr, key: p}
+  // Fallback: scan for any contiguous 12-word valid BIP39 phrase in the document text.
+  let words = phraseWords(flat)
+  let start = 0
+  while start + 12 <= words.length
+    let slice = words.slice(start, start + 12)
+    if slice.every(w => bip39Words().includes(w))
+      let cand = slice.join(" ")
+      if (osidPhraseProblem(cand) else "bad") == ""
+        return {address: addr, key: cand}
+    start += 1
+  return none
 
 fn kitPdf(address: string, key: bytes): bytes
   let grid = qrGrid(kitQrText(address, osidPhraseShown(key)?))?
@@ -66,13 +110,31 @@ action saveKit
   if idAddress == "" fail("Make the account first.")?
   fs.save(kitPdf(idAddress, suKey)?, "OS Emergency Kit.pdf")?
 
-// Reads a kit's QR code from a photo or a picture of it, and fills in the sign-in screen.
+// Loads an Emergency Kit from its PDF, a photo/screenshot of its QR code, or a text file,
+// and fills in the sign-in address and 12-word seed phrase.
 action scanKit
-  let f = fs.pick("image/*", {camera: "back"})?
+  let f = fs.pick(".pdf,application/pdf,image/*,.txt,text/plain", {camera: "back"})?
   if f == none return
-  let picture = img.decode(f.data, {fit: 1600})?
-  let codes = scan.read(picture)?
-  let found = codes.map(c => kitRead(c.text)).find(k => k != none)
-  if found == none fail("No Emergency Kit code was found in that picture.")?
-  siAddress = `${found.address}`
+  let lower = `${f.name ?? ""}`.toLowerCase()
+  let isPdf = lower.endsWith(".pdf") || (f.data.length >= 4 && f.data.slice(0, 4).text() == "%PDF")
+  let isText = lower.endsWith(".txt")
+  let found: json = none
+  if isPdf
+    let pages = pdf.read(f.data) else err => none
+    if pages != none
+      found = kitReadText((pages ?? []).join("\n"))
+  else if isText
+    found = kitReadText(f.data.text())
+  else
+    let picture = img.decode(f.data, {fit: 1600}) else err => none
+    if picture != none
+      let codes = scan.read(picture) else err => []
+      for c in codes
+        let k = kitRead(c.text)
+        if k != none
+          found = k
+          break
+  if found == none fail("Couldn't find a valid OS Emergency Kit address and 12-word seed phrase in that file.")?
+  if `${found.address ?? ""}` != ""
+    siAddress = `${found.address}`
   siKey = `${found.key}`

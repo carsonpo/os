@@ -172,6 +172,7 @@ component Door
           text "Remote coding agents" font-size=20 font-weight=600
           text "Multi-folder workspaces, OptChat v3 memory, and end-to-end encrypted daemons powered by your OSID and global OpenRouter keys." font-size=14 color=dim line-height=1.5
         Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      AppWaitingNotice
       text `${kSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13 color=danger
 
 // ---- Main Workspace ----

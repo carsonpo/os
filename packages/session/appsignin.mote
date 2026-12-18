@@ -42,8 +42,11 @@ state appArrived: AppOpened? = none
 state appDevice: AppDevice? = none
 state appDeviceRead = false
 state appSaid = ""
-// This window sent the person to the identity app and is still here: it waits for the answer.
+// This window opened id.os.software/approve in a new tab and is waiting for the sealed answer.
 state appWaiting = false
+state appAuthUrl = ""
+state appPreparedState = ""
+state appPreparedUrl = ""
 // Server session health: "ok" | "reauth" | "offline" | "expired".
 state appSessionStatus = "ok"
 state appSessionChecking = false
@@ -96,6 +99,8 @@ task appReadDevice
   appDevice = db.get(appDeviceKey()) else none
   if appArrived == none
     appOpenKept()
+  if appArrived == none
+    appPrepareGrant()
   appDeviceRead = true
 
 action appOpenKept
@@ -112,34 +117,75 @@ action appLocked
   keepDrop(appName())
   appArrived = none
 
-// To the identity app, with a one-time key pair; its private half kept for the round trip.
-// In a tab this window leaves, and the answer comes back to it. An installed app's window may
-// stay where it is while the identity app opens in the system's browser (PROTOCOL §4.4 step 5):
-// it then waits, for five minutes at most, for the answer to be relayed to it by its state, or
-// for a session kept by the browser's own window of this origin where the two share storage.
-action appSignInWithOs
+// Pre-generates the ephemeral X25519 keypair + state before the user clicks "Sign in with OS" so
+// `screen.open(url)` can fire synchronously on the first line of the click handler (never blocked
+// by Safari/Chrome popup blockers or desktop PWA gesture expiry).
+action appPrepareGrant
   let pair = crypto.x25519.keyPair()?
-  let state = b32(crypto.randomBytes(16))
+  let st = b32(crypto.randomBytes(16))
   // (Kept in the clear for the round trip on purpose, and deleted on arrival: said so to H460.)
-  db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state}))?
-  go(`${appIdOrigin()}/#${osidGrantRequest(appName(), pair.public, state)?}`)
-  time.sleep(1500)
+  db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state: st}))?
+  appPreparedState = st
+  appPreparedUrl = `${appIdOrigin()}/approve#${osidGrantRequest(appName(), pair.public, st)?}`
+
+// Opens id.os.software/approve in a new tab so desktop PWAs and browser tabs stay put while the
+// user clicks Approve; once approved, the approval tab closes and this window unlocks in place.
+action appSignInWithOs
+  let st = appPreparedState
+  let url = appPreparedUrl
+  if st == "" || url == ""
+    let pair = crypto.x25519.keyPair()?
+    st = b32(crypto.randomBytes(16))
+    db.set("grant", crypto.reveal({sk: pair.private.base64url(), pk: pair.public.base64url(), state: st}))?
+    url = `${appIdOrigin()}/approve#${osidGrantRequest(appName(), pair.public, st)?}`
+  appPreparedState = ""
+  appPreparedUrl = ""
+  appAuthUrl = url
+  appSaid = ""
+  let opened = screen.open(url)
   appWaiting = true
-  for i in Array.from({length: 150}, (_, k) => k)
+  if !opened
+    appSaid = "Popup was blocked by the browser. Click 'Open OS ID' below to approve sign-in."
+  for i in Array.from({length: 300}, (_, k) => k)
     if appArrived != none || !appWaiting
       appWaiting = false
+      appAuthUrl = ""
       return
-    let answer = relayTake(state) else ""
+    let answer = relayTake(st) else ""
     if answer != ""
       appWaiting = false
+      appAuthUrl = ""
       appArrive(answer)
       return
     if keepOpen(appName()) != none
       appWaiting = false
+      appAuthUrl = ""
       appOpenKept()
       return
-    time.sleep(2000)
+    time.sleep(1000)
   appWaiting = false
+  appAuthUrl = ""
+
+action appCancelSignIn
+  appWaiting = false
+  appAuthUrl = ""
+  appSaid = ""
+  appPrepareGrant()
+
+// Crisp waiting card shown in the original PWA/tab while id.os.software/approve is open in another tab.
+component AppWaitingNotice
+  if appWaiting
+    column gap=10 padding="14px 16px" border="1px solid" border-color=line border-radius=10 background=card
+      row gap=8 align-items=center
+        view width=8 height=8 border-radius=50% background=ok animation="pulse 1.5s ease-in-out infinite" flex-shrink=0
+        text "Waiting for approval in OS ID…" font-size=13.5 font-weight=500 flex=1
+      text "Approve sign-in in the new OS ID tab — it will close automatically and this window will unlock." font-size=12.5 color=dim line-height=1.45
+      row gap=10 align-items=center flex-wrap=wrap
+        if appAuthUrl != ""
+          link "Open OS ID tab" href=appAuthUrl target="_blank" font-size=12.5 font-weight=500 color=fg text-decoration=underline
+        button type=button press=appCancelSignIn border=none background=transparent color=dim font=inherit font-size=12.5 cursor=pointer padding=0
+          hover color=fg
+          text "Cancel"
 
 // Back from the identity app: the answer out of the address first, opened, the token redeemed.
 action appArrive(f: string)

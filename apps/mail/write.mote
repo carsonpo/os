@@ -10,6 +10,8 @@ fn operatorKey(): bytes = unb64u(route.url.startsWith("http://localhost:") ? `${
 
 state composing = false
 state composeVisible = false
+// "" means send from the native @os.email mailbox; otherwise the external IMAP/SMTP account id.
+state cFromAccId = ""
 state cTo = ""
 state cSubject = ""
 state cDoc: json = richtext.from("")
@@ -38,6 +40,7 @@ fn typeOfName(name: string): string
 fn mailDomainOf(a: string): string = a.slice(a.lastIndexOf("@") + 1)
 
 action openCompose
+  cFromAccId = ""
   cTo = ""
   cSubject = ""
   cDoc = richtext.from("")
@@ -62,6 +65,9 @@ action reply(id: string)
   let m = msgOf(id)
   if m == none return
   openCompose()
+  let extId = `${m.env?.extId ?? ""}`
+  if extId != "" && extAccountById(extId) != none
+    cFromAccId = extId
   cTo = `${m.env?.from?.addr ?? ""}`
   let s = `${m.env?.subject ?? ""}`
   cSubject = s.toLowerCase().startsWith("re:") ? s : `Re: ${s}`
@@ -156,32 +162,43 @@ action send
   if k.bad.length > 0 fail(`${k.bad.join(", ")} can't be sent to: not an address, or no such OS account.`)?
   if k.os.length + k.outside.length == 0 fail("Who is it to?")?
   if mSign == none || mX == none || mKem == none fail("Sign in again first.")?
+  let extAcc = cFromAccId != "" ? extAccountById(cFromAccId) : none
   cSending = true
-  let composed: Composed = {from: mAddress, fromName: "", to: [...k.os, ...k.outside], cc: [], subject: cSubject, text: richtext.text(cDoc), html: richtext.html(cDoc), msgid: `${b32(crypto.randomBytes(12))}@${mailDomainOf(mAddress)}`, inReplyTo: cInReplyTo, refs: cRefs, date: now(), files: cFiles}
+  let fromAddr = extAcc != none ? `${extAcc.email}` : mAddress
+  let composed: Composed = {from: fromAddr, fromName: "", to: [...k.os, ...k.outside], cc: [], subject: cSubject, text: richtext.text(cDoc), html: richtext.html(cDoc), msgid: `${b32(crypto.randomBytes(12))}@${mailDomainOf(fromAddr)}`, inReplyTo: cInReplyTo, refs: cRefs, date: now(), files: cFiles}
   let raw = mimeOf(composed)
   // The sender's own copy first, sealed to their own keys.
   let myX = crypto.x25519.keyPair(mX ?? bytes.new(32))?.public
   let myEk = crypto.mlkem768.keyPair(mKem ?? bytes.new(64))?.encaps
-  let own = sealFor(myX, myEk, composed, raw, k.outside.length == 0)?
+  let own = sealFor(myX, myEk, composed, raw, extAcc == none && k.outside.length == 0)?
   keepOwn(mMailbox, own.envId, own.env, own.msgId, own.msg)?
-  let record = osRecordWire(osRecordMake(mSign ?? bytes.new(32), "send", {v: 1, account: mAccount, mailbox: mMailbox, object: own.msgId, rcpt: [...k.os, ...k.outside], at: now()})?)
-  if k.os.length > 0
-    let deliveries: Delivery[] = []
-    for a in k.os
-      let ks = cKeys[a]
-      let d = sealFor(unb64u(`${ks.x}`)?, unb64u(`${ks.ek}`)?, composed, raw, true)?
-      deliveries.push({address: a, mailbox: `${ks.mailbox}`, account: `${ks.account}`, envId: d.envId, env: d.env, msgId: d.msgId, msg: d.msg, size: d.size})
-    sendSealed(record, mMailbox, deliveries)?
-  if k.outside.length > 0
-    let said = sendOutside(record, mMailbox, {from: mAddress, to: k.outside, subject: cSubject, text: composed.text, html: composed.html, inReplyTo: cInReplyTo, key: composed.msgid, files: cFiles.map(f => ({name: f.name, type: f.type, data: f.data}))}) else err => `!${err}`
-    if said.startsWith("!")
+  if extAcc != none
+    // Send directly over the user's connected Gmail / external SMTP server over TLS.
+    let smtpErr = smtpSendExternal({host: `${extAcc.smtpHost}`, port: Number(extAcc.smtpPort ?? 465), email: `${extAcc.email}`, password: `${extAcc.password}`}, {from: fromAddr, to: [...k.os, ...k.outside], cc: [], raw}) else err => `!${err.words}`
+    if smtpErr.startsWith("!")
       cSending = false
-      cSaid = said.slice(1)
+      cSaid = smtpErr.slice(1)
       return
+  else
+    let record = osRecordWire(osRecordMake(mSign ?? bytes.new(32), "send", {v: 1, account: mAccount, mailbox: mMailbox, object: own.msgId, rcpt: [...k.os, ...k.outside], at: now()})?)
+    if k.os.length > 0
+      let deliveries: Delivery[] = []
+      for a in k.os
+        let ks = cKeys[a]
+        let d = sealFor(unb64u(`${ks.x}`)?, unb64u(`${ks.ek}`)?, composed, raw, true)?
+        deliveries.push({address: a, mailbox: `${ks.mailbox}`, account: `${ks.account}`, envId: d.envId, env: d.env, msgId: d.msgId, msg: d.msg, size: d.size})
+      sendSealed(record, mMailbox, deliveries)?
+    if k.outside.length > 0
+      let said = sendOutside(record, mMailbox, {from: mAddress, to: k.outside, subject: cSubject, text: composed.text, html: composed.html, inReplyTo: cInReplyTo, key: composed.msgid, files: cFiles.map(f => ({name: f.name, type: f.type, data: f.data}))}) else err => `!${err}`
+      if said.startsWith("!")
+        cSending = false
+        cSaid = said.slice(1)
+        return
   // Into Sent, through the journal, with the own copy's keys.
   let envKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "env", own.env)?
   let msgKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "msg", own.msg)?
-  writeOps([{op: "msg.add", id: own.msgId, env: own.envId, envKey: b64uSecret(envKey ?? bytes.new(32)), msgKey: b64uSecret(msgKey ?? bytes.new(32)), size: own.size, folder: "sent", labels: [], rule: "", envelope: own.envelope}])
+  let sentEnv: json = extAcc != none ? {...own.envelope, extId: `${extAcc.id}`, extAccount: `${extAcc.email}`} : own.envelope
+  writeOps([{op: "msg.add", id: own.msgId, env: own.envId, envKey: b64uSecret(envKey ?? bytes.new(32)), msgKey: b64uSecret(msgKey ?? bytes.new(32)), size: own.size, folder: "sent", labels: [], rule: "", envelope: sentEnv}])
   cSending = false
   closeCompose()
 
@@ -205,6 +222,13 @@ component Compose
         row align-items=center gap=4 height=48 flex-shrink=0 padding="0 10px 0 20px" border-bottom="1px solid" border-color=line background=card padding-top="env(safe-area-inset-top)"
           text (cSubject.trim() == "" ? "New message" : cSubject) font-weight=600 font-size=13.5 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
           IconBtn glyph="x" label="Close" press=closeCompose
+        let extList = extAccountsIn(folded)
+        if extList.length > 0
+          ComposeLine label="From"
+            select value=cFromAccId flex=1 border=none background=transparent color=fg font=inherit font-size=13.5 outline=none
+              option `${mAddress} (OS E2EE)` value=""
+              for ea in extList key=ea.id
+                option `${ea.email} (${ea.label ?? "SMTP"})` value=`${ea.id}`
         ComposeLine label="To"
           input value=cTo aria-label="To" id="compose-to" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" spellcheck=false
         ComposeLine label="Subject"

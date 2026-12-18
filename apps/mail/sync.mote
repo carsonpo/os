@@ -7,7 +7,7 @@
 // Arrivals that came while a sync ran: taken as it ends.
 state arrivalsWanted = false
 
-fn journalEmpty(): json = {msgs: {}, folders: {inbox: "Inbox", sent: "Sent", archive: "Archive", spam: "Spam", trash: "Trash"}, rules: {}}
+fn journalEmpty(): json = {msgs: {}, folders: {inbox: "Inbox", sent: "Sent", archive: "Archive", spam: "Spam", trash: "Trash"}, rules: {}, extAccounts: {}, reviewer: {instructions: "", model: "google/gemini-2.5-flash"}}
 
 // The open mailbox's journal (PROTOCOL §7.2): its id from the mailbox's, its key from MBK.
 fn journalId(): bytes = osMailboxJournalId(unb32(mMailbox)?)?
@@ -23,6 +23,8 @@ fn journalFold(state: json, e: OsEntry): json
   let msgs: json = {...state.msgs}
   let folders: json = {...state.folders}
   let rules: json = {...(state.rules ?? {})}
+  let extAccounts: json = {...(state.extAccounts ?? {})}
+  let reviewer: json = {...(state.reviewer ?? {instructions: "", model: "google/gemini-2.5-flash"})}
   for op in e.ops
     let id = `${op.id ?? ""}`
     if op.op == "msg.add"
@@ -54,7 +56,13 @@ fn journalFold(state: json, e: OsEntry): json
       rules[id] = {id, rule: op.rule, order: Number(op.order ?? 0), on: op.on != false}
     else if op.op == "rule.del"
       rules[id] = none
-  return {...state, msgs, folders, rules}
+    else if op.op == "ext.put"
+      extAccounts[id] = op.account
+    else if op.op == "ext.del"
+      extAccounts[id] = none
+    else if op.op == "reviewer.put"
+      reviewer = {instructions: `${op.instructions ?? ""}`, model: `${op.model ?? "google/gemini-2.5-flash"}`}
+  return {...state, msgs, folders, rules, extAccounts, reviewer}
 
 // Newest first: by the date the message gives, then (for the same second) by when it arrived.
 fn newestFirst(a: json, b: json): number = (Number(b.env?.date ?? b.at) - Number(a.env?.date ?? a.at)) || (Number(b.at) - Number(a.at))

@@ -1,0 +1,652 @@
+// Connected external IMAP/SMTP accounts (Gmail, Google Workspace, Fastmail, iCloud, Custom)
+// stored end-to-end encrypted inside the mailbox journal (`ext.put` / `ext.del`).
+//
+// Features:
+// - Zero-knowledge credential storage (app passwords live only in the E2EE journal).
+// - Full Gmail X-GM-LABELS + X-GM-THRID discovery & mapping.
+// - Per-label/folder 3-way policy: Accept (import + keep folder/label), Ignore label (strip noisy
+//   third-party labels such as `[Superhuman]/*`), or Exclude (skip messages in that folder).
+// - Incremental UID sync + chunked backlog import (+50 / +200 / +500) with deduplication.
+
+fn defaultIgnorePatterns(): string[] = ["[Superhuman]", "[Superhuman]/*", "Superhuman", "Superhuman/*", "CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL", "CATEGORY_FORUMS", "CATEGORY_UPDATES", "\\Important", "\\Draft", "\\All", "\\AllMail"]
+
+fn defaultExcludePatterns(): string[] = ["\\Trash", "\\Junk", "\\Spam", "[Gmail]/Trash", "[Gmail]/Spam", "[Gmail]/Drafts", "Trash", "Spam", "Junk", "Deleted Messages", "Drafts"]
+
+fn extAccountsIn(state: json): json[] = state == none ? [] : Object.values(state.extAccounts ?? {}).filter(a => a != none).sort((a, b) => `${a.email ?? ""}`.localeCompare(`${b.email ?? ""}`))
+
+fn extAccountById(id: string): json = folded == none ? none : (folded.extAccounts ?? {})[id]
+
+// Wildcard matcher supporting exact (case-insensitive) and `prefix/*` patterns.
+fn labelMatchesPattern(label: string, pat: string): bool
+  let l = label.trim().toLowerCase()
+  let p = pat.trim().toLowerCase()
+  if l == "" || p == "" return false
+  if l == p return true
+  if p.endsWith("/*")
+    let base = p.slice(0, -2)
+    return l == base || l.startsWith(`${base}/`)
+  if p.endsWith("*")
+    let base = p.slice(0, -1)
+    return l.startsWith(base)
+  return false
+
+fn labelMatchesAny(label: string, patterns: string[]): bool
+  for p in patterns
+    if labelMatchesPattern(label, p) return true
+  return false
+
+// Strip Gmail's `[Gmail]/` prefix or IMAP leading backslash for clean folder/label display.
+fn cleanGmailLabel(raw: string): string
+  let s = raw.trim()
+  if s.startsWith("\\")
+    return s.slice(1)
+  if s.startsWith("[Gmail]/")
+    return s.slice(8)
+  return s
+
+// Determine a folder/label's effective mode for an account: "exclude" | "ignore" | "accept".
+fn folderModeOf(acc: json, name: string): string
+  let excl: string[] = acc?.excludeLabels ?? []
+  let ign: string[] = acc?.ignoreLabels ?? []
+  let accList: string[] = acc?.acceptLabels ?? []
+  if labelMatchesAny(name, excl) return "exclude"
+  if labelMatchesAny(name, ign) return "ignore"
+  if accList.includes(name) return "accept"
+  if acc?.acceptAllOther == false return "ignore"
+  return "accept"
+
+// Build clean snippet text from a parsed message.
+fn extSnippetOf(parsed: json): string
+  let t = `${parsed?.text ?? ""}`.trim()
+  if t == "" && `${parsed?.html ?? ""}` != ""
+    t = `${parsed?.html ?? ""}`.replaceAll("<", " <").replaceAll(">", "> ")
+  let norm = t.replaceAll("\r", " ").replaceAll("\n", " ").replaceAll("\t", " ")
+  while norm.includes("  ")
+    norm = norm.replaceAll("  ", " ")
+  return norm.trim().slice(0, 180)
+
+// Convert an IMAP raw RFC822 message into an OS Mail envelope compatible with reader, search,
+// threading, and rules.
+fn extEnvelopeOf(parsed: json, msgId: string, rawLen: number, accountId: string, accountEmail: string, extKey: string, gmThreadId: string): json
+  let f0 = (parsed?.from ?? [])[0]
+  let fromObj = {name: `${f0?.name ?? ""}`, addr: `${f0?.address ?? ""}`}
+  let toList = (parsed?.to ?? []).map(a => ({name: `${a.name}`, addr: `${a.address}`}))
+  let ccList = (parsed?.cc ?? []).map(a => ({name: `${a.name}`, addr: `${a.address}`}))
+  let attach = (parsed?.parts ?? []).filter(p => !p.container && (p.disposition == "attachment" || (p.name != "" && !`${p.type}`.startsWith("text/")))).map(p => ({name: `${p.name}`, type: `${p.type}`, size: Math.max(0, Number(p.end) - Number(p.start))}))
+  let listId = `${(parsed?.headers ?? []).find(h => `${h.name}`.toLowerCase() == "list-id")?.value ?? ""}`
+  let dkimHeader = `${(parsed?.headers ?? []).find(h => `${h.name}`.toLowerCase() == "authentication-results")?.value ?? ""}`.toLowerCase()
+  let dmarcOk = dkimHeader.includes("dmarc=pass")
+  let dkimOk = dkimHeader.includes("dkim=pass")
+  return {
+    v: 1,
+    id: msgId,
+    date: Number(parsed?.date ?? 0) > 0 ? Number(parsed?.date) : now(),
+    from: fromObj,
+    to: toList,
+    cc: ccList,
+    subject: `${parsed?.subject ?? ""}`,
+    snippet: extSnippetOf(parsed),
+    msgid: `${parsed?.messageId ?? ""}`,
+    inReplyTo: (parsed?.inReplyTo ?? [])[0] ?? "",
+    refs: parsed?.references ?? [],
+    attach,
+    list: listId,
+    size: rawLen,
+    sealed: false,
+    auth: {spf: dkimHeader.includes("spf=pass") ? "pass" : "none", dkim: dkimOk ? "pass" : "none", dmarc: dmarcOk ? "pass" : "none"},
+    spam: 0,
+    extId: accountId,
+    extAccount: accountEmail,
+    extKey,
+    gmThreadId
+  }
+
+// ── UI State for Accounts / Gmail Sync ────────────────────────────────────────────────────
+
+state extEditingId = ""
+state extProvider = "gmail"
+state extLabel = "Gmail"
+state extEmail = ""
+state extPassword = ""
+state extImapHost = "imap.gmail.com"
+state extImapPort = 993
+state extSmtpHost = "smtp.gmail.com"
+state extSmtpPort = 465
+state extSourceMailbox = "[Gmail]/All Mail"
+state extIsGmail = true
+state extDiscovered: ImapFolderInfo[] = []
+state extIgnore: string[] = defaultIgnorePatterns()
+state extExclude: string[] = defaultExcludePatterns()
+state extAccept: string[] = []
+state extAcceptAllOther = true
+state extMapFolders = true
+state extRunRules = true
+state extCustomIgnore = ""
+state extBusy = ""
+state extSaid = ""
+state extOk = ""
+
+// Sync progress state
+state extSyncingId = ""
+state extSyncProgress = ""
+state extSyncStop = false
+state extSyncSummary = ""
+
+action extPickProvider(p: string)
+  extProvider = p
+  if p == "gmail"
+    extLabel = "Gmail"
+    extImapHost = "imap.gmail.com"
+    extImapPort = 993
+    extSmtpHost = "smtp.gmail.com"
+    extSmtpPort = 465
+    extSourceMailbox = "[Gmail]/All Mail"
+    extIsGmail = true
+  else if p == "fastmail"
+    extLabel = "Fastmail"
+    extImapHost = "imap.fastmail.com"
+    extImapPort = 993
+    extSmtpHost = "smtp.fastmail.com"
+    extSmtpPort = 465
+    extSourceMailbox = "INBOX"
+    extIsGmail = false
+  else if p == "icloud"
+    extLabel = "iCloud Mail"
+    extImapHost = "imap.mail.me.com"
+    extImapPort = 993
+    extSmtpHost = "smtp.mail.me.com"
+    extSmtpPort = 587
+    extSourceMailbox = "INBOX"
+    extIsGmail = false
+  else
+    extLabel = "IMAP Mail"
+    extImapHost = ""
+    extImapPort = 993
+    extSmtpHost = ""
+    extSmtpPort = 465
+    extSourceMailbox = "INBOX"
+    extIsGmail = false
+
+action extStartNew
+  extEditingId = ""
+  extPickProvider("gmail")
+  extEmail = ""
+  extPassword = ""
+  extDiscovered = []
+  extIgnore = defaultIgnorePatterns()
+  extExclude = defaultExcludePatterns()
+  extAccept = []
+  extAcceptAllOther = true
+  extMapFolders = true
+  extRunRules = true
+  extSaid = ""
+  extOk = ""
+
+action extEditAccount(id: string)
+  let a = extAccountById(id)
+  if a == none return
+  extEditingId = id
+  extProvider = `${a.provider ?? "gmail"}`
+  extLabel = `${a.label ?? a.email ?? "Gmail"}`
+  extEmail = `${a.email ?? ""}`
+  extPassword = `${a.password ?? ""}`
+  extImapHost = `${a.imapHost ?? "imap.gmail.com"}`
+  extImapPort = Number(a.imapPort ?? 993)
+  extSmtpHost = `${a.smtpHost ?? "smtp.gmail.com"}`
+  extSmtpPort = Number(a.smtpPort ?? 465)
+  extSourceMailbox = `${a.sourceMailbox ?? "INBOX"}`
+  extIsGmail = a.isGmail != false
+  extDiscovered = a.folders ?? []
+  extIgnore = a.ignoreLabels ?? defaultIgnorePatterns()
+  extExclude = a.excludeLabels ?? defaultExcludePatterns()
+  extAccept = a.acceptLabels ?? []
+  extAcceptAllOther = a.acceptAllOther != false
+  extMapFolders = a.mapFolders != false
+  extRunRules = a.runRules != false
+  extSaid = ""
+  extOk = ""
+
+action extTestAndDiscover
+  if extEmail.trim() == "" || extPassword.trim() == ""
+    extSaid = "Enter your email address and App Password first."
+    return
+  extBusy = "Connecting over IMAPS TLS & discovering folders…"
+  extSaid = ""
+  extOk = ""
+  let res = imapInspect({host: extImapHost.trim(), port: extImapPort, email: extEmail.trim(), password: extPassword.trim()}) else err => {ok: false, error: err.words, isGmail: false, folders: [], inboxCount: 0, allMailCount: 0, defaultMailbox: "INBOX"}
+  extBusy = ""
+  if !res.ok
+    extSaid = res.error == "" ? "Couldn't connect to IMAP server." : res.error
+    return
+  extIsGmail = res.isGmail
+  extDiscovered = res.folders
+  if res.defaultMailbox != ""
+    extSourceMailbox = res.defaultMailbox
+  // Pre-populate accept list with user-created labels that aren't ignored or excluded.
+  let autoAccept: string[] = []
+  for f in res.folders
+    if f.noselect || f.special == "all" || f.special == "inbox" || f.special == "sent" || f.special == "trash" || f.special == "spam" || f.special == "drafts" || f.special == "starred"
+      continue
+    if !labelMatchesAny(f.name, extIgnore) && !labelMatchesAny(f.name, extExclude)
+      autoAccept.push(f.name)
+  if extAccept.length == 0
+    extAccept = autoAccept
+  extOk = `Connected (${res.folders.length} folders/labels found · ${res.inboxCount} in Inbox${res.isGmail ? ` · ${res.allMailCount} in All Mail` : ""}).`
+
+action extSetFolderMode(name: string, mode: string)
+  extIgnore = extIgnore.filter(x => x != name)
+  extExclude = extExclude.filter(x => x != name)
+  extAccept = extAccept.filter(x => x != name)
+  if mode == "ignore"
+    extIgnore = [...extIgnore, name]
+  else if mode == "exclude"
+    extExclude = [...extExclude, name]
+  else if mode == "accept"
+    extAccept = [...extAccept, name]
+
+action extAddCustomIgnore
+  let p = extCustomIgnore.trim()
+  if p == "" return
+  if !extIgnore.includes(p)
+    extIgnore = [...extIgnore, p]
+  extCustomIgnore = ""
+
+action extDropIgnore(pat: string)
+  extIgnore = extIgnore.filter(x => x != pat)
+
+action extApplySuperhumanPreset
+  let sh = ["[Superhuman]", "[Superhuman]/*", "Superhuman", "Superhuman/*"]
+  let next = [...extIgnore]
+  for s in sh
+    if !next.includes(s) next.push(s)
+  extIgnore = next
+  extAccept = extAccept.filter(x => !labelMatchesAny(x, sh))
+
+action extAcceptAllCustom
+  let next: string[] = []
+  for f in extDiscovered
+    if f.noselect || f.special != "" continue
+    if !labelMatchesAny(f.name, extExclude) && !labelMatchesAny(f.name, ["[Superhuman]", "[Superhuman]/*", "Superhuman", "Superhuman/*"])
+      next.push(f.name)
+  extAccept = next
+  extIgnore = extIgnore.filter(x => !next.includes(x))
+
+action extSaveAccount
+  if extEmail.trim() == "" || extPassword.trim() == ""
+    extSaid = "Email and App Password are required."
+    return
+  let prev = extEditingId != "" ? extAccountById(extEditingId) : none
+  let id = extEditingId != "" ? extEditingId : b32(crypto.randomBytes(8))
+  let rec: json = {
+    id,
+    provider: extProvider,
+    label: extLabel.trim() == "" ? extEmail.trim() : extLabel.trim(),
+    email: extEmail.trim(),
+    password: extPassword.trim(),
+    imapHost: extImapHost.trim(),
+    imapPort: extImapPort,
+    smtpHost: extSmtpHost.trim(),
+    smtpPort: extSmtpPort,
+    sourceMailbox: extSourceMailbox.trim() == "" ? "INBOX" : extSourceMailbox.trim(),
+    isGmail: extIsGmail,
+    folders: extDiscovered,
+    ignoreLabels: extIgnore,
+    excludeLabels: extExclude,
+    acceptLabels: extAccept,
+    acceptAllOther: extAcceptAllOther,
+    mapFolders: extMapFolders,
+    runRules: extRunRules,
+    uidValidity: Number(prev?.uidValidity ?? 0),
+    highestUid: Number(prev?.highestUid ?? 0),
+    lowestUid: Number(prev?.lowestUid ?? 0),
+    importedCount: Number(prev?.importedCount ?? 0),
+    lastSyncAt: Number(prev?.lastSyncAt ?? 0)
+  }
+  writeOps([{op: "ext.put", id, account: rec}])
+  extEditingId = id
+  extOk = "Saved end-to-end encrypted in your mailbox journal."
+  extSaid = ""
+
+action extDeleteAccount(id: string)
+  writeOps([{op: "ext.del", id}])
+  if extEditingId == id
+    extStartNew()
+
+// Build dedup sets from existing folded messages so re-syncing never duplicates messages.
+fn existingExtKeys(): json
+  let keys: json = {}
+  let mids: json = {}
+  for m in Object.values(folded?.msgs ?? {})
+    if m == none continue
+    let ek = `${m.env?.extKey ?? ""}`
+    if ek != "" keys[ek] = true
+    let mid = `${m.env?.msgid ?? ""}`
+    if mid != "" mids[mid] = true
+  return {keys, mids}
+
+// Sync an external IMAP account (mode: "incremental" or "backlog", count: max messages to import).
+action extSyncAccount(id: string, mode: string, maxMsgs: number)
+  if extSyncingId != "" || !mailSignedIn() return
+  let acc = extAccountById(id)
+  if acc == none return
+  if mX == none || mKem == none
+    extSaid = "Unlock mail first."
+    return
+  extSyncingId = id
+  extSyncStop = false
+  extSyncSummary = ""
+  extSaid = ""
+
+  let myX = crypto.x25519.keyPair(mX ?? bytes.new(32))?.public
+  let myEk = crypto.mlkem768.keyPair(mKem ?? bytes.new(64))?.encaps
+  let dedup = existingExtKeys()
+  let seenKeys: json = dedup.keys
+  let seenMids: json = dedup.mids
+
+  let accId = `${acc.id}`
+  let accEmail = `${acc.email}`
+  let cfg: ImapCfg = {host: `${acc.imapHost}`, port: Number(acc.imapPort ?? 993), email: accEmail, password: `${acc.password}`}
+  let mbox = `${acc.sourceMailbox ?? "INBOX"}`
+  let isGmail = acc.isGmail != false
+  let excl: string[] = acc.excludeLabels ?? defaultExcludePatterns()
+  let ign: string[] = acc.ignoreLabels ?? defaultIgnorePatterns()
+  let accLabels: string[] = acc.acceptLabels ?? []
+  let acceptOther = acc.acceptAllOther != false
+  let mapFolders = acc.mapFolders != false
+  let runRules = acc.runRules != false
+
+  let curUidValidity = Number(acc.uidValidity ?? 0)
+  let curHighest = Number(acc.highestUid ?? 0)
+  let curLowest = Number(acc.lowestUid ?? 0)
+  let totalImported = 0
+  let totalSkipped = 0
+  let totalPulled = 0
+  let targetTotal = Math.max(15, maxMsgs)
+  let batches = Math.ceil(targetTotal / 15)
+  let bIdx = 0
+
+  while bIdx < batches && !extSyncStop
+    bIdx += 1
+    let want = Math.min(15, targetTotal - totalPulled)
+    if want <= 0 break
+    let sinceUid = mode == "incremental" ? curHighest : 0
+    let beforeUid = mode == "backlog" ? curLowest : 0
+    extSyncProgress = `${mode == "backlog" ? "Importing backlog" : "Syncing"} (${accEmail}) · batch ${bIdx}/${batches} · ${totalImported} imported…`
+    let batch = imapFetchBatch(cfg, {mailbox: mbox, sinceUid, beforeUid, limit: want, isGmail}) else err => {ok: false, error: err.words, uidValidity: 0, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+    if !batch.ok
+      extSaid = batch.error == "" ? "IMAP sync failed." : batch.error
+      break
+    if batch.uidValidity > 0 && curUidValidity > 0 && batch.uidValidity != curUidValidity
+      curHighest = 0
+      curLowest = 0
+    if batch.uidValidity > 0
+      curUidValidity = batch.uidValidity
+    if batch.messages.length == 0
+      break
+
+    let ops: json[] = []
+    let knownFolders: json = {...(folded?.folders ?? {})}
+    for fm in batch.messages
+      totalPulled += 1
+      let ek = `${accId}:${curUidValidity}:${fm.uid}`
+      if seenKeys[ek] == true
+        totalSkipped += 1
+        continue
+      // Evaluate Gmail labels / folder ignore & exclude policies BEFORE sealing.
+      let rawLabels = fm.gmLabels
+      let hasInbox = rawLabels.some(l => l.toLowerCase() == "\\inbox" || l.toLowerCase() == "inbox")
+      let hasSent = rawLabels.some(l => l.toLowerCase() == "\\sent" || l.toLowerCase() == "[gmail]/sent mail")
+      let hasStarred = rawLabels.some(l => l.toLowerCase() == "\\starred") || fm.flags.some(f => f.toLowerCase() == "\\flagged")
+      let isRead = fm.flags.some(f => f.toLowerCase() == "\\seen")
+
+      // Exclude check: if message has an excluded label (Trash/Spam/Drafts or user-excluded folder)
+      // and is not explicitly in Inbox, skip importing it cleanly.
+      let isExcluded = rawLabels.some(l => labelMatchesAny(l, excl)) && !hasInbox
+      if isExcluded
+        totalSkipped += 1
+        continue
+
+      // Determine accepted custom labels (filtering out ignored labels like [Superhuman]/*)
+      let keptLabels: string[] = []
+      let primaryCustomFolder = ""
+      for rl in rawLabels
+        let low = rl.toLowerCase()
+        if low == "\\inbox" || low == "inbox" || low == "\\sent" || low == "\\starred" || low == "\\all" || low == "\\important" || low == "\\draft" || low == "\\drafts"
+          continue
+        if labelMatchesAny(rl, excl) || labelMatchesAny(rl, ign)
+          continue
+        let accepted = accLabels.includes(rl) || acceptOther
+        if accepted
+          let clean = cleanGmailLabel(rl)
+          if clean != "" && !keptLabels.includes(clean)
+            keptLabels.push(clean)
+            if primaryCustomFolder == ""
+              primaryCustomFolder = clean
+
+      // If non-Gmail IMAP and syncing a custom folder, attach its folder name if accepted.
+      if !isGmail && mbox.toUpperCase() != "INBOX"
+        if !labelMatchesAny(mbox, ign) && !labelMatchesAny(mbox, excl)
+          let clean = cleanGmailLabel(mbox)
+          if clean != "" && !keptLabels.includes(clean)
+            keptLabels.push(clean)
+            primaryCustomFolder = clean
+
+      // Parse RFC822 locally on this device
+      let parsed: json = mailParse(fm.raw) else err => none
+      if parsed == none
+        totalSkipped += 1
+        continue
+      let midStr = `${parsed?.messageId ?? ""}`
+      if midStr != "" && seenMids[midStr] == true
+        totalSkipped += 1
+        continue
+
+      // Choose target OS Mail folder: Sent -> "sent", Inbox -> "inbox", else accepted custom folder
+      // (if mapFolders is on), else "archive".
+      let targetFolder = hasSent && !hasInbox ? "sent" : (hasInbox ? "inbox" : (mapFolders && primaryCustomFolder != "" ? folderIdOf(primaryCustomFolder) : "archive"))
+      if targetFolder != "inbox" && targetFolder != "sent" && targetFolder != "archive" && targetFolder != "spam" && targetFolder != "trash" && knownFolders[targetFolder] == none
+        knownFolders[targetFolder] = primaryCustomFolder
+        ops.push({op: "folder.add", id: targetFolder, name: primaryCustomFolder})
+      // Also create folders for any additional accepted labels when mapFolders is enabled so they appear in sidebar.
+      if mapFolders
+        for kl in keptLabels
+          let fid = folderIdOf(kl)
+          if fid != "inbox" && fid != "sent" && fid != "archive" && fid != "spam" && fid != "trash" && knownFolders[fid] == none
+            knownFolders[fid] = kl
+            ops.push({op: "folder.add", id: fid, name: kl})
+
+      // Seal envelope & raw message to this device's own E2EE keys and store opaque blobs on server.
+      let envId = crypto.randomBytes(16)
+      let msgId = crypto.randomBytes(16)
+      let msgIdStr = b32(msgId)
+      let envIdStr = b32(envId)
+      let env = extEnvelopeOf(parsed, msgIdStr, fm.raw.length, accId, accEmail, ek, fm.gmThreadId)
+      let envSealed = osSealTo(myX, myEk, "env", envId, bytes(JSON.stringify(env)))?
+      let msgSealed = osSealToLarge(myX, myEk, "msg", msgId, fm.raw)?
+      let kept = keepOwn(mMailbox, envIdStr, envSealed, msgIdStr, msgSealed) else err => false
+      if !kept
+        totalSkipped += 1
+        continue
+      let envKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "env", envSealed)?
+      let msgKey = osSealedKey(mX ?? bytes.new(32), mKem ?? bytes.new(64), "msg", msgSealed)?
+      if envKey == none || msgKey == none
+        totalSkipped += 1
+        continue
+
+      ops.push({op: "msg.add", id: msgIdStr, env: envIdStr, envKey: b64uSecret(envKey ?? bytes.new(32)), msgKey: b64uSecret(msgKey ?? bytes.new(32)), size: osPaddedSize(fm.raw.length), folder: targetFolder, labels: keptLabels, rule: "", envelope: env})
+      if isRead || hasStarred
+        ops.push({op: "msg.flags", id: msgIdStr, read: isRead, starred: hasStarred})
+      if runRules && targetFolder == "inbox"
+        for rop in rulesOn(folded, msgIdStr, env, knownFolders)
+          ops.push(rop)
+          if rop.op == "folder.add"
+            knownFolders[`${rop.id}`] = `${rop.name}`
+      seenKeys[ek] = true
+      if midStr != "" seenMids[midStr] = true
+      totalImported += 1
+
+    if batch.highestUid > curHighest curHighest = batch.highestUid
+    if batch.lowestUid > 0 && (curLowest == 0 || batch.lowestUid < curLowest) curLowest = batch.lowestUid
+
+    // Persist updated account cursor along with the batch of imported messages in one journal write.
+    let updatedAcc: json = {...acc, uidValidity: curUidValidity, highestUid: curHighest, lowestUid: curLowest, importedCount: Number(acc.importedCount ?? 0) + totalImported, lastSyncAt: now()}
+    ops.push({op: "ext.put", id: accId, account: updatedAcc})
+    writeOps(ops)
+    acc = updatedAcc
+
+    if mode == "incremental" || !batch.hasMoreOlder
+      break
+
+  extSyncProgress = ""
+  extSyncingId = ""
+  extSyncSummary = `Imported ${totalImported} message${totalImported == 1 ? "" : "s"}${totalSkipped > 0 ? ` (${totalSkipped} skipped/deduped)` : ""} from ${accEmail}.`
+  indexPending()
+
+// ── Accounts & Gmail Sync Page (/accounts) ────────────────────────────────────────────────
+
+component AccountsPage
+  let saved = extAccountsIn(folded)
+  column flex=1 min-height=0 background=bg color=fg
+    PaneHead title="Gmail & IMAP Sync" back="/"
+      row gap=8 align-items=center
+        Button "Add account" press=extStartNew variant="outline" size="xs"
+    Page width=760
+      column gap=20
+        // Connected accounts overview
+        if saved.length > 0
+          column gap=10
+            text "Connected accounts" font-size=13 font-weight=600 color=dim text-transform=uppercase letter-spacing="0.04em"
+            for acc in saved key=acc.id
+              let aid = `${acc.id}`
+              let syncing = extSyncingId == aid
+              column gap=10 padding="14px 16px" border="1px solid" border-color=line border-radius=10 background=card
+                row gap=12 align-items=center flex-wrap=wrap
+                  view width=34 height=34 border-radius=8 background=bg border="1px solid" border-color=line display=flex align-items=center justify-content=center flex-shrink=0
+                    icon "mail" size=16 color=fg stroke-width=1.75
+                  column flex=1 min-width=180 gap=2
+                    row gap=8 align-items=center
+                      text `${acc.label ?? acc.email}` font-size=14 font-weight=600
+                      text `${acc.isGmail != false ? "Gmail IMAP/SMTP" : "IMAP/SMTP"}` font-size=11 color=dim padding="1px 7px" border="1px solid" border-color=line border-radius=999
+                    text `${acc.email} · ${Number(acc.importedCount ?? 0)} synced${Number(acc.lastSyncAt ?? 0) > 0 ? ` · last ${when(Number(acc.lastSyncAt))}` : ""}` font-size=12.5 color=dim
+                  row gap=6 flex-wrap=wrap
+                    Button (syncing ? "Syncing…" : "Sync new") press={extSyncAccount(aid, "incremental", 30)} size="xs" disabled=(extSyncingId != "")
+                    Button "Import +50" press={extSyncAccount(aid, "backlog", 50)} variant="outline" size="xs" disabled=(extSyncingId != "")
+                    Button "Import +200" press={extSyncAccount(aid, "backlog", 200)} variant="outline" size="xs" disabled=(extSyncingId != "")
+                    Button "Configure" press={extEditAccount(aid)} variant="ghost" size="xs"
+                    IconBtn glyph="trash-2" label="Disconnect account" press={extDeleteAccount(aid)}
+                row gap=12 font-size=12 color=dim flex-wrap=wrap
+                  text `Source: ${acc.sourceMailbox ?? "INBOX"}`
+                  text `Ignoring ${(acc.ignoreLabels ?? []).length} label pattern${(acc.ignoreLabels ?? []).length == 1 ? "" : "s"}`
+                  text `Excluding ${(acc.excludeLabels ?? []).length} folder${(acc.excludeLabels ?? []).length == 1 ? "" : "s"}`
+                  text `Accepting ${(acc.acceptLabels ?? []).length} label${(acc.acceptLabels ?? []).length == 1 ? "" : "s"}${acc.acceptAllOther != false ? " + others" : ""}`
+        if extSyncProgress != ""
+          row gap=10 align-items=center padding="10px 14px" border="1px solid" border-color=line border-radius=9 background=card
+            view width=8 height=8 border-radius=50% background=ok animation="pulse 1.4s ease-in-out infinite"
+            text extSyncProgress font-size=13 flex=1
+            Button "Stop" press={extSyncStop = true} variant="outline" size="xs"
+        if extSyncSummary != ""
+          row gap=10 align-items=center padding="10px 14px" border="1px solid" border-color=line border-radius=9 background=card
+            icon "check" size=15 color=ok
+            text extSyncSummary font-size=13 flex=1
+            link "Run AI Reviewer on backlog →" href="/rules" font-size=12.5 font-weight=500 color=fg text-decoration=underline
+
+        // Add / Edit IMAP + SMTP account form
+        column gap=16 padding="18px 20px" border="1px solid" border-color=line border-radius=12 background=card
+          row align-items=center justify-content=space-between
+            column gap=2
+              text (extEditingId == "" ? "Connect Gmail or IMAP/SMTP" : `Edit ${extEmail}`) font-size=15 font-weight=600
+              text "Your App Password is encrypted client-side in your OS Mail journal — OS servers never store it." font-size=12.5 color=dim
+            row gap=6
+              Button "Gmail" press={extPickProvider("gmail")} variant=(extProvider == "gmail" ? "default" : "outline") size="xs"
+              Button "Fastmail" press={extPickProvider("fastmail")} variant=(extProvider == "fastmail" ? "default" : "outline") size="xs"
+              Button "iCloud" press={extPickProvider("icloud")} variant=(extProvider == "icloud" ? "default" : "outline") size="xs"
+              Button "Custom" press={extPickProvider("custom")} variant=(extProvider == "custom" ? "default" : "outline") size="xs"
+
+          if extProvider == "gmail"
+            column gap=4 padding="10px 12px" border-radius=8 background=bg border="1px solid" border-color=line font-size=12.5 color=dim line-height=1.5
+              text "Gmail / Google Workspace setup (no third-party OAuth required):" font-weight=500 color=fg
+              text "1. Enable 2-Step Verification on your Google account, then open myaccount.google.com/apppasswords."
+              text "2. Create an App Password named \"OS Mail\" and paste the 16-character code below."
+              text "3. In Gmail Settings → Forwarding and POP/IMAP, make sure IMAP access is enabled."
+
+          row gap=10 flex-wrap=wrap
+            column flex=1 min-width=200 gap=5
+              text "Email address" font-size=12.5 font-weight=500
+              OsField value=extEmail type="email" placeholder="you@gmail.com"
+            column flex=1 min-width=200 gap=5
+              text "App Password" font-size=12.5 font-weight=500
+              OsField value=extPassword type="password" placeholder="xxxx xxxx xxxx xxxx" code=true
+
+          row gap=10 flex-wrap=wrap
+            column flex=1 min-width=140 gap=5
+              text "Account label" font-size=12 color=dim
+              OsField value=extLabel placeholder="Work Gmail"
+            column flex=1 min-width=160 gap=5
+              text "IMAP host" font-size=12 color=dim
+              OsField value=extImapHost placeholder="imap.gmail.com" code=true
+            column width=90 gap=5
+              text "IMAP port" font-size=12 color=dim
+              input value=`${extImapPort}` change={extImapPort = Number(it) || 993} height=36 padding="0 10px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
+            column flex=1 min-width=160 gap=5
+              text "SMTP host" font-size=12 color=dim
+              OsField value=extSmtpHost placeholder="smtp.gmail.com" code=true
+            column width=90 gap=5
+              text "SMTP port" font-size=12 color=dim
+              input value=`${extSmtpPort}` change={extSmtpPort = Number(it) || 465} height=36 padding="0 10px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
+
+          row gap=10 align-items=center flex-wrap=wrap
+            Button (extBusy != "" ? extBusy : "Test & discover folders") press=extTestAndDiscover variant="outline" size="sm" disabled=(extBusy != "")
+            if extOk != ""
+              text extOk font-size=12.5 color=ok
+            if extSaid != ""
+              text extSaid font-size=12.5 color=danger
+
+          // Label & folder ignore / accept configuration
+          column gap=12 padding-top=8 border-top="1px solid" border-color=line
+            row align-items=center justify-content=space-between flex-wrap=wrap gap=8
+              column gap=2
+                text "Folders & labels filter" font-size=14 font-weight=600
+                text "Choose which Gmail labels/folders to accept into OS Mail, ignore (strip tool labels like Superhuman), or exclude completely." font-size=12.5 color=dim
+              row gap=6 flex-wrap=wrap
+                Button "Ignore Superhuman" press=extApplySuperhumanPreset variant="outline" size="xs"
+                if extDiscovered.length > 0
+                  Button "Accept all my labels" press=extAcceptAllCustom variant="outline" size="xs"
+
+            row gap=14 flex-wrap=wrap
+              Checkbox "Create matching folders in OS Mail for accepted labels" checked=extMapFolders
+              Checkbox "Accept any other non-ignored labels" checked=extAcceptAllOther
+              Checkbox "Run my OS Mail rules on imported inbox mail" checked=extRunRules
+
+            // Ignore patterns chip bar (supports wildcards like [Superhuman]/*)
+            column gap=6
+              text "Ignored label patterns (messages still import, noisy labels stripped)" font-size=12 color=dim
+              row gap=6 flex-wrap=wrap
+                for pat in extIgnore key=pat
+                  Chip words=pat drop={extDropIgnore(pat)}
+              row gap=8 max-width=420
+                view flex=1
+                  OsField value=extCustomIgnore placeholder="Add ignore pattern (e.g. [Superhuman]/* or News/*)" code=true
+                Button "Ignore" press=extAddCustomIgnore variant="outline" size="sm"
+
+            // Per-folder / per-label table discovered from IMAP LIST
+            if extDiscovered.length > 0
+              column gap=4
+                text `Discovered folders & labels (${extDiscovered.length})` font-size=12.5 font-weight=500
+                column border="1px solid" border-color=line border-radius=8 overflow=hidden max-height=300 overflow-y=auto background=bg
+                  for f in extDiscovered key=f.name
+                    if !f.noselect && f.special != "all"
+                      let curMode = folderModeOf({ignoreLabels: extIgnore, excludeLabels: extExclude, acceptLabels: extAccept, acceptAllOther: extAcceptAllOther}, f.name)
+                      row gap=10 align-items=center padding="8px 12px" border-bottom="1px solid" border-color=line
+                        icon (f.special == "inbox" ? "inbox" : (f.special == "sent" ? "send" : (f.special == "trash" ? "trash-2" : (f.special == "spam" ? "shield-alert" : "folder")))) size=14 color=dim
+                        text f.name font-size=13 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                        if f.special != ""
+                          text f.special font-size=11 color=dim font-family=mono()
+                        row gap=4
+                          Button "Accept" press={extSetFolderMode(f.name, "accept")} variant=(curMode == "accept" ? "default" : "ghost") size="xs"
+                          Button "Ignore label" press={extSetFolderMode(f.name, "ignore")} variant=(curMode == "ignore" ? "outline" : "ghost") size="xs"
+                          Button "Exclude" press={extSetFolderMode(f.name, "exclude")} variant=(curMode == "exclude" ? "danger" : "ghost") size="xs"
+
+          row gap=10 align-items=center padding-top=4
+            Button (extEditingId == "" ? "Save encrypted account" : "Save changes") press=extSaveAccount
+            if extEditingId != ""
+              Button "New account" press=extStartNew variant="ghost" size="sm"

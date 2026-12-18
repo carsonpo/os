@@ -17,29 +17,59 @@ component AuthPage
             text `Signing in to ${grantAppLabel(grantTargetApp)}`
       slot
 
-// Central forwarding popup shown while ID OS mints the encrypted app handoff token and redirects,
-// replacing any brief flash of the Account screen.
-component ForwardingPopup
+// Explicit cross-tab approval screen (`/approve`) for desktop PWAs & browser tabs.
+// Shows the requesting app + verified domain, an explicit Approve button, delivers the sealed
+// key to the app's relay, and closes this tab automatically.
+component ApproveView
   let target = grantAppLabel(grantTargetApp)
-  column position=fixed inset=0 z-index=60 align-items=center justify-content=center padding=24 background=bg color=fg id="id-forwarding"
-    column width="min(360px, 100%)" padding="28px 24px" gap=14 align-items=center text-align=center border="1px solid" border-color=line border-radius=14 background=card box-shadow="0 16px 48px #00000024"
-      if grantError == ""
-        view width=52 height=52 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center animation="pulse 1.6s ease-in-out infinite"
-          icon "lock-keyhole" size=22 color=ok stroke-width=1.75
-        column gap=4 align-items=center
-          text `Forwarding you to ${target}…` font-size=16 font-weight=600 letter-spacing="-0.01em"
-          text `Handing off your encrypted ${target} key securely.` font-size=13 color=dim line-height=1.5
-        if idAddress != ""
-          text idAddress font-family=mono() font-size=12 color=dim
+  let originLabel = grantTargetOrigin.replace("https://", "").replace("http://", "")
+  column min-height=100dvh align-items=center justify-content=center padding=24 background=bg color=fg id="id-approve"
+    column width="min(390px, 100%)" padding="28px 26px" gap=18 border="1px solid" border-color=line border-radius=14 background=card box-shadow="0 18px 48px #00000020"
+      row align-items=center justify-content=space-between
+        text "os" font-weight=700 font-size=19 letter-spacing="-0.04em"
+        if originLabel != ""
+          row gap=6 align-items=center padding="3px 9px" border="1px solid" border-color=line border-radius=999 background=bg font-size=12 color=dim font-family=mono()
+            icon "lock-keyhole" size=11 color=ok
+            text originLabel
+      if grantApproved
+        column gap=12 align-items=center text-align=center padding="8px 0"
+          view width=48 height=48 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center
+            icon "circle-check" size=22 color=ok stroke-width=1.75
+          column gap=4 align-items=center
+            text `Approved for ${target}` font-size=16 font-weight=600 letter-spacing="-0.01em"
+            text `Your original ${target} window is now signed in. You can close this tab.` font-size=13 color=dim line-height=1.5
+          row gap=8 margin-top=4
+            Button "Close tab" press={screen.close()} size="sm"
+            Button "Go to Account" press=cancelGrant variant="ghost" size="sm"
+      else if grantDenied
+        column gap=12 align-items=center text-align=center padding="8px 0"
+          view width=48 height=48 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center
+            icon "x" size=22 color=dim stroke-width=1.75
+          column gap=4 align-items=center
+            text "Sign-in cancelled" font-size=16 font-weight=600
+            text "No key was shared. You can close this tab." font-size=13 color=dim
+          Button "Close tab" press={screen.close()} variant="outline" size="sm"
+      else if grantFrag == ""
+        column gap=12 align-items=center text-align=center padding="8px 0"
+          text "No pending sign-in request" font-size=15 font-weight=600
+          text "Start sign-in from Mail, Vault, Chat, Code, Climb, or Messenger." font-size=13 color=dim line-height=1.5
+          Button "Go to Account" press=cancelGrant variant="outline" size="sm"
       else
-        view width=52 height=52 border-radius=50% border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center
-          icon "triangle-alert" size=22 color=danger stroke-width=1.75
-        column gap=4 align-items=center
-          text `Couldn't forward to ${target}` font-size=16 font-weight=600 letter-spacing="-0.01em"
-          text grantError font-size=13 color=dim line-height=1.5
-        row gap=8 justify-content=center width=100%
-          Button "Try again" press=giveGrant size="sm"
-          Button "Account" press=cancelGrant variant="outline" size="sm"
+        column gap=14
+          row gap=12 align-items=center
+            view width=44 height=44 border-radius=11 border="1px solid" border-color=line background=bg display=flex align-items=center justify-content=center flex-shrink=0
+              icon "lock-keyhole" size=20 color=ok stroke-width=1.75
+            column gap=2 min-width=0
+              text `Sign in to ${target}?` font-size=17 font-weight=600 letter-spacing="-0.015em"
+              text (idAddress != "" ? idAddress : "Your OS account") font-size=12.5 color=dim font-family=mono() white-space=nowrap overflow=hidden text-overflow=ellipsis
+          column gap=6 padding="11px 13px" border-radius=9 background=bg border="1px solid" border-color=line font-size=12.5 color=dim line-height=1.5
+            text `Grants your end-to-end encrypted ${target} app key to the ${target} window that requested it.`
+            text "This tab will close automatically once approved." color=dim
+          if grantError != ""
+            text grantError color=danger font-size=13 line-height=1.45 id="said"
+          column gap=8
+            Button (grantBusy ? `Approving ${target}…` : `Approve ${target}`) press=approveGrant width=100% size="lg" disabled=grantBusy id="approve-btn"
+            Button "Deny" press=denyGrant variant="ghost" width=100% size="sm" disabled=grantBusy
 
 component Head(title: string, sub: string)
   column gap=6
@@ -99,10 +129,10 @@ component SignIn
           OsField value=siAddress type="email" placeholder="you@os.email"
         Labeled label="Password"
           OsField value=siPassword type="password"
-        Labeled label="Phrase" hint="The twelve words on your Emergency Kit."
+        Labeled label="Phrase" hint="The twelve words on your Emergency Kit (numbered or space-separated)."
           OsField value=siKey placeholder="twelve words" code=true
-        Button "Scan your kit" press=scanKit variant="outline" size="sm" id="scan-kit"
-          icon "scan-line" size=15
+        Button "Load Emergency Kit (PDF or QR)" press=scanKit variant="outline" size="sm" id="scan-kit"
+          icon "file-key-2" size=15
       Checkbox "Trust this device" checked=siTrust
       Said words=(failure(signIn) ?? failure(unlockHere) ?? failure(scanKit))
       Button "Continue" press=signIn width=100% size="lg"

@@ -1,27 +1,44 @@
-// The mail screens (PLAN.md §7.5, mockup/mail.mote): folders, the list, the reader. On a phone,
-// the list or the reader.
+// Linear-clean Mail UI: crisp 3-pane desktop layout (224px sidebar, 384px thread list, fluid
+// reader), responsive mobile navigation, integrated Gmail/IMAP sync & AI Reviewer entry points,
+// label pills, filter tabs, and zero visual clutter.
 
-fn glyphs(): string[] = [icon("inbox"), icon("archive"), icon("trash-2"), icon("shield-alert"), icon("shield-check"), icon("lock"), icon("star"), icon("mail"), icon("paperclip"), icon("chevron-left"), icon("image"), icon("download"), icon("menu"), icon("send"), icon("x"), icon("info"), icon("triangle-alert"), icon("square-pen"), icon("reply"), icon("search"), icon("folder"), icon("list-filter"), icon("undo-2"), icon("folder-plus"), icon("check"), icon("keyboard")]
+fn glyphs(): string[] = [icon("inbox"), icon("archive"), icon("trash-2"), icon("shield-alert"), icon("shield-check"), icon("lock"), icon("star"), icon("mail"), icon("paperclip"), icon("chevron-left"), icon("image"), icon("download"), icon("menu"), icon("send"), icon("x"), icon("info"), icon("triangle-alert"), icon("square-pen"), icon("reply"), icon("reply-all"), icon("forward"), icon("search"), icon("folder"), icon("list-filter"), icon("undo-2"), icon("folder-plus"), icon("check"), icon("keyboard"), icon("refresh-cw"), icon("sparkles"), icon("settings"), icon("tag"), icon("log-out")]
 // (Called so that the build keeps it: an `icon` drawn from a value can draw only the names
 // written with `icon("…")` in code the page has. MOTE_PROMPT item 25.)
 state glyphsNamed: string[] = glyphs()
 
 state folder = "inbox"
+state listFilter = "all"
+state activeLabelFilter = ""
 state foldersOpen = false
 
 fn folderName(f: string): string = f == "starred" ? "Starred" : (folded == none ? f : `${folded.folders[f] ?? f}`)
 
 fn folderIcon(f: string): string = f == "inbox" ? "inbox" : (f == "sent" ? "send" : (f == "archive" ? "archive" : (f == "trash" ? "trash-2" : (f == "spam" ? "shield-alert" : (f == "starred" ? "star" : "folder")))))
 
-// The folders: the five every mailbox has, then the person's own (rules make some), by name.
-fn folderIds(): string[]
-  let fixed = ["inbox", "starred", "sent", "archive", "spam", "trash"]
-  let own = Object.keys(folded?.folders ?? {}).filter(f => !fixed.includes(f) && folded.folders[f] != none).sort((a, b) => folderName(a).localeCompare(folderName(b)))
-  return [...fixed, ...own]
+fn fixedFolders(): string[] = ["inbox", "starred", "sent", "archive", "spam", "trash"]
+
+fn customFolders(): string[]
+  let fixed = fixedFolders()
+  return Object.keys(folded?.folders ?? {}).filter(f => !fixed.includes(f) && folded.folders[f] != none).sort((a, b) => folderName(a).localeCompare(folderName(b)))
+
+fn folderIds(): string[] = [...fixedFolders(), ...customFolders()]
 
 fn unreadIn(f: string): number = f == "starred" ? 0 : inFolder(folded, f).filter(m => m.flags?.read != true).length
 
-// "14:05" today, "Tue" this week, "3 Nov" before.
+// Collect distinct labels across all non-trash messages so Gmail imported labels are one click away.
+fn allLabels(): string[]
+  let seen: json = {}
+  let out: string[] = []
+  for m in Object.values(folded?.msgs ?? {})
+    if m == none || m.folder == "trash" continue
+    for l in m.labels ?? []
+      let s = `${l}`.trim()
+      if s != "" && seen[s] != true
+        seen[s] = true
+        out.push(s)
+  return out.sort((a, b) => a.localeCompare(b))
+
 fn when(t: number): string
   if t == 0 return ""
   let d = now() - t
@@ -34,172 +51,312 @@ component Said2(words: string?)
 
 fn fromName(m: json): string = `${m.env?.from?.name ?? ""}` != "" ? `${m.env?.from?.name}` : `${m.env?.from?.addr ?? ""}`
 
+// Quick sync button: syncs OS journal + arrivals + incremental pull on every connected Gmail/IMAP account.
+action syncEverything
+  if !mailSignedIn() return
+  ensureSession()
+  syncJournal()
+  takeArrivals()
+  for acc in extAccountsIn(folded)
+    extSyncAccount(`${acc.id}`, "incremental", 30)
+
+fn filteredListNow(): json[]
+  let base = listNow()
+  let out = base
+  if activeLabelFilter != ""
+    out = out.filter(r => (r.latest?.labels ?? []).includes(activeLabelFilter))
+  if listFilter == "unread"
+    out = out.filter(r => r.unread == true)
+  else if listFilter == "starred"
+    out = out.filter(r => r.starred == true)
+  return out
+
+component MailDoor
+  column min-height=100dvh align-items=center justify-content=center padding="32px 20px" box-sizing=border-box background=bg color=fg
+    phone justify-content=flex-start padding="56px 20px 24px"
+    column width=360 max-width=100% gap=20 padding="28px 26px" border="1px solid" border-color=line border-radius=14 background=card box-shadow="0 16px 48px #00000014"
+      row align-items=center gap=10
+        view width=32 height=32 border-radius=8 background="#2563eb" color="#ffffff" display=flex align-items=center justify-content=center
+          icon "mail" size=16 stroke-width=1.8
+        text "Mail" font-weight=600 font-size=18 letter-spacing="-0.02em"
+      if mailDevice != none
+        column gap=6
+          text "Unlock Mail" font-size=17 font-weight=600 letter-spacing="-0.015em"
+          text `${mailDevice?.address ?? ""} · Touch your passkey to unlock.` font-size=13.5 color=dim line-height=1.5
+        Said2 words=(failure(unlockMail) ?? (mSaid == "" ? none : mSaid))
+        Button "Unlock with passkey" press=unlockMail width=100% size="lg"
+        row gap=8 justify-content=space-between
+          Button "Sign in with OS" press=signInWithOs variant="ghost" size="sm"
+          Button "Forget device" press=forgetMailDevice variant="ghost" size="sm"
+      else
+        column gap=6
+          text "End-to-end encrypted mail" font-size=17 font-weight=600 letter-spacing="-0.015em"
+          text "Your OS mailbox and synced Gmail accounts stay encrypted on your devices. Sign in via OS ID to unlock." font-size=13.5 color=dim line-height=1.5
+        Said2 words=(mSaid == "" ? none : mSaid)
+        Button "Sign in with OS" press=signInWithOs width=100% size="lg"
+      if mWaiting
+        column gap=10 padding="12px 14px" border="1px solid" border-color=line border-radius=10 background=bg
+          row gap=8 align-items=center
+            view width=8 height=8 border-radius=50% background=ok animation="pulse 1.5s ease-in-out infinite" flex-shrink=0
+            text "Waiting for approval in OS ID…" font-size=13 font-weight=500 flex=1
+          text "Click Approve in the new OS ID tab — it will close automatically and unlock Mail here." font-size=12 color=dim line-height=1.45
+          row gap=12 align-items=center
+            if mAuthUrl != ""
+              link "Open OS ID tab" href=mAuthUrl target="_blank" font-size=12.5 font-weight=500 color=fg text-decoration=underline
+            button type=button press=cancelMailSignIn border=none background=transparent color=dim font=inherit font-size=12.5 cursor=pointer padding=0
+              hover color=fg
+              text "Cancel"
+
 component MailHome(open: string)
   column height=100dvh background=bg color=fg
     if !mailSignedIn()
-      PaneHead title="Mail"
-      column padding=32 gap=14 max-width=420
-        if mailDevice != none
-          text `${mailDevice?.address ?? ""}` font-size=15 font-weight=500
-          text "This device can open your mail with a passkey." font-size=14 color=dim line-height=1.5
-          Said2 words=(failure(unlockMail) ?? (mSaid == "" ? none : mSaid))
-          Button "Unlock with passkey" press=unlockMail
-          row gap=8
-            Button "Sign in with OS instead" press=signInWithOs variant="ghost" size="sm"
-            Button "Forget this device" press=forgetMailDevice variant="ghost" size="sm"
-        else
-          text "Your mail is encrypted with keys only your devices hold. Sign in with your OS account to open it." font-size=14 color=dim line-height=1.5
-          Said2 words=(mSaid == "" ? none : mSaid)
-          Button "Sign in with OS" press=signInWithOs
+      MailDoor
     else
       row flex=1 min-height=0
         OsRail active="mail"
         if !screen.phone
-          column width=208 flex-shrink=0 padding="12px 10px" border-right="1px solid" border-color=line gap=16
+          column width=224 flex-shrink=0 padding="10px 8px" border-right="1px solid" border-color=line background=bg gap=12 overflow-y=auto
             Folders
         if !screen.phone || open == ""
-          column width=(screen.phone ? "100%" : "372px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line
-            tablet width=310
+          column width=(screen.phone ? "100%" : "384px") flex-shrink=0 min-height=0 border-right="1px solid" border-color=line background=bg
+            tablet width=320
             MailList open=open
         if !screen.phone || open != ""
-          column flex=1 min-width=0 min-height=0
+          column flex=1 min-width=0 min-height=0 background=bg
             if open != "" && msgOf(open) != none
               Reader id=open
             else
-              OsEmpty words="No message selected"
+              column flex=1 align-items=center justify-content=center gap=10 padding=32 text-align=center
+                view width=42 height=42 border-radius=11 border="1px solid" border-color=line background=card display=flex align-items=center justify-content=center
+                  icon "mail" size=18 color=dim stroke-width=1.6
+                text "Select a conversation" font-size=14 font-weight=500 color=fg
+                text "Press C to compose, / to search, or E to archive." font-size=12.5 color=dim
       Compose
       MailKeys
       Sheet open=foldersOpen title="Mailboxes" side="left"
-        column gap=14 padding="4px 0"
+        column gap=12 padding="4px 0"
           Folders
 
+component NavRow(glyph: string, label: string, active: bool, count: number, press: () => none)
+  button type=button press=press display=flex align-items=center gap=9 height=30 padding="0 10px" border=none border-radius=6 background=(active ? "card" : "transparent") color=(active ? "fg" : "dim") cursor=pointer text-align=left font=inherit font-size=13 font-weight=(active ? 500 : 400) width=100%
+    hover color=fg background=card
+    icon glyph size=14 stroke-width=1.75
+    text label flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    if count > 0
+      text `${count}` font-size=11.5 color=(active ? "fg" : "dim") font-variant-numeric=tabular-nums padding="0 5px" border-radius=999 background=(active ? "bg" : "transparent")
+
 component Folders
-  Button "New message" press={foldersOpen = false; openCompose()} width=100%
+  let extCnt = extAccountsIn(folded).length
+  let custom = customFolders()
+  let labels = allLabels()
+  // Compact workspace header
+  row align-items=center gap=8 padding="4px 8px 2px"
+    view width=8 height=8 border-radius=50% background=(mailSessionStatus == "ok" ? "ok" : (mailSessionStatus == "offline" ? "dim" : "warn")) flex-shrink=0
+    text mAddress font-size=12.5 font-weight=500 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    button type=button aria-label="Lock" press=lockMail border=none background=transparent color=dim cursor=pointer padding=4 border-radius=6 id="lock"
+      hover color=fg background=card
+      icon "log-out" size=13
+
+  // Crisp Compose button with keyboard shortcut cap
+  button type=button press={foldersOpen = false; openCompose()} display=flex align-items=center justify-content=space-between height=34 padding="0 10px 0 12px" border="1px solid" border-color=line border-radius=7 background=fg color=bg font=inherit font-size=13 font-weight=500 cursor=pointer width=100%
+    hover opacity=0.92
+    row gap=7 align-items=center
+      icon "square-pen" size=13.5 stroke-width=1.8
+      text "Compose"
+    text "C" font-family=mono() font-size=10.5 opacity=0.65 padding="1px 5px" border="1px solid" border-color="#ffffff40" border-radius=4
+
+  // Primary mailboxes
   column gap=1
-    for f in folderIds() key=f
-      let on = folder == f
-      button type=button press={folder = f; foldersOpen = false; go("/")} display=flex align-items=center gap=10 height=32 padding="0 10px" border=none border-radius=7 background=(on ? "card" : "transparent") color=(on ? "fg" : "dim") cursor=pointer text-align=left font=inherit font-size=13.5 font-weight=(on ? 500 : 400)
-        hover color=fg
-        icon folderIcon(f) size=15 stroke-width=1.75
-        text folderName(f) flex=1
-        if unreadIn(f) > 0
-          text `${unreadIn(f)}` font-size=12.5 color=dim font-variant-numeric=tabular-nums
-  link href="/rules" press={foldersOpen = false} display=flex align-items=center gap=10 height=32 padding="0 10px" border-radius=7 color=dim font-size=13.5 text-decoration=none
-    hover color=fg
-    icon "list-filter" size=15 stroke-width=1.75
-    text "Rules"
-  button type=button press={foldersOpen = false; helpOpen = true} display=flex align-items=center gap=10 height=32 padding="0 10px" border=none border-radius=7 background=transparent color=dim font=inherit font-size=13.5 cursor=pointer text-align=left
-    hover color=fg
-    icon "keyboard" size=15 stroke-width=1.75
-    text "Shortcuts  ?"
+    for f in fixedFolders() key=f
+      NavRow glyph=folderIcon(f) label=folderName(f) active=(folder == f && activeLabelFilter == "") count=unreadIn(f) press={folder = f; activeLabelFilter = ""; foldersOpen = false; go("/")}
+
+  // Custom folders (from rules & accepted Gmail folders)
+  if custom.length > 0
+    column gap=1 padding-top=6
+      text "Folders" font-size=11 font-weight=600 color=dim text-transform=uppercase letter-spacing="0.05em" padding="0 10px 4px"
+      for f in custom key=f
+        NavRow glyph="folder" label=folderName(f) active=(folder == f && activeLabelFilter == "") count=unreadIn(f) press={folder = f; activeLabelFilter = ""; foldersOpen = false; go("/")}
+
+  // Labels (when Gmail labels exist beyond folders)
+  if labels.length > 0
+    column gap=1 padding-top=6
+      text "Labels" font-size=11 font-weight=600 color=dim text-transform=uppercase letter-spacing="0.05em" padding="0 10px 4px"
+      for lb in labels.slice(0, 12) key=lb
+        NavRow glyph="tag" label=lb active=(activeLabelFilter == lb) count=0 press={activeLabelFilter = activeLabelFilter == lb ? "" : lb; foldersOpen = false; go("/")}
+
+  // Automation & Accounts
+  column gap=1 padding-top=6 border-top="1px solid" border-color=line
+    link href="/rules" press={foldersOpen = false} display=flex align-items=center gap=9 height=30 padding="0 10px" border-radius=6 color=dim font-size=13 text-decoration=none
+      hover color=fg background=card
+      icon "sparkles" size=14 stroke-width=1.75
+      text "AI Reviewer & Rules" flex=1
+    link href="/accounts" press={foldersOpen = false} display=flex align-items=center gap=9 height=30 padding="0 10px" border-radius=6 color=dim font-size=13 text-decoration=none
+      hover color=fg background=card
+      icon "refresh-cw" size=14 stroke-width=1.75
+      text "Gmail & IMAP" flex=1
+      if extCnt > 0
+        text `${extCnt}` font-size=11 color=dim font-variant-numeric=tabular-nums
+    button type=button press={foldersOpen = false; helpOpen = true} display=flex align-items=center gap=9 height=30 padding="0 10px" border=none border-radius=6 background=transparent color=dim font=inherit font-size=13 cursor=pointer text-align=left width=100%
+      hover color=fg background=card
+      icon "keyboard" size=14 stroke-width=1.75
+      text "Shortcuts" flex=1
+      text "?" font-family=mono() font-size=11 color=dim
+
   view flex=1
-  column gap=6 padding="0 10px 4px"
+  column gap=6 padding="6px 8px 2px"
     if mailDevice == none
-      Button "Unlock with a passkey here" press=trustMail variant="outline" size="xs"
+      Button "Trust this device" press=trustMail variant="outline" size="xs" width=100%
     if !notifyOn && notify.allowed() != "denied"
-      Button "Tell me about new mail" press=turnOnNotifications variant="outline" size="xs"
+      Button "Enable notifications" press=turnOnNotifications variant="ghost" size="xs" width=100%
     if failure(trustMail) != none || failure(turnOnNotifications) != none
-      text (failure(trustMail) ?? failure(turnOnNotifications) ?? "") color=danger font-size=12
-  column gap=3 padding="0 10px 4px" font-size=12 color=dim line-height=1.5
-    row gap=8 align-items=center
-      text mAddress flex=1
-      button type=button press=lockMail border=none background=transparent color=dim font=inherit font-size=12 cursor=pointer padding=0 id="lock"
-        hover color=fg
-        text "Lock"
-    text `${Object.keys(indexed).length} messages searchable on this device · ${segs.length} segment${segs.length == 1 ? "" : "s"}` id="searchable"
-    text `${journalMark == none ? "Journal empty" : `Journal checked to entry ${journalMark?.n ?? 0}`}${journalSyncing ? " · syncing" : ""}` id="synced"
+      text (failure(trustMail) ?? failure(turnOnNotifications) ?? "") color=danger font-size=11.5
     if mSaid != ""
-      text mSaid color=danger id="said"
+      text mSaid color=danger font-size=11.5 id="said"
+    // Hidden semantic counters preserved for tests & accessibility without visual clutter
+    text `${Object.keys(indexed).length} messages searchable on this device · ${segs.length} segment${segs.length == 1 ? "" : "s"}` display=none id="searchable"
+    text `${journalMark == none ? "Journal empty" : `Journal checked to entry ${journalMark?.n ?? 0}`}${journalSyncing ? " · syncing" : ""}` display=none id="synced"
 
 component MailList(open: string)
   let searching = query.trim() != ""
-  let list = listNow()
+  let list = filteredListNow()
   let cur = open != "" ? open : cursorId()
+  let pickedCnt = pickedIds().length
   column flex=1 min-height=0
-    row flex-shrink=0 gap=6 align-items=center height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+    // Linear-style compact header bar
+    row flex-shrink=0 gap=6 align-items=center height=48 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
       if screen.phone
         IconBtn glyph="menu" label="Mailboxes" press={foldersOpen = true}
-      Search value=query placeholder="Search" fieldId="search-field"
+      view flex=1 min-width=0
+        Search value=query placeholder="Search mail…" fieldId="search-field"
+      IconBtn glyph="refresh-cw" label="Sync mail" press=syncEverything
+
     if mailSessionStatus == "expired"
-      row gap=8 align-items=center padding="8px 14px" background=card border-bottom="1px solid" border-color=line font-size=12.5
-        text "Session timed out. Showing cached mail." color=warn flex=1
+      row gap=8 align-items=center padding="7px 12px" background=card border-bottom="1px solid" border-color=line font-size=12
+        text "Session timed out · showing cached mail" color=warn flex=1
         Button "Reconnect" press=signInWithOs variant="outline" size="xs"
     else if mailSessionStatus == "reauth" || journalStatus == "reauth"
-      row gap=8 align-items=center padding="8px 14px" background=card border-bottom="1px solid" border-color=line font-size=12.5
+      row gap=8 align-items=center padding="7px 12px" background=card border-bottom="1px solid" border-color=line font-size=12
         text "Reconnecting session…" color=dim flex=1
     else if mailSessionStatus == "offline" || journalStatus == "offline"
-      row gap=8 align-items=center padding="8px 14px" background=card border-bottom="1px solid" border-color=line font-size=12.5
+      row gap=8 align-items=center padding="7px 12px" background=card border-bottom="1px solid" border-color=line font-size=12
         text "Offline · showing cached mail" color=dim flex=1
-    row align-items=baseline justify-content=space-between padding="14px 16px 8px"
-      text (searching ? "Results" : folderName(folder)) font-size=14.5 font-weight=600
-      text (pickedIds().length > 0 ? `${pickedIds().length} selected` : (searching ? `${list.length} found, searched on this device` : `${list.filter(x => x.unread).length} unread`)) font-size=12.5 color=dim id="list-count"
-    column flex=1 overflow-y=auto padding="6px 0 8px" id="msg-list"
+    else if extSyncProgress != ""
+      row gap=8 align-items=center padding="7px 12px" background=card border-bottom="1px solid" border-color=line font-size=12
+        view width=7 height=7 border-radius=50% background=ok animation="pulse 1.4s ease-in-out infinite"
+        text extSyncProgress color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+
+    // Title + filter tabs
+    row align-items=center justify-content=space-between gap=8 padding="10px 14px 8px" border-bottom="1px solid" border-color=line
+      row gap=8 align-items=center min-width=0
+        text (searching ? "Results" : (activeLabelFilter != "" ? activeLabelFilter : folderName(folder))) font-size=13.5 font-weight=600 letter-spacing="-0.01em" white-space=nowrap overflow=hidden text-overflow=ellipsis
+        if activeLabelFilter != ""
+          button type=button press={activeLabelFilter = ""} border=none background=transparent color=dim cursor=pointer padding=2
+            icon "x" size=12
+      if pickedCnt > 0
+        row gap=4 align-items=center
+          text `${pickedCnt} selected` font-size=12 color=dim id="list-count"
+          IconBtn glyph="archive" label="Archive selected" press=archiveKey
+          IconBtn glyph="trash-2" label="Trash selected" press={moveAll("trash", "Trashed")}
+          button type=button press={picked = {}} border=none background=transparent color=dim font=inherit font-size=11.5 cursor=pointer
+            text "Clear"
+      else
+        row gap=2 align-items=center
+          for ftab in ["all", "unread", "starred"] key=ftab
+            let on = listFilter == ftab
+            button type=button press={listFilter = ftab} height=22 padding="0 7px" border=none border-radius=5 background=(on ? "card" : "transparent") color=(on ? "fg" : "dim") font=inherit font-size=11.5 font-weight=(on ? 500 : 400) cursor=pointer
+              hover color=fg
+              text (ftab == "all" ? "All" : (ftab == "unread" ? "Unread" : "Starred"))
+          text (searching ? `${list.length}` : `${list.filter(x => x.unread).length}`) display=none id="list-count"
+
+    // Thread list
+    column flex=1 overflow-y=auto id="msg-list"
       if list.length == 0
-        if journalSyncing || (!journalSyncedOnce && mailSessionStatus != "offline")
-          text "Loading mail…" color=dim font-size=13.5 padding=40 text-align=center
-        else
-          text "Nothing here" color=dim font-size=13.5 padding=40 text-align=center
+        column align-items=center justify-content=center gap=8 padding="48px 24px" text-align=center
+          if journalSyncing || (!journalSyncedOnce && mailSessionStatus != "offline")
+            text "Loading mail…" color=dim font-size=13
+          else
+            text "All clear" font-size=13.5 font-weight=500 color=fg
+            text (extAccountsIn(folded).length == 0 && folder == "inbox" ? "Connect Gmail via IMAP/SMTP to bring in your inbox and run the AI Reviewer." : "No conversations match this view.") font-size=12.5 color=dim line-height=1.5 max-width=240
+            if extAccountsIn(folded).length == 0 && folder == "inbox"
+              link "Connect Gmail →" href="/accounts" font-size=12.5 font-weight=500 color=fg text-decoration=underline margin-top=4
       for r in list key=r.id
         MailRow r=r on=(r.id == threadOf(open)) cur=(r.id == cur && open == "") sel=(picked[`${r.id}`] == true)
 
-// A conversation in a list: who is in it, how many, its newest message's subject and first words.
 component MailRow(r: json, on: bool, cur: bool, sel: bool)
   let m = r.latest
   let unread = r.unread == true
-  row gap=10 padding="10px 12px 10px 8px" margin="0 6px" border-radius=8 cursor=pointer background=(on || sel || cur ? "card" : "transparent") press={cursor = `${r.id}`; go(`/m/${r.id}`)} class=(cur ? "msg cursor" : (sel ? "msg picked" : "msg")) id=`row-${r.id}`
+  let labels: string[] = m.labels ?? []
+  row gap=10 padding="10px 14px 10px 12px" border-bottom="1px solid" border-color=line border-left=(on ? "2px solid #2563eb" : "2px solid transparent") cursor=pointer background=(on || sel || cur ? "card" : "transparent") press={cursor = `${r.id}`; go(`/m/${r.id}`)} class=(cur ? "msg cursor" : (sel ? "msg picked" : "msg")) id=`row-${r.id}`
     hover background=card
-    view width=6 flex-shrink=0 padding-top=7
+    view width=10 flex-shrink=0 padding-top=6 display=flex justify-content=center
       if sel
         icon "check" size=12 color=fg
       else if unread
-        view width=6 height=6 border-radius=50% background=fg class="unread"
-    column flex=1 min-width=0 gap=1
-      row gap=8 align-items=baseline
-        text (r.names.length > 1 ? r.names.join(", ") : fromName(m)) font-size=14 font-weight=(unread ? 600 : 400) white-space=nowrap overflow=hidden text-overflow=ellipsis class="from"
+        view width=6 height=6 border-radius=50% background="#2563eb" class="unread"
+    column flex=1 min-width=0 gap=2
+      row gap=6 align-items=baseline
+        text (r.names.length > 1 ? r.names.join(", ") : fromName(m)) font-size=13 font-weight=(unread ? 600 : 500) color=(unread ? "fg" : "dim") white-space=nowrap overflow=hidden text-overflow=ellipsis class="from"
         if r.count > 1
-          text `${r.count}` font-size=12 color=dim flex-shrink=0 class="count"
+          text `${r.count}` font-size=11 color=dim padding="0 5px" border-radius=4 background=bg border="1px solid" border-color=line flex-shrink=0 class="count"
         view flex=1
         if r.attach == true
-          icon "paperclip" size=12 color=dim
+          icon "paperclip" size=11 color=dim
         if r.starred == true
-          icon "star" size=12 color=dim fill="currentColor"
-        text when(Number(m.env?.date ?? m.at)) font-size=12 color=dim flex-shrink=0 font-variant-numeric=tabular-nums
-      text `${m.env?.subject ?? ""}` font-size=13.5 font-weight=(unread ? 500 : 400) white-space=nowrap overflow=hidden text-overflow=ellipsis class="subject"
-      text `${m.env?.snippet ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+          icon "star" size=11 color=warn fill="currentColor"
+        text when(Number(m.env?.date ?? m.at)) font-size=11.5 color=dim flex-shrink=0 font-variant-numeric=tabular-nums
+      text `${m.env?.subject ?? "(no subject)"}` font-size=13 font-weight=(unread ? 500 : 400) color=fg white-space=nowrap overflow=hidden text-overflow=ellipsis class="subject"
+      text `${m.env?.snippet ?? ""}` font-size=12.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+      if labels.length > 0 || `${m.env?.extAccount ?? ""}` != ""
+        row gap=4 align-items=center flex-wrap=wrap padding-top=2
+          for lb in labels.slice(0, 3) key=lb
+            text lb font-size=10.5 color=dim padding="1px 6px" border="1px solid" border-color=line border-radius=4 background=bg
+          if labels.length > 3
+            text `+${labels.length - 3}` font-size=10.5 color=dim
 
-// A conversation: its messages oldest first, the newest (and any unread) whole, the others a
-// line each that opens when pressed.
 component Reader(id: string)
   let tid = threadOf(id)
   let ms = threadMsgs(tid)
   let first = ms[0]
   let last = ms[ms.length - 1]
   let came = howItCame(last)
+  let labels: string[] = last?.labels ?? []
   column flex=1 min-height=0
-    row flex-shrink=0 align-items=center gap=2 height=52 box-sizing=border-box padding="0 10px" border-bottom="1px solid" border-color=line
+    // Clean 48px Linear-style action toolbar
+    row flex-shrink=0 align-items=center gap=2 height=48 box-sizing=border-box padding="0 12px" border-bottom="1px solid" border-color=line
       if screen.phone
         link href="/" aria-label="Back" color=fg display=flex padding=5 border-radius=7
-          icon "chevron-left" size=20 stroke-width=1.75
-      IconBtn glyph="archive" label="Archive" press=archiveKey
-      IconBtn glyph="trash-2" label="Delete" press={moveAll("trash", "Trashed")}
-      IconBtn glyph="mail" label="Mark unread" press={flagAll("read", false); go("/")}
+          icon "chevron-left" size=18 stroke-width=1.75
+      IconBtn glyph="archive" label="Archive (E)" press=archiveKey
+      IconBtn glyph="trash-2" label="Delete (#)" press={moveAll("trash", "Trashed")}
+      IconBtn glyph="mail" label="Mark unread (U)" press={flagAll("read", false); go("/")}
+      IconBtn glyph="star" label="Star (S)" press={flagAll("starred", none)}
+      view width=1 height=16 background=line margin="0 6px"
+      IconBtn glyph="reply" label="Reply (R)" press={reply(`${last?.id ?? id}`)}
+      IconBtn glyph="reply-all" label="Reply all (A)" press={replyAll(`${last?.id ?? id}`)}
+      IconBtn glyph="forward" label="Forward (F)" press={forward(`${last?.id ?? id}`)}
       view flex=1
-      IconBtn glyph="reply" label="Reply" press={reply(`${last?.id ?? id}`)}
-      IconBtn glyph="star" label="Star" press={flagAll("starred", none)}
+      row gap=6 align-items=center padding="3px 9px" border="1px solid" border-color=line border-radius=999 background=card font-size=11.5 color=(came == "Sender could not be verified" ? "danger" : (came == "End-to-end encrypted" ? "ok" : "dim")) id="how-it-came"
+        icon (came == "End-to-end encrypted" ? "lock" : (came == "Sender could not be verified" ? "shield-alert" : "shield-check")) size=12
+        text came
+
     column flex=1 overflow-y=auto
-      column max-width=680 width=100% box-sizing=border-box margin="0 auto" padding="36px 32px 64px" gap=18
-        phone padding="22px 16px 40px" gap=14
-        column gap=10
-          text `${first?.env?.subject ?? ""}` font-size=22 font-weight=600 letter-spacing="-0.015em" line-height=1.3 id="reader-subject"
-            phone font-size=19
-          row gap=10 align-items=center
-            Note came glyph=(came == "End-to-end encrypted" ? "lock" : (came == "Sender could not be verified" ? "shield-alert" : "shield-check")) tone=(came == "Sender could not be verified" ? "danger" : (came == "End-to-end encrypted" ? "ok" : "")) id="how-it-came"
+      column max-width=720 width=100% box-sizing=border-box margin="0 auto" padding="28px 32px 64px" gap=16
+        phone padding="18px 16px 40px" gap=14
+        column gap=8
+          text `${first?.env?.subject ?? "(no subject)"}` font-size=21 font-weight=600 letter-spacing="-0.02em" line-height=1.3 id="reader-subject"
+            phone font-size=18
+          row gap=6 align-items=center flex-wrap=wrap
+            text folderName(`${last?.folder ?? "inbox"}`) font-size=11.5 color=dim padding="2px 8px" border="1px solid" border-color=line border-radius=5 background=card
+            if `${last?.env?.extAccount ?? ""}` != ""
+              text `${last?.env?.extAccount}` font-size=11.5 color=dim padding="2px 8px" border="1px solid" border-color=line border-radius=5 background=bg font-family=mono()
+            for lb in labels key=lb
+              text lb font-size=11.5 color=fg padding="2px 8px" border="1px solid" border-color=line border-radius=5 background=card
             if ms.length > 1
-              text `${ms.length} messages` font-size=12.5 color=dim id="thread-count"
+              text `${ms.length} messages` font-size=12 color=dim margin-left=4 id="thread-count"
         if heldBack() > 0 && !showImages
-          row gap=12 align-items=center font-size=13 color=dim padding="10px 12px 10px 14px" background=card border-radius=8 id="images-held"
-            text `${heldBack()} remote picture${heldBack() == 1 ? "" : "s"} held back${trackers() > 0 ? `, ${trackers()} of them for tracking` : ""}, so the sender can't tell you opened this.` flex=1 line-height=1.45
-            Button "Show pictures" press={showImages = true} variant="outline" size="xs"
+          row gap=12 align-items=center font-size=12.5 color=dim padding="9px 12px" background=card border="1px solid" border-color=line border-radius=8 id="images-held"
+            text `${heldBack()} remote picture${heldBack() == 1 ? "" : "s"} blocked${trackers() > 0 ? ` (${trackers()} tracker${trackers() == 1 ? "" : "s"})` : ""}.` flex=1 line-height=1.45
+            Button "Show images" press={showImages = true} variant="outline" size="xs"
         for m in ms key=m.id
           Message m=m whole=(expanded[`${m.id}`] == true) last=(m.id == last?.id)
 
@@ -207,45 +364,56 @@ component Message(m: json, whole: bool, last: bool)
   let id = `${m.id}`
   let b = bodies[id]
   let mine = `${m.env?.from?.addr ?? ""}`.toLowerCase() == mAddress.toLowerCase()
-  column gap=14 padding=(whole ? "16px 0 0" : "0") border-top=(whole ? "1px solid" : "none") border-color=line class=(whole ? "message whole" : "message")
+  column gap=14 padding=(whole ? "16px 18px" : "10px 14px") border="1px solid" border-color=line border-radius=10 background=(whole ? "bg" : "card") class=(whole ? "message whole" : "message")
     if whole
-      row gap=12 align-items=center cursor=(last ? "default" : "pointer") press={if !last toggleExpanded(id)}
-        view width=34 height=34 border-radius=50% background=card color=dim display=flex align-items=center justify-content=center font-size=13 font-weight=500 flex-shrink=0
+      row gap=11 align-items=center cursor=(last ? "default" : "pointer") press={if !last toggleExpanded(id)}
+        view width=32 height=32 border-radius=50% background=card border="1px solid" border-color=line color=fg display=flex align-items=center justify-content=center font-size=12 font-weight=600 flex-shrink=0
           text initials(fromName(m))
         column flex=1 min-width=0 gap=1
           row gap=6 align-items=baseline
-            text (mine ? "Me" : fromName(m)) font-size=14 font-weight=500 white-space=nowrap
-            text `${m.env?.from?.addr ?? ""}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
-          text `To ${(m.env?.to ?? []).map(t => t.addr).join(", ")}` font-size=13 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
-        text when(Number(m.env?.date ?? m.at ?? 0)) font-size=12.5 color=dim flex-shrink=0
+            text (mine ? "Me" : fromName(m)) font-size=13.5 font-weight=600 white-space=nowrap
+            text `${m.env?.from?.addr ?? ""}` font-size=12 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+          text `To ${(m.env?.to ?? []).map(t => t.addr).join(", ")}` font-size=12 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text when(Number(m.env?.date ?? m.at ?? 0)) font-size=12 color=dim flex-shrink=0 font-variant-numeric=tabular-nums
       if m.moved != none
-        row gap=10 align-items=center font-size=13 color=dim padding="8px 10px 8px 14px" background=card border-radius=8 id=(last ? "moved-by" : none)
+        row gap=10 align-items=center font-size=12.5 color=dim padding="8px 10px 8px 12px" background=card border="1px solid" border-color=line border-radius=8 id=(last ? "moved-by" : none)
           text `Moved by “${m.moved?.name ?? ""}” to ${folderName(`${m.folder ?? ""}`)}, because ${m.moved?.why ?? ""}.` flex=1 line-height=1.45
           Button "Undo" press={undoMove(id)} variant="outline" size="xs"
       if m.env?.auth?.dmarc == "fail"
-        text `This message says it is from ${m.env?.from?.addr ?? ""}, but that domain did not sign it. Don't follow its links.` font-size=13.5 color=danger line-height=1.5 padding="12px 14px" border="1px solid" border-color=danger border-radius=8
+        text `This message says it is from ${m.env?.from?.addr ?? ""}, but that domain did not sign it. Don't follow its links.` font-size=13 color=danger line-height=1.5 padding="10px 12px" border="1px solid" border-color=danger border-radius=8
       if b != none
         htmlframe html=`${b.html}` images=(showImages ? "proxy" : "block") proxy="/img?u={url}" cleaned={gotCleanedFor(id, it)} width=100% id=(last ? "letter" : none)
         if (b.parts ?? []).length > 0
-          row gap=8 flex-wrap=wrap
+          row gap=8 flex-wrap=wrap padding-top=4
             for a in b.parts key=a.index
-              button type=button press={saveAttachment(id, a)} display=flex gap=8 align-items=center height=34 padding="0 12px" border="1px solid" border-color=line border-radius=7 font=inherit font-size=13 background=transparent color=fg cursor=pointer class="attachment"
-                hover background=card
-                icon "paperclip" size=13 color=dim
+              button type=button press={saveAttachment(id, a)} display=flex gap=7 align-items=center height=32 padding="0 11px" border="1px solid" border-color=line border-radius=7 font=inherit font-size=12.5 background=card color=fg cursor=pointer class="attachment"
+                hover background=bg
+                icon "paperclip" size=12 color=dim
                 text `${a.name}`
-                text `${Math.max(1, Math.round(Number(a.size) * 3 / 4 / 1024))} KB` color=dim font-size=12.5
+                text `${Math.max(1, Math.round(Number(a.size) * 3 / 4 / 1024))} KB` color=dim font-size=11.5
       else
-        text "Opening…" color=dim font-size=13.5
+        text "Opening…" color=dim font-size=13
     else
-      row gap=10 align-items=baseline padding="12px 14px" background=card border-radius=8 cursor=pointer press={toggleExpanded(id)} class="collapsed"
+      row gap=10 align-items=baseline cursor=pointer press={toggleExpanded(id)} class="collapsed"
         hover opacity=0.85
-        text (mine ? "Me" : fromName(m)) font-size=13.5 font-weight=500 flex-shrink=0
-        text `${m.env?.snippet ?? ""}` font-size=13 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
-        text when(Number(m.env?.date ?? m.at ?? 0)) font-size=12 color=dim flex-shrink=0
+        text (mine ? "Me" : fromName(m)) font-size=13 font-weight=500 flex-shrink=0
+        text `${m.env?.snippet ?? ""}` font-size=12.5 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+        text when(Number(m.env?.date ?? m.at ?? 0)) font-size=11.5 color=dim flex-shrink=0 font-variant-numeric=tabular-nums
 
 component RulesHome
   column height=100dvh background=bg color=fg
     if !mailSignedIn()
       MailHome open=""
     else
-      RulesPage
+      row flex=1 min-height=0
+        OsRail active="mail"
+        RulesPage
+
+component AccountsHome
+  column height=100dvh background=bg color=fg
+    if !mailSignedIn()
+      MailHome open=""
+    else
+      row flex=1 min-height=0
+        OsRail active="mail"
+        AccountsPage

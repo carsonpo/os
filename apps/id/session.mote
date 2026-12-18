@@ -19,11 +19,10 @@ state idStale = false
 
 fn signedIn(): bool = idMk != none && !idStale
 
-// After any way of signing in: the server's session is fresh, and a waiting request is answered.
+// After any way of signing in: the server's session is fresh. If a cross-tab approval request
+// (`grantFrag`) is waiting, `ApproveView` now presents the explicit Approve button.
 action afterSignIn
   idStale = false
-  if grantFrag != ""
-    giveGrant()
 
 // What a passkey's answer may send to the back end: its public parts. (Mote's key-bytes check, H460,
 // counts every field of a result that also holds the PRF output as key bytes; these are not.)
@@ -295,6 +294,16 @@ state siTrust = true
 state siStep = 1
 
 action signIn
+  // If the user pasted a whole Emergency Kit snippet ("OSID1 addr words..." or PDF copy) into the
+  // phrase field, extract the address and 12-word seed phrase cleanly before validating.
+  let rawKey = siKey.trim()
+  if rawKey.startsWith("OSID1 ") || rawKey.includes("@")
+    let parsed = kitReadText(rawKey)
+    if parsed != none
+      if siAddress.trim() == "" && `${parsed.address ?? ""}` != ""
+        siAddress = `${parsed.address}`
+      if `${parsed.key ?? ""}` != ""
+        siKey = `${parsed.key}`
   // A phrase with a word off the list, or whose check fails, is said before anything is sent.
   // (Worked out before `fail`: MOTE_PROMPT item 20.)
   let why = osidPhraseProblem(siKey) else "That phrase can't be used."
@@ -513,8 +522,10 @@ fn originOf(app: string): string
 // A grant request in the address, taken out of it before anything else runs.
 state grantFrag = ""
 state grantTargetApp = ""
-state grantForwarding = false
+state grantTargetOrigin = ""
 state grantBusy = false
+state grantApproved = false
+state grantDenied = false
 state grantError = ""
 
 fn grantAppLabel(app: string): string
@@ -527,7 +538,7 @@ fn grantAppLabel(app: string): string
   if app == "" return "OS"
   return app.slice(0, 1).toUpperCase() + app.slice(1)
 
-fn isGrantHandoff(): bool = grantForwarding || grantError != "" || (signedIn() && grantFrag != "")
+fn isGrantHandoff(): bool = grantApproved || grantDenied || grantError != "" || (signedIn() && grantFrag != "")
 
 shape GrantAttempt
   ok: bool
@@ -540,44 +551,51 @@ fn grantRequest(app: string, appPk: bytes): GrantAttempt
 action cancelGrant
   grantFrag = ""
   grantTargetApp = ""
-  grantForwarding = false
+  grantTargetOrigin = ""
   grantBusy = false
+  grantApproved = false
+  grantDenied = false
   grantError = ""
   go("/account")
+
+action denyGrant
+  grantFrag = ""
+  grantBusy = false
+  grantError = ""
+  grantDenied = true
+  time.sleep(100)
+  screen.close()
 
 task takeGrant
   let f = route.takeFragment()
   if f.startsWith("grant1.")
     grantFrag = f
     grantError = ""
+    grantApproved = false
+    grantDenied = false
     let parsed = osidGrantRead(f) else none
     if parsed != none
       grantTargetApp = parsed?.app ?? ""
-    // (The page may be unlocked already, from a kept session: then answer at once.)
-    if idMk != none && !idStale
-      giveGrant()
+      grantTargetOrigin = originOf(parsed?.app ?? "") else ""
 
-// Once this page is signed in or unlocked, a waiting request is answered at once: the app's key
-// and a token, sealed to the app's one-time key, sent to the app's own address.
-watch idMk
-  if idMk != none && !idStale && grantFrag != "" && !grantBusy
-    giveGrant()
-
-action giveGrant
+// Explicit approval action triggered by the user clicking "Approve & continue" on `/approve`.
+// Seals the app key + one-time token to the asking tab's ephemeral X25519 key, delivers it via
+// that app's E2EE grant relay (`/v1/relay/put`), and closes this approval tab automatically.
+action approveGrant
   let mk = idMk
   if mk == none || grantFrag == "" || grantBusy return
   let asked = osidGrantRead(grantFrag) else none
   if asked == none
     grantFrag = ""
     grantTargetApp = ""
-    grantForwarding = false
-    grantError = ""
+    grantTargetOrigin = ""
+    grantError = "That sign-in request was invalid or expired."
     return
   grantBusy = true
   grantError = ""
   grantTargetApp = asked?.app ?? ""
-  grantForwarding = true
   let origin = originOf(asked?.app ?? "") else ""
+  grantTargetOrigin = origin
   if origin == ""
     grantBusy = false
     grantError = `Unknown app "${asked?.app ?? ""}".`
@@ -586,14 +604,10 @@ action giveGrant
   if !res.ok
     grantBusy = false
     if res.kind == "auth" || res.kind == "unauthorized" || res.kind == "forbidden" || res.kind == "denied"
-      // The keys are open here (a kept session) but the server's session has ended: one passkey
-      // touch signs in again (unlockHere, or the password on an untrusted device), and the request,
-      // still waiting, is answered then.
-      grantForwarding = false
       keepDrop("id")
       idStale = true
       return
-    grantError = "Couldn't reach OS to complete sign-in. Try again in a moment."
+    grantError = "Couldn't reach OS to mint the sign-in token. Try again."
     return
   let ak = osidAppKey(mk ?? bytes.new(32), asked?.app ?? "") else err => none
   let answer = ak == none ? "" : (osidGrantAnswer(asked ?? {app: "", appPk: bytes.new(0), state: ""}, origin, ak ?? bytes.new(32), res.token, none, none) else "")
@@ -601,6 +615,17 @@ action giveGrant
     grantBusy = false
     grantError = "Couldn't seal the sign-in handoff on this device. Try again."
     return
+  // Deliver the sealed `take1...` answer directly to the asking app's E2EE relay so this tab
+  // can close cleanly while the original desktop PWA or browser tab unlocks in place.
+  let posted = net.send("POST", `${origin}/v1/relay/put`, {body: {state: asked?.state ?? "", answer}, timeout: 10000}) else err => none
+  if posted != none && posted?.ok == true
+    grantFrag = ""
+    grantBusy = false
+    grantApproved = true
+    time.sleep(150)
+    screen.close()
+    return
+  // Fallback if relay endpoint wasn't reachable: navigate directly with the sealed fragment.
   grantFrag = ""
   grantBusy = false
   go(`${origin}/#${answer}`)

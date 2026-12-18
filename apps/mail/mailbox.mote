@@ -274,7 +274,12 @@ server route GET "/img"(req) requires signedIn limit 600 per minute
 // the account's own mail signing key (not a mailbox's), checked under the key in its handle. And what a device record
 // of this app needs: the account's passkeys' ids.
 
+shape AppSecretSeen
+  rev: number
+  ct: bytes
+
 extern server fn passkeyIdsOf(account: string): string[] at env("ID_BACKEND")
+extern server fn appSecretsOf(account: string, app: string): AppSecretSeen? at env("ID_BACKEND")
 
 model AppChallenge
   hash: string key
@@ -305,3 +310,7 @@ server fn myPasskeys(): string[] requires signedIn
 
 server fn whoAmI(): string requires signedIn
   return me()?.account
+
+server fn myAppSecrets(): AppSecretSeen? requires signedIn
+  let m = me()?
+  return appSecretsOf(m.account, "mail") else err => none

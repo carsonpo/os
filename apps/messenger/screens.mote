@@ -78,6 +78,7 @@ component Door
           text "Write to anyone with an OS address" font-size=20 font-weight=600 letter-spacing="-0.015em"
           text "Opens with your OS account. Every message is encrypted to the people in the conversation and signed by whoever wrote it." font-size=14 color=dim line-height=1.5
         Button "Sign in with OS" press=appSignInWithOs width=100% size="lg"
+      AppWaitingNotice
       text `${mSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13.5 color=danger line-height=1.5 id="said"
 
 // ---- The list beside the conversation

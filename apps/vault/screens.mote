@@ -62,6 +62,7 @@ component Door
         Button "Sign in with OS" press=appSignInWithOs width=100% size="lg" disabled=(vBusy != "")
       if vBusy != ""
         text vBusy font-size=13 color=dim
+      AppWaitingNotice
       text `${vSaid}${appSaid}${failure(appUnlock) ?? ""}${failure(openVault) ?? ""}${failure(appSignInWithOs) ?? ""}` font-size=13.5 color=danger line-height=1.5 id="said"
 
 component Labeled(label: string, hint: string?)

@@ -1,7 +1,7 @@
 // mail.os.software (PLAN.md §7). The back end so far; the mailbox screens come in phase 3 steps 5
 // and 6. Run beside the identity app:
 //   ID_BACKEND=http://localhost:4878 OPERATOR_PK=<b64u> IN_SECRET=… mote dev apps/mail/app.mote --port 4883
-app "Mail" "Your mail" accent=#2563eb routes=paths policy=strict update=ask
+app "Mail" "Your mail" accent=#2563eb routes=paths policy=strict update=ask connect="https://openrouter.ai"
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"
@@ -12,6 +12,9 @@ use "pkg:crypto/records.mote"
 use "pkg:crypto/handle_tests.mote"
 use "pkg:session/keep.mote"
 use "pkg:session/relay.mote"
+use "pkg:session/integrations.mote"
+use "pkg:openrouter/pricing.mote"
+use "pkg:openrouter/explorer.mote"
 use "pkg:crypto/journal.mote"
 use "pkg:journal/store.mote"
 use "pkg:journal/follow.mote"
@@ -22,9 +25,11 @@ use "pkg:rules/rule.mote"
 use "pkg:ai/ai.mote"
 use "pkg:ai/eval.mote"
 use "./mailbox.mote"
+use "./imap.mote"
 use "./send.mote"
 use "./session.mote"
 use "./sync.mote"
+use "./accounts.mote"
 use "./reader.mote"
 use "./write.mote"
 use "./search.mote"
@@ -39,6 +44,8 @@ use "./tests.mote"
 // A new version, when one waits (packages/ui).
 UpdateBar
 
+route "/accounts"
+  AccountsHome
 route "/rules"
   RulesHome
 route "/m/:id"
