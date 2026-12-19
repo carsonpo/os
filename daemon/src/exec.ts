@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Redactor } from "./redact.ts";
@@ -80,7 +80,8 @@ export async function runSandboxedCode(req: ExecRequest, redactor: Redactor, def
     writeFileSync(tempScript, req.code, "utf8");
     argv = [process.execPath || "bun", "run", tempScript];
   } else {
-    argv = ["/bin/zsh", "-lc", req.code];
+    const shellBin = existsSync("/bin/zsh") ? "/bin/zsh" : existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
+    argv = [shellBin, "-c", req.code];
   }
 
   let timedOut = false;
