@@ -5,7 +5,7 @@ import { discoverEnvCorpus, type DiscoveredSecret } from "./env-corpus.ts";
 import { runSandboxedCode } from "./exec.ts";
 import { UnifiedGateway, type GatewayKeys, type ProviderRouting } from "./gateway.ts";
 import { localImapFetchBatch, localImapInspect, localSmtpSend, type ImapConfig, type SmtpConfig } from "./mail.ts";
-import { OptChatV3, type OptChatConfig } from "./optchat.ts";
+import { cutAtClauseBoundary, DEFAULT_OPTCHAT_V3, OptChatV3, type OcKind, type OptChatV3Config } from "./optchat.ts";
 import { PROVIDER_PATTERNS } from "./redact.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 
@@ -49,6 +49,7 @@ export class DaemonRouter {
   readonly climbs = new Map<string, ActiveClimb>();
   private readonly ledgerRoot: string;
   private readonly sandboxRoot: string;
+  private readonly threadsRoot: string;
   private readonly homeDir?: string;
   private syncedKeys: GatewayKeys = {};
   private customScrubRules: Array<{ name: string; value: string }> = [];
@@ -57,11 +58,19 @@ export class DaemonRouter {
   private lastCorpus: DiscoveredSecret[] = [];
   private lastScanFolders: Array<{ alias: string; path: string }> = [];
 
-  constructor(opts: { ledgerRoot: string; sandboxRoot?: string; gateway?: UnifiedGateway; homeDir?: string; autoArmLocalEnv?: boolean }) {
+  constructor(opts: {
+    ledgerRoot: string;
+    sandboxRoot?: string;
+    threadsRoot?: string;
+    gateway?: UnifiedGateway;
+    homeDir?: string;
+    autoArmLocalEnv?: boolean;
+  }) {
     this.ledgerRoot = opts.ledgerRoot;
     this.sandboxRoot = opts.sandboxRoot ?? join(opts.ledgerRoot, "..", "sandbox");
-    this.homeDir = opts.homeDir;
+    this.threadsRoot = opts.threadsRoot ?? join(opts.ledgerRoot, "..", "threads");
     this.gateway = opts.gateway ?? new UnifiedGateway();
+    this.homeDir = opts.homeDir;
     if (opts.autoArmLocalEnv !== false) {
       this.rebuildRedactor();
     }
@@ -95,11 +104,66 @@ export class DaemonRouter {
     return { armedNames: this.gateway.redactor.registeredNames(), discoveredCount: items.length };
   }
 
-  private getOrCreateThread(threadId: string, config?: Partial<OptChatConfig>): OptChatV3 {
-    let t = this.threads.get(threadId);
+  private normalizeKind(raw: unknown): OcKind {
+    const s = String(raw ?? "user").toLowerCase();
+    if (s === "user" || s === "talk" || s === "tool" || s === "echo" || s === "work" || s === "sys" || s === "note") return s;
+    if (s === "assistant") return "talk";
+    if (s === "system") return "sys";
+    return "talk";
+  }
+
+  private getOrCreateThread(threadId: string, config?: Partial<OptChatV3Config>): OptChatV3 {
+    const safeId = threadId.replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 80) || "default";
+    let t = this.threads.get(safeId);
     if (!t) {
-      t = new OptChatV3(config);
-      this.threads.set(threadId, t);
+      const compactorModel = config?.compactorModel ?? DEFAULT_OPTCHAT_V3.compactorModel;
+      const nodeBytes = config?.nodeBytes ?? DEFAULT_OPTCHAT_V3.nodeBytes;
+      const summarize = async ({
+        frozenDigest,
+        localWindow,
+        step,
+      }: {
+        frozenDigest: string;
+        localWindow: string;
+        context: string;
+        step: string;
+        isRetry?: boolean;
+      }): Promise<string> => {
+        if (!this.gateway.hasOpenRouterKey()) {
+          // Offline / unkeyed deterministic fallback respecting clause boundaries.
+          const body = step.split("\n").slice(1).join(" ").replace(/\s+/g, " ").trim();
+          return cutAtClauseBoundary(body || step, nodeBytes);
+        }
+        const sysPart: Record<string, unknown> = {
+          type: "text",
+          text: "You are the OptChat v3 tree compactor. Output ONLY one dense single line within the requested byte limit, preserving exact file paths, node names, PIDs, flags, and numbers. End at a clean clause boundary. Never tag non-user messages as `user:`.",
+          cache_control: { type: "ephemeral" },
+        };
+        const userParts: Array<Record<string, unknown>> = [];
+        if (frozenDigest) {
+          userParts.push({
+            type: "text",
+            text: frozenDigest,
+            cache_control: { type: "ephemeral" },
+          });
+        }
+        userParts.push({
+          type: "text",
+          text: [localWindow, step].filter(Boolean).join("\n\n"),
+        });
+        const res = await this.gateway.chatCompletion({
+          model: compactorModel,
+          messages: [
+            { role: "system", content: [sysPart] },
+            { role: "user", content: userParts },
+          ],
+          max_completion_tokens: 400,
+        });
+        const choices = (res.body.choices as Array<{ message?: { content?: string } }> | undefined) ?? [];
+        return choices[0]?.message?.content?.trim() ?? cutAtClauseBoundary(step, nodeBytes);
+      };
+      t = new OptChatV3(join(this.threadsRoot, safeId), summarize, config);
+      this.threads.set(safeId, t);
     }
     return t;
   }
@@ -395,54 +459,185 @@ export class DaemonRouter {
         }
 
         case "optchat.append": {
-          const thread = this.getOrCreateThread(String(p.threadId), p.config as Partial<OptChatConfig> | undefined);
-          thread.append({
-            role: (p.role as "user" | "assistant" | "tool") ?? "user",
-            content: String(p.content ?? ""),
+          const thread = this.getOrCreateThread(String(p.threadId ?? "default"), p.config as Partial<OptChatV3Config> | undefined);
+          const kind = this.normalizeKind(p.kind ?? p.role);
+          const msg = thread.append(kind, String(p.content ?? p.text ?? ""), {
+            at: typeof p.at === "number" ? p.at : Date.now(),
+            line: typeof p.line === "string" ? p.line : undefined,
+            sig: typeof p.sig === "string" ? p.sig : undefined,
             toolName: typeof p.toolName === "string" ? p.toolName : undefined,
-            status: typeof p.status === "string" ? p.status : undefined,
-            at: Date.now(),
           });
-          const status = thread.buildRequest(String(p.systemPrompt ?? "You are OS Code."));
+          if (p.compact === true) {
+            await thread.compactAll();
+          }
+          const status = thread.buildRequest({ systemPrompt: String(p.systemPrompt ?? "You are OS Code.") });
           return {
             id: req.id,
             ok: true,
             data: {
-              epochId: status.epochId,
+              index: msg.i,
+              duplicate: Boolean(msg.duplicate),
+              freezeIdx: status.freezeIdx,
+              rebalances: status.rebalances,
               frozenBytes: status.frozenBytes,
+              tailBytes: status.tailBytes,
+              notesCount: status.notesCount,
               tailTokens: status.tailTokens,
               needsFold: status.needsFold,
-              messageCount: status.messages.length,
+              messageCount: status.messageCount,
             },
           };
         }
 
+        case "optchat.compact": {
+          const thread = this.getOrCreateThread(String(p.threadId ?? "default"), p.config as Partial<OptChatV3Config> | undefined);
+          await thread.compactAll();
+          const status = thread.buildRequest({ systemPrompt: String(p.systemPrompt ?? "You are OS Code.") });
+          return {
+            id: req.id,
+            ok: true,
+            data: {
+              freezeIdx: status.freezeIdx,
+              rebalances: status.rebalances,
+              frozenBytes: status.frozenBytes,
+              tailBytes: status.tailBytes,
+              notesCount: status.notesCount,
+              tailTokens: status.tailTokens,
+              needsFold: status.needsFold,
+              messageCount: status.messageCount,
+            },
+          };
+        }
+
+        case "optchat.status": {
+          const thread = this.getOrCreateThread(String(p.threadId ?? "default"), p.config as Partial<OptChatV3Config> | undefined);
+          const status = thread.buildRequest({ systemPrompt: String(p.systemPrompt ?? "You are OS Code.") });
+          const blocks = thread.renderBlocks();
+          return {
+            id: req.id,
+            ok: true,
+            data: {
+              freezeIdx: status.freezeIdx,
+              rebalances: status.rebalances,
+              frozenBytes: status.frozenBytes,
+              tailBytes: status.tailBytes,
+              notesCount: status.notesCount,
+              tailTokens: status.tailTokens,
+              needsFold: status.needsFold,
+              messageCount: status.messageCount,
+              lastStamp: blocks.lastStamp,
+              compactorDigestBytes: Buffer.byteLength(thread.compactorFrozenDigest(), "utf8"),
+            },
+          };
+        }
+
+        case "optchat.zoom": {
+          const thread = this.getOrCreateThread(String(p.threadId ?? "default"), p.config as Partial<OptChatV3Config> | undefined);
+          const out = thread.zoom(Number(p.id ?? 0), Number(p.n ?? 1));
+          return { id: req.id, ok: true, data: { text: out } };
+        }
+
+        case "optchat.date": {
+          const thread = this.getOrCreateThread(String(p.threadId ?? "default"), p.config as Partial<OptChatV3Config> | undefined);
+          const out = thread.date(Number(p.id ?? 0));
+          return { id: req.id, ok: true, data: { iso: out } };
+        }
+
         case "optchat.turn": {
-          const thread = this.getOrCreateThread(String(p.threadId), p.config as Partial<OptChatConfig> | undefined);
-          thread.append({ role: "user", content: String(p.prompt ?? ""), at: Date.now() });
-          const built = thread.buildRequest(String(p.systemPrompt ?? "You are OS Code."));
-          const res = await this.gateway.chatCompletion({
-            model: String(p.model ?? "anthropic/claude-opus-4.6"),
-            messages: built.messages,
-            provider: p.provider as ProviderRouting | undefined,
-            reasoning: p.reasoning as { effort?: string; max_tokens?: number; enabled?: boolean } | undefined,
-            max_completion_tokens: typeof p.maxTokens === "number" ? p.maxTokens : 8192,
+          const thread = this.getOrCreateThread(String(p.threadId ?? "default"), p.config as Partial<OptChatV3Config> | undefined);
+          const prompt = String(p.prompt ?? "");
+          if (prompt.trim()) {
+            thread.append("user", prompt, { at: Date.now() });
+          }
+          await thread.compactAll();
+          const built = thread.buildRequest({
+            systemPrompt: String(p.systemPrompt ?? "You are OS Code."),
+            cacheControl: p.cacheControl !== false,
+            modelContextLimit: typeof p.modelContextLimit === "number" ? p.modelContextLimit : 200_000,
           });
-          const choices = (res.body.choices as Array<{ message?: { content?: string; reasoning?: string } }> | undefined) ?? [];
-          const reply = choices[0]?.message?.content ?? "";
-          thread.append({ role: "assistant", content: reply, at: Date.now() });
+          const messages: Array<Record<string, unknown>> = [...built.messages];
+          const extraTools = Array.isArray(p.tools) ? (p.tools as Array<Record<string, unknown>>) : [];
+          const tools = [...built.tools, ...extraTools];
+
+          let reply = "";
+          let reasoning = "";
+          let usage: Record<string, unknown> = {};
+          const redactedHits = new Set<string>();
+          const toolCallsLog: Array<{ name: string; args: Record<string, unknown>; result: string }> = [];
+
+          for (let round = 0; round < 5; round++) {
+            const res = await this.gateway.chatCompletion({
+              model: String(p.model ?? "anthropic/claude-opus-4.6"),
+              messages,
+              tools,
+              provider: p.provider as ProviderRouting | undefined,
+              reasoning: p.reasoning as { effort?: string; max_tokens?: number; enabled?: boolean } | undefined,
+              max_completion_tokens: typeof p.maxTokens === "number" ? p.maxTokens : 8192,
+            });
+            for (const h of res.redactedHits) redactedHits.add(h);
+            usage = (res.body.usage as Record<string, unknown> | undefined) ?? usage;
+            const choices = (res.body.choices as Array<{
+              message?: {
+                content?: string | null;
+                reasoning?: string;
+                tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+              };
+            }> | undefined) ?? [];
+            const msg = choices[0]?.message;
+            reply = msg?.content ?? "";
+            reasoning = msg?.reasoning ?? reasoning;
+            const tcs = msg?.tool_calls ?? [];
+            if (tcs.length === 0) break;
+
+            // Handle built-in OptChat zoom/date drill-down tools automatically in-loop
+            const handledAll = tcs.every((tc) => tc.function?.name === "optchat_zoom" || tc.function?.name === "optchat_date");
+            if (!handledAll) break;
+            messages.push({ role: "assistant", content: msg?.content ?? null, tool_calls: tcs });
+            for (const tc of tcs) {
+              const fnName = tc.function?.name ?? "";
+              let args: Record<string, unknown> = {};
+              try {
+                args = JSON.parse(tc.function?.arguments ?? "{}") as Record<string, unknown>;
+              } catch {
+                args = {};
+              }
+              const result =
+                fnName === "optchat_zoom"
+                  ? thread.zoom(Number(args.id ?? 0), Number(args.n ?? 1))
+                  : thread.date(Number(args.id ?? 0));
+              toolCallsLog.push({ name: fnName, args, result });
+              messages.push({ role: "tool", tool_call_id: tc.id ?? `call_${round}`, content: result });
+            }
+          }
+
+          if (reply) {
+            thread.append("talk", reply, { at: Date.now() });
+          }
+          const promptToks = Number((usage as { prompt_tokens?: number }).prompt_tokens ?? 0);
+          const cachedToks = Number(
+            ((usage as { prompt_tokens_details?: { cached_tokens?: number } }).prompt_tokens_details?.cached_tokens ?? 0),
+          );
+          const needsFold =
+            promptToks > 0
+              ? thread.shouldSlideFold(promptToks, Math.ceil(built.frozenBytes / 4), typeof p.modelContextLimit === "number" ? p.modelContextLimit : 200_000)
+              : built.needsFold;
           return {
             id: req.id,
             ok: true,
             data: {
               reply,
-              reasoning: choices[0]?.message?.reasoning ?? "",
-              usage: res.body.usage ?? {},
-              epochId: built.epochId,
+              reasoning,
+              usage,
+              cachedTokens: cachedToks,
+              freezeIdx: built.freezeIdx,
+              rebalances: built.rebalances,
               frozenBytes: built.frozenBytes,
+              tailBytes: built.tailBytes,
+              notesCount: built.notesCount,
               tailTokens: built.tailTokens,
-              needsFold: built.needsFold,
-              redactedHits: res.redactedHits,
+              needsFold,
+              toolCalls: toolCallsLog,
+              redactedHits: Array.from(redactedHits),
             },
           };
         }

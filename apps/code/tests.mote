@@ -74,3 +74,14 @@ test "optchat v3 & openrouter pricing: frozen prefix compaction, clause cut, fol
   expect est.mainStep > 0 && est.mainStep < est.mainFold
   expect est.compactorPerMsg < est.mainStep
   expect est.estHour > 0
+
+  // Deduplicated <notes> and condensed compactor <tree-digest>.
+  let noteMsgs: Oc3Msg[] = [
+    {i: 0, kind: "note", text: "Keep FP32 parity on all gates.", at: 1000, line: none, sig: none},
+    {i: 1, kind: "note", text: "Keep FP32 parity on all gates.", at: 2000, line: none, sig: none}
+  ]
+  let notesOut = oc3DedupeNotes(noteMsgs, 4096)
+  expect notesOut.includes("<notes>")
+  expect notesOut.split("Keep FP32 parity").length == 2
+  let digestOut = oc3CompactorDigest(st1, nodes, notesOut)
+  expect digestOut.includes("<tree-digest>") && digestOut.includes("<notes>")

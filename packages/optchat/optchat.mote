@@ -197,6 +197,44 @@ fn oc3PollSpan(nodes: json, parts: Oc3Part[], k: number): number
   // Collapse when at least 3 repeated cycles (6+ parts) with unchanged results occurred.
   return span >= 6 && unchanged >= 2 ? span : 0
 
+// Renders deduplicated `<notes>` from unique note messages (never tagged `user:`).
+fn oc3DedupeNotes(msgs: Oc3Msg[], budgetBytes: number): string
+  let seen: json = {}
+  let lines: string[] = []
+  let size = 0
+  for m in msgs
+    if m.kind != "note" continue
+    let clean = oc3Flat(m.text).trim()
+    let key = clean.toLowerCase()
+    if key == "" || seen[key] == true continue
+    seen[key] = true
+    let line = `[${oc3Stamp(m.at)}] note: ${oc3ClauseCut(clean, 600)}`
+    if size + oc3Size(line) + 1 > budgetBytes && lines.length > 0 break
+    lines.push(line)
+    size += oc3Size(line) + 1
+  return lines.length == 0 ? "" : `<notes>\n${lines.join("\n")}\n</notes>`
+
+// Renders a condensed, epoch-frozen `<tree-digest>` for the compactor so it gets high KV prompt
+// cache hits without ingesting the full `<chat>` buffer on every summarization call.
+fn oc3CompactorDigest(st: Oc3ViewState, nodes: json, notesBlock: string): string
+  let out: string[] = []
+  if notesBlock != ""
+    out.push(notesBlock)
+  let lines: string[] = []
+  let limit = Math.min(st.freezeIdx, st.parts.length)
+  let k = 0
+  while k < limit
+    let p = st.parts[k]
+    let n = oc3NodeOf(nodes, p)
+    if n != none
+      let combined = oc3Flat(`${n.user != "" ? `${n.user} ` : ""}${n.text}`).trim()
+      if combined != ""
+        lines.push(`${oc3Start(p)}+${oc3Span(p.l)}|${oc3ClauseCut(combined, 140)}`)
+    k += 1
+  if lines.length > 0
+    out.push(`<tree-digest>\n${lines.join("\n")}\n</tree-digest>`)
+  return out.join("\n")
+
 // Verbatim <recent-orders> block placed AFTER <chat> (never before!) with per-message cap so
 // one large user paste never drops earlier directives.
 fn oc3RecentOrders(msgs: Oc3Msg[], budgetBytes: number): string
@@ -221,19 +259,23 @@ fn oc3RenderSplit(st: Oc3ViewState, nodes: json): {frozen: string, tail: string}
   let frozenLines: string[] = ["<chat>"]
   let tailLines: string[] = []
   let hour = -1
+  let lastAt = 0
   let k = 0
   while k < st.parts.length
     let inFrozen = k < st.freezeIdx
     let target = inFrozen ? frozenLines : tailLines
     let n = oc3NodeOf(nodes, st.parts[k])
-    if n != none && oc3Hour(n.at) != hour
-      hour = oc3Hour(n.at)
-      target.push(`── ${oc3Stamp(hour * 3600000)} ──`)
+    if n != none
+      if n.at > lastAt lastAt = n.at
+      if oc3Hour(n.at) != hour
+        hour = oc3Hour(n.at)
+        target.push(`── ${oc3Stamp(hour * 3600000)} ──`)
     let poll = inFrozen ? 0 : oc3PollSpan(nodes, st.parts, k)
     if poll > 0
       let last = st.parts[k + poll - 1]
       let firstN = oc3NodeOf(nodes, st.parts[k])
       let lastN = oc3NodeOf(nodes, last)
+      if lastN != none && lastN.at > lastAt lastAt = lastN.at
       target.push(`${oc3Start(st.parts[k])}–${oc3Start(last)}|polled ${Math.floor(poll / 2)}× (${oc3Stamp(firstN?.at ?? 0)}→${oc3Stamp(lastN?.at ?? 0)}): ${oc3Flat(firstN?.text ?? "")}`)
       k += poll
     else
@@ -247,5 +289,10 @@ fn oc3RenderSplit(st: Oc3ViewState, nodes: json): {frozen: string, tail: string}
         if n.text != ""
           target.push(`${oc3Start(p)}+${oc3Span(p.l)}|${oc3Flat(n.text)}`)
       k += 1
+  if lastAt > 0 && tailLines.length > 0
+    let lastStamp = oc3Stamp(lastAt)
+    let li = tailLines.length - 1
+    if !tailLines[li].includes(lastStamp)
+      tailLines[li] = `${tailLines[li]} [${lastStamp}]`
   tailLines.push("</chat>")
   return {frozen: frozenLines.join("\n") + "\n", tail: tailLines.join("\n")}

@@ -34,6 +34,11 @@ export class UnifiedGateway {
     });
   }
 
+  /** Returns true if an OpenRouter API key is currently synced in memory. */
+  hasOpenRouterKey(): boolean {
+    return Boolean(this.keys.openrouter && this.keys.openrouter.trim().length > 0);
+  }
+
   /** Ingests keys synced over E2EE from ID OS into memory only and registers them in the redactor. */
   syncKeys(next: GatewayKeys): void {
     this.keys = { ...this.keys, ...next };

@@ -271,6 +271,7 @@ async function main(): Promise<void> {
     const router = new DaemonRouter({
       ledgerRoot: join(stateDir, "climbs"),
       sandboxRoot: join(stateDir, "sandbox"),
+      threadsRoot: join(stateDir, "threads"),
     });
     const stopSignal = { stopped: false };
     const handleStop = (sig: string) => {

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { generateKeyPairSync, randomBytes, sign, verify } from "node:crypto";
 import { createPairing, ephemeralHandshake, generateDaemonIdentity, openRpcReply, openRpcRequest, sealRpcRequest, verifyPairingTag } from "./crypto.ts";
 import { Redactor } from "./redact.ts";
-import { cutAtClauseBoundary, OptChatV3 } from "./optchat.ts";
+import { cutAtClauseBoundary, formatCompactToolLine, OptChatV3 } from "./optchat.ts";
+import { UnifiedGateway } from "./gateway.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 import { checkBudget, evaluateGate, HashChainedLedger, isProtectedPath, nodesDueForReap, type ClimbSpec, type ComputeNode } from "./climb.ts";
 import { addRelaysToConfig, DEFAULT_RELAYS, loadDaemonConfig, loadOrCreateIdentity, signRelayMessage } from "./relay-client.ts";
@@ -597,6 +598,228 @@ describe("All-in-One Daemon: Sandboxed Code Exec, Local IMAP Parser, Multi-Relay
       expect(plist).toContain(dir);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OptChat v3 Feedback Upgrades: Deduplicated Notes, Compact +1 Tools, Sleep Collapse, Compactor Cache & Live Router", () => {
+  test("deduplicates repeated notes into <notes>, compacts verbose +1 tool calls (preserving zoom verbatim), collapses empty sleeps, and stamps tail", async () => {
+    const dir = tempDir("oc3-fb");
+    try {
+      const oc = new OptChatV3(dir, async ({ step }) => cutAtClauseBoundary(step, 160), {
+        nodeBytes: 240,
+        viewSoftBytes: 4000,
+        viewHardBytes: 6000,
+      });
+      const baseAt = Date.UTC(2026, 11, 19, 18, 0, 0);
+
+      // 1. Re-injecting the same cross-chat memory 6 times yields 1 deduplicated <notes> entry, zero <chat> spam, never `user:`.
+      const mem = "Move hub off RunPod; dev2 rsync to cdn.tokendelivery.ai; Opus halts & cost caps enabled.";
+      for (let i = 0; i < 6; i++) {
+        const res = oc.append("note", mem, { at: baseAt + i * 60_000 });
+        expect(res.duplicate).toBe(i > 0);
+      }
+      expect(oc.notes.size).toBe(1);
+      expect(oc.root.length).toBe(0);
+
+      // 2. Verbose multi-line bash JSON is compacted at +1 with auto-extracted node/path & sig, while zoom(id, 1) stays verbatim.
+      const rawCmd = JSON.stringify({
+        command: "ssh h100-1x-8a49 'ps aux | grep ptxas && tail -n 20 /tmp/build.log && nvidia-smi --query-gpu=utilization.gpu'",
+      });
+      const mTool = oc.append("tool", `bash: ${rawCmd}`, { at: baseAt + 120_000 });
+      const fmt = formatCompactToolLine(`bash: ${rawCmd}`);
+      expect(fmt.line).toContain("h100-1x-8a49");
+      expect(fmt.line.length).toBeLessThan(rawCmd.length);
+      expect(oc.zoom(mTool.i, 1)).toContain("nvidia-smi --query-gpu=utilization.gpu");
+      oc.append("talk", "Waiting for compile step to settle.", { at: baseAt + 125_000 });
+
+      // 3. Consecutive standalone sleep + empty <output></output> collapse into one `slept` span.
+      const sAt = baseAt + 180_000;
+      for (let k = 0; k < 4; k++) {
+        oc.append("tool", 'bash: {"command":"sleep 90"}', { at: sAt + k * 90_000 });
+        oc.append("echo", "<output> </output>", { at: sAt + k * 90_000 + 1000 });
+      }
+      oc.append("talk", "Now polling build status.", { at: baseAt + 700_000 });
+      // 4. Interleaved sleep + empty output + repeating status check collapses into one `polled` span.
+      const pAt = baseAt + 900_000;
+      for (let k = 0; k < 3; k++) {
+        oc.append("tool", 'bash: {"command":"sleep 60"}', { at: pAt + k * 60_000 });
+        oc.append("echo", "<output></output>", { at: pAt + k * 60_000 + 500 });
+        oc.append("tool", `bash: ${rawCmd}`, { at: pAt + k * 60_000 + 1000 });
+        oc.append("echo", "echo: (no change) build still running", { at: pAt + k * 60_000 + 2000 });
+      }
+
+      const blocks = oc.renderBlocks();
+      expect(blocks.notes).toContain("<notes>");
+      expect(blocks.notes).toContain("(×6)");
+      expect(blocks.notes).not.toContain("user:");
+      expect(blocks.tail).toContain("slept 4×");
+      expect(blocks.tail).toContain("360s total");
+      expect(blocks.tail).toContain("polled ");
+      // Tail line contains the latest compact UTC timestamp (already in poll range), and a regular tail line gets [MM-DD HH:MMZ]
+      expect(blocks.lastStamp).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}Z$/);
+      expect(blocks.tail).toContain(blocks.lastStamp);
+      oc.append("echo", "build complete: draft.ptx emitted", { at: pAt + 300_000 });
+      const blocksFinal = oc.renderBlocks();
+      expect(blocksFinal.tail).toContain(`[${blocksFinal.lastStamp}]`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("compactor receives a condensed, epoch-frozen <tree-digest> that stays byte-identical for KV prompt caching", async () => {
+    const dir = tempDir("oc3-compactor-cache");
+    try {
+      const seenFrozenDigests: string[] = [];
+      const seenLocalWindows: string[] = [];
+      const oc = new OptChatV3(
+        dir,
+        async ({ frozenDigest, localWindow, step }) => {
+          seenFrozenDigests.push(frozenDigest);
+          seenLocalWindows.push(localWindow);
+          return cutAtClauseBoundary(`sum: ${step.split("\n").slice(1).join(" ")}`, 140);
+        },
+        { nodeBytes: 180, viewSoftBytes: 1800, viewHardBytes: 3600 },
+      );
+
+      const baseAt = Date.UTC(2026, 11, 19, 19, 0, 0);
+      oc.append("note", "Standing rule: verify numeric parity before promoting kernels.", { at: baseAt });
+      for (let i = 0; i < 40; i++) {
+        oc.append("tool", `bench kernel_${i}`, { at: baseAt + i * 10_000, line: `tool: bench[k=${i}]`, sig: `b-${i}` });
+        oc.append("echo", `result kernel_${i} median ${(50 + i * 0.2).toFixed(2)} ms/step details `.repeat(6), { at: baseAt + i * 10_000 + 2000 });
+      }
+      await oc.compactAll();
+      expect(oc.freezeIdx).toBeGreaterThan(0);
+
+      // Clear trace, then add 8 more long messages that trigger multiple compactor calls within the same frozen epoch.
+      seenFrozenDigests.length = 0;
+      seenLocalWindows.length = 0;
+      const fullFrozenBytes = Buffer.byteLength(oc.renderBlocks().frozen, "utf8");
+      for (let j = 0; j < 8; j++) {
+        oc.append("echo", `epoch_turn_${j} long kernel profile output with exact timings `.repeat(6), { at: baseAt + (50 + j) * 10_000 });
+      }
+      await oc.compactAll();
+
+      expect(seenFrozenDigests.length).toBeGreaterThanOrEqual(4);
+      // Every compactor call in this epoch got the EXACT SAME frozenDigest (100% cacheable prefix)!
+      const firstDigest = seenFrozenDigests[0]!;
+      expect(firstDigest).toContain("<notes>");
+      expect(firstDigest).toContain("<tree-digest>");
+      for (const d of seenFrozenDigests) {
+        expect(d).toBe(firstDigest);
+      }
+      // Condensed digest is meaningfully smaller than full frozen <chat> (or bounded cleanly)
+      expect(Buffer.byteLength(firstDigest, "utf8")).toBeLessThanOrEqual(fullFrozenBytes + 256);
+      // Local window is bounded to <= 8 lines (plus 2 wrapper tags)
+      for (const w of seenLocalWindows) {
+        if (w) expect(w.split("\n").length).toBeLessThanOrEqual(10);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("DaemonRouter wires optchat.append, optchat.zoom, optchat.date, and cached optchat.turn with automatic zoom tool calls", async () => {
+    const root = tempDir("oc3-router");
+    try {
+      const capturedReqs: Array<{ model: string; messages: Array<Record<string, unknown>>; tools?: Array<Record<string, unknown>> }> = [];
+      const gw = new UnifiedGateway();
+      gw.syncKeys({ openrouter: ["sk", "or", "v1", "mocktestkey1234567890abcdef"].join("-") });
+
+      let callNum = 0;
+      gw.chatCompletion = async (req) => {
+        capturedReqs.push({ model: req.model, messages: req.messages, tools: req.tools });
+        callNum++;
+        // Compactor calls (no tools) return a concise line
+        if (!req.tools || req.tools.length === 0) {
+          return {
+            body: { choices: [{ message: { content: "echo: compressed summary line ok" } }], usage: { prompt_tokens: 100, completion_tokens: 12 } },
+            redactedHits: [],
+          };
+        }
+        // First main turn asks to zoom message 0; second returns final answer
+        if (callNum === 1 || !req.messages.some((m) => m.role === "tool")) {
+          return {
+            body: {
+              choices: [
+                {
+                  message: {
+                    content: null,
+                    tool_calls: [{ id: "tc_zoom_1", type: "function", function: { name: "optchat_zoom", arguments: '{"id":0,"n":1}' } }],
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 500, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 350 } },
+            },
+            redactedHits: [],
+          };
+        }
+        return {
+          body: {
+            choices: [{ message: { content: "Zoomed message 0 and verified kernel target." } }],
+            usage: { prompt_tokens: 620, completion_tokens: 18, prompt_tokens_details: { cached_tokens: 500 } },
+          },
+          redactedHits: [],
+        };
+      };
+
+      const router = new DaemonRouter({
+        ledgerRoot: join(root, "climbs"),
+        threadsRoot: join(root, "threads"),
+        gateway: gw,
+        autoArmLocalEnv: false,
+      });
+
+      const a1 = await router.handle({
+        id: "o1",
+        t: "optchat.append",
+        payload: { threadId: "t-main", kind: "tool", content: 'bash: {"command":"ssh h100-1x-8a49 cat /tmp/target.txt"}' },
+      });
+      expect(a1.ok).toBe(true);
+      expect(a1.data?.index).toBe(0);
+
+      const n1 = await router.handle({
+        id: "o2",
+        t: "optchat.append",
+        payload: { threadId: "t-main", kind: "note", content: "Global constraint: keep precision FP32." },
+      });
+      const n2 = await router.handle({
+        id: "o3",
+        t: "optchat.append",
+        payload: { threadId: "t-main", kind: "note", content: "Global constraint: keep precision FP32." },
+      });
+      expect(n1.data?.duplicate).toBe(false);
+      expect(n2.data?.duplicate).toBe(true);
+      expect(n2.data?.notesCount).toBe(1);
+
+      const z = await router.handle({ id: "o4", t: "optchat.zoom", payload: { threadId: "t-main", id: 0, n: 1 } });
+      expect(z.ok).toBe(true);
+      expect(String(z.data?.text)).toContain("/tmp/target.txt");
+
+      const d = await router.handle({ id: "o5", t: "optchat.date", payload: { threadId: "t-main", id: 0 } });
+      expect(d.ok).toBe(true);
+      expect(String(d.data?.iso)).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+
+      const turn = await router.handle({
+        id: "o6",
+        t: "optchat.turn",
+        payload: { threadId: "t-main", prompt: "Inspect message 0 and summarize.", model: "anthropic/claude-opus-4.6" },
+      });
+      expect(turn.ok).toBe(true);
+      expect(turn.data?.reply).toBe("Zoomed message 0 and verified kernel target.");
+      expect(turn.data?.cachedTokens).toBe(500);
+      const tcalls = turn.data?.toolCalls as Array<{ name: string; result: string }>;
+      expect(tcalls.length).toBe(1);
+      expect(tcalls[0]?.name).toBe("optchat_zoom");
+      expect(tcalls[0]?.result).toContain("/tmp/target.txt");
+
+      // Verify Anthropic/OpenRouter ephemeral cache_control breakpoint was attached to system + notes!
+      const mainReq = capturedReqs.find((r) => r.tools && r.tools.length > 0)!;
+      const sysContent = mainReq.messages[0]?.content as Array<{ text?: string; cache_control?: { type?: string } }>;
+      expect(sysContent[0]?.cache_control?.type).toBe("ephemeral");
+      expect(sysContent[0]?.text).toContain("<notes>");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
