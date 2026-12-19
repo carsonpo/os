@@ -1,7 +1,7 @@
 // Chat's screens (PLAN.md §24.5.7 + NEXT_UP_PLAN §9.2): built on Mote's AI/Chat kit, the
 // shared OsRail, global ID OS keys, and the shared OpenRouter Explorer & Provider Switcher.
 
-fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("settings"), icon("copy"), icon("refresh-cw"), icon("pencil"), icon("pin"), icon("pin-off"), icon("trash-2"), icon("square"), icon("arrow-up"), icon("chevron-left"), icon("chevron-right"), icon("star"), icon("key-round"), icon("globe"), icon("folder"), icon("sliders-horizontal"), icon("sparkles"), icon("paperclip"), icon("x")]
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("settings"), icon("copy"), icon("refresh-cw"), icon("pencil"), icon("pin"), icon("pin-off"), icon("trash-2"), icon("square"), icon("arrow-up"), icon("chevron-left"), icon("chevron-right"), icon("star"), icon("key-round"), icon("globe"), icon("folder"), icon("sliders-horizontal"), icon("sparkles"), icon("paperclip"), icon("x"), icon("terminal"), icon("laptop")]
 state glyphsNamed: string[] = glyphs()
 
 fn openConvId(): string = route.path.startsWith("/c/") ? route.path.slice(3) : ""
@@ -81,6 +81,7 @@ component Chats
         else
           Conversation conv=conv
     OpenRouterExplorer open=orExplorerOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=currentModel config=effectiveOrConfig() title="Choose Model & Providers" select=modelPicked saveConfig=saveLocalOrConfig
+    ChatLinkDialog
 
 component ConvRow(c: json, here: bool)
   a href=`/c/${c.id}` display=flex gap=8 align-items=center padding="9px 16px" text-decoration=none color=fg background=(here ? "card" : "transparent") font-size=14
@@ -168,6 +169,12 @@ component Conversation(conv: json)
                     text streamModel
                   if searchingWeb
                     text "Searching the web…" font-size=12.5 color=dim
+                  if runningToolLabel != ""
+                    row gap=8 align-items=center padding="6px 10px" border="1px solid" border-color=line border-radius=8 background=card font-size=12.5
+                      icon "terminal" size=14 color=dim
+                      text runningToolLabel color=dim
+                  if streamToolRuns.length > 0
+                    ToolRunsBlock runs=streamToolRuns
                   if streamReasoning != ""
                     Reasoning isStreaming=(streamText == "") defaultOpen=true
                       ReasoningTrigger isStreaming=(streamText == "") duration=streamReasonSec
@@ -189,6 +196,7 @@ component Turn(conv: json, m: json)
   let i = sibs.findIndex(x => x.id == m.id)
   let sources: json[] = m.sources ?? []
   let files: json[] = m.files ?? []
+  let tools: json[] = m.tools ?? []
   view class=`msg ${m.role}`
     Message from=(m.role == "user" ? "user" : "assistant")
       MessageContent
@@ -224,6 +232,8 @@ component Turn(conv: json, m: json)
               SourcesContent
                 for src in sources key=src.url
                   Source href=`${src.url}` title=`${src.title}`
+          if tools.length > 0
+            ToolRunsBlock runs=tools
           MessageResponse text=`${m.text}`
         MessageToolbar
           row align-items=center gap=0 role=group aria-label="Versions"
@@ -256,12 +266,65 @@ action prompted(p: {text: string, files: {id: string, name: string, type: string
   draft = p.text
   send()
 
+component ToolRunsBlock(runs: json[])
+  column gap=8 margin="4px 0 8px"
+    for r in runs key=r.id
+      column gap=6 padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=card font-size=12.5
+        row gap=8 align-items=center
+          icon "terminal" size=13 color=dim
+          text `${r.name ?? r.runtime}` font-family=mono() font-weight=600 font-size=12
+          if r.ok == true
+            text `exit 0 · ${Number(r.durationMs ?? 0)}ms` font-size=11.5 color=ok font-family=mono()
+          else
+            text `exit ${Number(r.exitCode ?? 1)}${r.timedOut == true ? " (timeout)" : ""} · ${Number(r.durationMs ?? 0)}ms` font-size=11.5 color=danger font-family=mono()
+        if `${r.code ?? ""}` != ""
+          text `${r.code}` font-family=mono() font-size=11.5 color=dim white-space=pre-wrap padding="6px 8px" border-radius=6 background=bg max-height=140 overflow-y=auto
+        if `${r.stdout ?? ""}` != ""
+          text `${r.stdout}` font-family=mono() font-size=11.5 color=fg white-space=pre-wrap padding="6px 8px" border-radius=6 background=bg max-height=200 overflow-y=auto
+        if `${r.stderr ?? ""}` != ""
+          text `${r.stderr}` font-family=mono() font-size=11.5 color=danger white-space=pre-wrap padding="6px 8px" border-radius=6 background=bg max-height=140 overflow-y=auto
+
+component ChatLinkDialog
+  Dialog open=chatLinkOpen title="Link Local Mac Daemon (os-daemon)"
+    column gap=14
+      text "Run code (Python, Bun/TS, Shell) directly on your Mac from Chat using the all-in-one os-daemon background service. Outputs are scrubbed for secrets before reaching any LLM." font-size=13 color=dim line-height=1.5
+      column gap=4 padding="10px 12px" border-radius=8 background=bg border="1px solid" border-color=line font-family=mono() font-size=12 color=fg
+        text "os-daemon service install"
+        text "os-daemon link"
+      column gap=6
+        text "16-character Pair Code" font-size=12.5 font-weight=500
+        OsField value=chatPairCode placeholder="abcd-efgh-ijkl-mnop" code=true
+      column gap=6
+        text "Machine label (optional)" font-size=12.5 font-weight=500
+        OsField value=chatPairName placeholder="My MacBook"
+      if chatLinkSaid != ""
+        text chatLinkSaid font-size=12.5 color=danger
+      row gap=8 justify-content=flex-end
+        Button "Cancel" press={chatLinkOpen = false} variant="ghost" size="sm"
+        Button "Link machine" press=linkChatMachine size="sm"
+      if chatDaemons.length > 0
+        column gap=6 padding-top=10 border-top="1px solid" border-color=line
+          text "Linked machines" font-size=12 font-weight=600 color=dim
+          for d in chatDaemons key=d.id
+            let on = chatDaemonOnline(d)
+            row gap=8 align-items=center padding="6px 10px" border="1px solid" border-color=line border-radius=7 background=bg
+              if on
+                view width=7 height=7 border-radius=50% background=ok
+              else
+                view width=7 height=7 border-radius=50% background=dim
+              column flex=1 min-width=0
+                text d.name font-size=12.5 font-weight=500
+                text `${d.id} · ${on ? "online" : "offline"}` font-size=11 color=dim font-family=mono()
+              Button "Unlink" press={unlinkChatMachine(d.id)} variant="ghost" size="xs"
+
 component Composer(conv: json)
   let current = conv == none ? defaultModel() : `${conv.model}`
   let hasPinned = ((effectiveOrConfig().providerRules ?? {})[current]?.only ?? []).length > 0
+  let actD = activeChatDaemon()
+  let dOnline = chatDaemonOnline(actD)
   column flex-shrink=0 padding="8px 20px 14px"
     view width="min(760px, 100%)" margin="0 auto" id="composer"
-      PromptInput value=draft status=(streaming ? "streaming" : "ready") placeholder="Message (attach images, or toggle web search)…" submit=prompted
+      PromptInput value=draft status=(streaming ? "streaming" : "ready") placeholder="Message (attach images, toggle web search, or run code on your Mac)…" submit=prompted
         PromptInputFooter
           PromptInputTools
             Button (current.includes("/") ? current.split("/")[1] : current) press={orExplorerOpen = true} variant="outline" size="xs" title=`${current} — open model & provider explorer`
@@ -276,6 +339,12 @@ component Composer(conv: json)
             if hasWebSearchKey()
               Button "Web" press={webSearchOn = !webSearchOn} variant=(webSearchOn ? "default" : "ghost") size="xs" title="Ground answer with Firecrawl / Exa.ai search"
                 icon "globe" size=13
+            if actD != none
+              Button (chatCodeToolsOn ? (dOnline ? "Code: Mac" : "Code: Offline") : "Code: Off") press={chatCodeToolsOn = !chatCodeToolsOn} variant=(chatCodeToolsOn && dOnline ? "default" : "ghost") size="xs" title=`Toggle local Python/Bun/Shell execution on ${actD.name}`
+                icon "terminal" size=13
+            else
+              Button "Link Mac" press={chatLinkOpen = true} variant="ghost" size="xs" title="Link local macOS os-daemon to run Python, Bun & Shell in Chat"
+                icon "laptop" size=13
           PromptInputSubmit status=(streaming ? "streaming" : "ready") press=stop
 
 // ---- The keys (only while no field has them)
@@ -350,6 +419,12 @@ component Settings
             textarea value=sysDraft placeholder=(defaultSystem() == "" ? "Instructions for every new conversation (optional)" : defaultSystem()) rows=4 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=transparent color=fg font=inherit font-size=14 resize=vertical
             row
               Button "Save" press={setDefaults(defaultModel(), sysDraft)} variant="outline" size="sm"
+        Section title="Local Code Runner (os-daemon)" note="Link your Mac's all-in-one os-daemon background service so AI Chat can execute Python, Bun/TS, and Shell commands locally with fail-closed secret scrubbing."
+          let actD = activeChatDaemon()
+          let dOn = chatDaemonOnline(actD)
+          SetRow glyph="laptop"
+            Two title=(actD != none ? `${actD.name} (${dOn ? "online" : "offline"})` : "No local Mac daemon linked") sub=(actD != none ? `Daemon ID: ${actD.id} · Python, Bun & Shell tools ready` : "Run `os-daemon service install` and `os-daemon link` on your Mac")
+            Button (actD != none ? "Manage" : "Link Mac") press={chatLinkOpen = true} variant="outline" size="sm"
         Section title="This device"
           SetRow glyph="lock"
             Two title=(appDevice != none ? "Opens with a passkey" : "Unlock with a passkey here") sub="One touch instead of signing in with OS"
@@ -358,3 +433,4 @@ component Settings
             else
               Button "Forget" press=appForget variant="ghost" size="sm"
   OpenRouterExplorer open=settingsExplorerOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=defaultModel() config=effectiveOrConfig() title="Default Chat Model & Providers" select=pickDefaultModel saveConfig=saveLocalOrConfig
+  ChatLinkDialog

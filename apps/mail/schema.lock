@@ -1,4 +1,4 @@
-mote schema 9
+mote schema 10
 # Written by mote; keep it with the source. It is what the last build made of the models,
 # and every step a database takes to get there. Do not edit it: change the models.
 model GrantRelay key state
@@ -73,6 +73,28 @@ model AppChallenge key hash
   field until i must
   field used b must
   index AppChallenge_x_until plain until
+model MailPair key id
+  field id s must
+  field body s must
+  field until i must
+  index MailPair_x_until plain until
+model MailDaemon key id
+  field id s must
+  field account s must
+  field name s must
+  field signPk s must
+  field xPk s must
+  field record y must
+  field seen i must
+  index MailDaemon_x_account plain account
+model MailFrame key id
+  field id s must
+  field daemon s must
+  field account s must
+  field dir s must
+  field ct y must
+  field at i must
+  index MailFrame_x_daemon_dir_at plain daemon dir at
 model Sender key account
   field account s must
   field tier n must
@@ -121,3 +143,9 @@ step 8 server ALTER TABLE "Waiting" ADD COLUMN "mailbox" TEXT DEFAULT ''
 step 8 server CREATE INDEX IF NOT EXISTS "Waiting_x_mailbox" ON "Waiting"("mailbox")
 step 9 server CREATE TABLE IF NOT EXISTS "GrantRelay" ("state" TEXT PRIMARY KEY, "answer" TEXT, "until" REAL)
 step 9 server CREATE INDEX IF NOT EXISTS "GrantRelay_x_until" ON "GrantRelay"("until")
+step 10 server CREATE TABLE IF NOT EXISTS "MailPair" ("id" TEXT PRIMARY KEY, "body" TEXT, "until" INTEGER)
+step 10 server CREATE INDEX IF NOT EXISTS "MailPair_x_until" ON "MailPair"("until")
+step 10 server CREATE TABLE IF NOT EXISTS "MailDaemon" ("id" TEXT PRIMARY KEY, "account" TEXT, "name" TEXT, "signPk" TEXT, "xPk" TEXT, "record" BLOB, "seen" INTEGER)
+step 10 server CREATE INDEX IF NOT EXISTS "MailDaemon_x_account" ON "MailDaemon"("account")
+step 10 server CREATE TABLE IF NOT EXISTS "MailFrame" ("id" TEXT PRIMARY KEY, "daemon" TEXT, "account" TEXT, "dir" TEXT, "ct" BLOB, "at" INTEGER)
+step 10 server CREATE INDEX IF NOT EXISTS "MailFrame_x_daemon_dir_at" ON "MailFrame"("daemon","dir","at")

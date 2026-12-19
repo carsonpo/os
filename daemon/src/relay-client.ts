@@ -5,9 +5,79 @@ import { join } from "node:path";
 import { b32Encode, generateDaemonIdentity, sha256, type DaemonIdentity, type PairingBundle } from "./crypto.ts";
 
 /**
- * Persistent daemon identity storage (~/.os-daemon/identity.json, mode 0600) and
- * Ed25519-signed HTTP relay client for code.os.software & climb.os.software.
+ * Persistent daemon identity (~/.os-daemon/identity.json, mode 0600),
+ * multi-relay config (~/.os-daemon/config.json), and Ed25519-signed HTTP relay client
+ * for code.os.software, climb.os.software, mail.os.software, and chat.os.software.
  */
+
+export const DEFAULT_RELAYS = [
+  "https://code.os.software",
+  "https://climb.os.software",
+  "https://mail.os.software",
+  "https://chat.os.software",
+] as const;
+
+export interface DaemonConfig {
+  relays: string[];
+  machineName?: string;
+}
+
+export class RelayHttpError extends Error {
+  constructor(
+    readonly status: number,
+    readonly endpoint: string,
+    readonly detail: string,
+  ) {
+    super(`Relay ${endpoint} failed (${status}): ${detail}`);
+    this.name = "RelayHttpError";
+  }
+}
+
+export function normalizeRelayUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, "");
+}
+
+export function loadDaemonConfig(stateDir = defaultStateDir()): DaemonConfig {
+  mkdirSync(stateDir, { recursive: true });
+  const file = join(stateDir, "config.json");
+  if (existsSync(file)) {
+    try {
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<DaemonConfig>;
+      const relays = Array.isArray(parsed.relays)
+        ? Array.from(new Set(parsed.relays.map((r) => normalizeRelayUrl(String(r))).filter((r) => /^https?:\/\//.test(r))))
+        : [];
+      return {
+        relays: relays.length > 0 ? relays : [...DEFAULT_RELAYS],
+        machineName: typeof parsed.machineName === "string" ? parsed.machineName : undefined,
+      };
+    } catch {
+      // fall through to defaults
+    }
+  }
+  return { relays: [...DEFAULT_RELAYS] };
+}
+
+export function saveDaemonConfig(cfg: DaemonConfig, stateDir = defaultStateDir()): DaemonConfig {
+  mkdirSync(stateDir, { recursive: true });
+  const normalized: DaemonConfig = {
+    relays: Array.from(new Set(cfg.relays.map((r) => normalizeRelayUrl(r)).filter((r) => /^https?:\/\//.test(r)))),
+    machineName: cfg.machineName,
+  };
+  if (normalized.relays.length === 0) normalized.relays = [...DEFAULT_RELAYS];
+  const file = join(stateDir, "config.json");
+  writeFileSync(file, JSON.stringify(normalized, null, 2), { encoding: "utf8", mode: 0o600 });
+  return normalized;
+}
+
+export function addRelaysToConfig(urls: string[], stateDir = defaultStateDir(), machineName?: string): DaemonConfig {
+  const cur = loadDaemonConfig(stateDir);
+  const next = new Set<string>(cur.relays);
+  for (const u of urls) {
+    const clean = normalizeRelayUrl(u);
+    if (/^https?:\/\//.test(clean)) next.add(clean);
+  }
+  return saveDaemonConfig({ relays: Array.from(next), machineName: machineName ?? cur.machineName }, stateDir);
+}
 
 interface SavedIdentity {
   signPrivPem: string;
@@ -75,7 +145,7 @@ export class RelayClient {
       body: JSON.stringify({ id: bundle.pairId, body }),
     });
     if (!res.ok) {
-      throw new Error(`Relay /v1/daemon/pair failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
+      throw new RelayHttpError(res.status, "/v1/daemon/pair", (await res.text()).slice(0, 200));
     }
   }
 
@@ -89,7 +159,7 @@ export class RelayClient {
       body: JSON.stringify({ daemonId: this.identity.daemonId, ts, ctB64u, sigB64u }),
     });
     if (!res.ok) {
-      throw new Error(`Relay /v1/daemon/send failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
+      throw new RelayHttpError(res.status, "/v1/daemon/send", (await res.text()).slice(0, 200));
     }
     const j = (await res.json()) as { id?: string };
     return j.id ?? "";
@@ -104,7 +174,7 @@ export class RelayClient {
       body: JSON.stringify({ daemonId: this.identity.daemonId, ts, sigB64u }),
     });
     if (!res.ok) {
-      throw new Error(`Relay /v1/daemon/poll failed (${res.status}): ${(await res.text()).slice(0, 200)}`);
+      throw new RelayHttpError(res.status, "/v1/daemon/poll", (await res.text()).slice(0, 200));
     }
     const j = (await res.json()) as { frames?: string[] };
     return (j.frames ?? []).map((b64) => Buffer.from(b64, "base64url"));

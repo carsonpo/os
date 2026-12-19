@@ -6,6 +6,11 @@
   "scripts": {
     "test": "bun test",
     "link": "bun run src/index.ts link",
-    "start": "bun run src/index.ts run"
+    "start": "bun run src/index.ts run",
+    "service:install": "bun run src/index.ts service install",
+    "service:status": "bun run src/index.ts service status",
+    "service:logs": "bun run src/index.ts service logs",
+    "service:restart": "bun run src/index.ts service restart",
+    "service:uninstall": "bun run src/index.ts service uninstall"
   }
 }

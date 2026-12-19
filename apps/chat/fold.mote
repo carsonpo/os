@@ -37,7 +37,7 @@ fn journalFold(state: json, e: OsEntry): json
       let cid = `${op.conv}`
       let msgs: json = {...convs[cid].msgs}
       if op.op == "msg.add"
-        msgs[id] = {id, parent: `${op.parent ?? ""}`, role: `${op.role}`, text: `${op.text ?? ""}`, reasoning: `${op.reasoning ?? ""}`, sources: op.sources ?? [], model: `${op.model ?? ""}`, usage: op.usage, files: op.files ?? [], at: op.at ?? e.at}
+        msgs[id] = {id, parent: `${op.parent ?? ""}`, role: `${op.role}`, text: `${op.text ?? ""}`, reasoning: `${op.reasoning ?? ""}`, sources: op.sources ?? [], tools: op.tools ?? [], model: `${op.model ?? ""}`, usage: op.usage, files: op.files ?? [], at: op.at ?? e.at}
       else if op.op == "msg.more" && msgs[id] != none
         msgs[id] = {...msgs[id], text: `${msgs[id].text}${op.text ?? ""}`}
       else if op.op == "msg.del"

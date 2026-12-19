@@ -8,8 +8,10 @@ import { Redactor } from "./redact.ts";
 import { cutAtClauseBoundary, OptChatV3 } from "./optchat.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 import { checkBudget, evaluateGate, HashChainedLedger, isProtectedPath, nodesDueForReap, type ClimbSpec, type ComputeNode } from "./climb.ts";
-import { loadOrCreateIdentity, signRelayMessage } from "./relay-client.ts";
+import { addRelaysToConfig, DEFAULT_RELAYS, loadDaemonConfig, loadOrCreateIdentity, signRelayMessage } from "./relay-client.ts";
 import { DaemonRouter } from "./router.ts";
+import { imapParseListLine, imapQuote } from "./mail.ts";
+import { buildLaunchAgentPlist, resolveServicePaths, SERVICE_LABEL } from "./service.ts";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), `os-daemon-${prefix}-`));
@@ -476,6 +478,125 @@ describe("Persistent Identity, Signed Relay Auth & Unified DaemonRouter", () => 
       expect(scrubbed).not.toContain("project-hyperion-2026");
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("All-in-One Daemon: Sandboxed Code Exec, Local IMAP Parser, Multi-Relay & LaunchAgent", () => {
+  test("capabilities advertises mail.imap, mail.smtp, and exec.* runtimes", async () => {
+    const root = tempDir("caps");
+    try {
+      const router = new DaemonRouter({ ledgerRoot: join(root, "climbs"), autoArmLocalEnv: false });
+      const res = await router.handle({ id: "c1", t: "capabilities" });
+      expect(res.ok).toBe(true);
+      const caps = res.data?.capabilities as string[];
+      expect(caps).toContain("mail.imap");
+      expect(caps).toContain("mail.smtp");
+      expect(caps).toContain("exec.python");
+      expect(caps).toContain("exec.bun");
+      expect(caps).toContain("exec.shell");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("exec.bun, exec.python, and exec.shell execute locally, enforce timeouts, and scrub secrets from stdout", async () => {
+    const root = tempDir("exec");
+    try {
+      const router = new DaemonRouter({
+        ledgerRoot: join(root, "climbs"),
+        sandboxRoot: join(root, "sandbox"),
+        autoArmLocalEnv: false,
+      });
+      const fakeOr = ["sk", "or", "v1", "execsecretvalue987654321000"].join("-");
+      await router.handle({ id: "s1", t: "secrets_sync", payload: { openrouter: fakeOr } });
+
+      // Bun execution + fail-closed stdout scrubbing
+      const bunRes = await router.handle({
+        id: "e1",
+        t: "exec.bun",
+        payload: { code: `console.log("sum=" + (19 + 23)); console.log("leak=${fakeOr}");` },
+      });
+      expect(bunRes.ok).toBe(true);
+      expect(bunRes.data?.ok).toBe(true);
+      expect(bunRes.data?.exitCode).toBe(0);
+      expect(String(bunRes.data?.stdout)).toContain("sum=42");
+      expect(String(bunRes.data?.stdout)).not.toContain(fakeOr);
+      expect(String(bunRes.data?.stdout)).toContain("«redacted:OPENROUTER_API_KEY»");
+
+      // Shell execution
+      const shRes = await router.handle({
+        id: "e2",
+        t: "exec.shell",
+        payload: { command: "echo hello-os-daemon" },
+      });
+      expect(shRes.ok).toBe(true);
+      expect(shRes.data?.ok).toBe(true);
+      expect(String(shRes.data?.stdout).trim()).toBe("hello-os-daemon");
+
+      // Python execution (if python3 is installed on the host)
+      const pyRes = await router.handle({
+        id: "e3",
+        t: "exec.python",
+        payload: { code: "print(6 * 7)" },
+      });
+      expect(pyRes.ok).toBe(true);
+      if (pyRes.data?.ok) {
+        expect(String(pyRes.data?.stdout).trim()).toBe("42");
+      }
+
+      // Timeout enforcement
+      const toRes = await router.handle({
+        id: "e4",
+        t: "exec.shell",
+        payload: { command: "sleep 5", timeoutMs: 1000 },
+      });
+      expect(toRes.ok).toBe(true);
+      expect(toRes.data?.timedOut).toBe(true);
+      expect(toRes.data?.exitCode).toBe(124);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("local IMAP LIST parser handles Gmail special folders, Superhuman labels, and quoted names", () => {
+    const allMail = imapParseListLine('* LIST (\\HasNoChildren \\All) "/" "[Gmail]/All Mail"');
+    expect(allMail?.name).toBe("[Gmail]/All Mail");
+    expect(allMail?.special).toBe("all");
+    expect(allMail?.noselect).toBe(false);
+
+    const sh = imapParseListLine('* LIST (\\HasNoChildren) "/" "[Superhuman]/News"');
+    expect(sh?.name).toBe("[Superhuman]/News");
+    expect(sh?.special).toBe("");
+
+    const noselect = imapParseListLine('* LIST (\\Noselect \\HasChildren) "/" "[Gmail]"');
+    expect(noselect?.noselect).toBe(true);
+
+    expect(imapQuote('[Gmail]/All "Mail"')).toBe('"[Gmail]/All \\"Mail\\""');
+  });
+
+  test("multi-relay config persists all 4 OS relays and macOS LaunchAgent plist renders valid XML", () => {
+    const dir = tempDir("cfg");
+    try {
+      const def = loadDaemonConfig(dir);
+      expect(def.relays).toEqual([...DEFAULT_RELAYS]);
+
+      const updated = addRelaysToConfig(["http://localhost:4883/", "https://mail.os.software"], dir, "mac-studio");
+      expect(updated.relays).toContain("http://localhost:4883");
+      expect(updated.relays).toContain("https://mail.os.software");
+      expect(updated.machineName).toBe("mac-studio");
+
+      const reloaded = loadDaemonConfig(dir);
+      expect(reloaded.relays).toContain("http://localhost:4883");
+
+      const paths = resolveServicePaths(dir);
+      const plist = buildLaunchAgentPlist(paths);
+      expect(plist).toContain(`<string>${SERVICE_LABEL}</string>`);
+      expect(plist).toContain("<key>RunAtLoad</key>");
+      expect(plist).toContain(paths.entryScript);
+      expect(plist).toContain(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

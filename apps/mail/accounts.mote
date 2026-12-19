@@ -210,10 +210,11 @@ action extTestAndDiscover
   if extEmail.trim() == "" || extPassword.trim() == ""
     extSaid = "Enter your email address and App Password first."
     return
-  extBusy = "Connecting over IMAPS TLS & discovering folders…"
+  extBusy = mailUseLocalDaemon && activeMailDaemon() != none ? `Connecting via local os-daemon (${activeMailDaemon()?.name ?? ""})…` : "Connecting over IMAPS TLS & discovering folders…"
   extSaid = ""
   extOk = ""
-  let res = imapInspect({host: extImapHost.trim(), port: extImapPort, email: extEmail.trim(), password: extPassword.trim()}) else err => {ok: false, error: err.words, isGmail: false, folders: [], inboxCount: 0, allMailCount: 0, defaultMailbox: "INBOX"}
+  let inspected = mailImapInspectSmart({host: extImapHost.trim(), port: extImapPort, email: extEmail.trim(), password: extPassword.trim()})
+  let res = inspected.res
   extBusy = ""
   if !res.ok
     extSaid = res.error == "" ? "Couldn't connect to IMAP server." : res.error
@@ -231,7 +232,7 @@ action extTestAndDiscover
       autoAccept.push(f.name)
   if extAccept.length == 0
     extAccept = autoAccept
-  extOk = `Connected (${res.folders.length} folders/labels found · ${res.inboxCount} in Inbox${res.isGmail ? ` · ${res.allMailCount} in All Mail` : ""}).`
+  extOk = `Connected via ${inspected.via} (${res.folders.length} folders/labels · ${res.inboxCount} in Inbox${res.isGmail ? ` · ${res.allMailCount} in All Mail` : ""}).`
 
 action extSetFolderMode(name: string, mode: string)
   extIgnore = extIgnore.filter(x => x != name)
@@ -372,7 +373,8 @@ action extSyncAccount(id: string, mode: string, maxMsgs: number)
     let sinceUid = mode == "incremental" ? curHighest : 0
     let beforeUid = mode == "backlog" ? curLowest : 0
     extSyncProgress = `${mode == "backlog" ? "Importing backlog" : "Syncing"} (${accEmail}) · batch ${bIdx}/${batches} · ${totalImported} imported…`
-    let batch = imapFetchBatch(cfg, {mailbox: mbox, sinceUid, beforeUid, limit: want, isGmail}) else err => {ok: false, error: err.words, uidValidity: 0, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+    let fetched = mailImapFetchBatchSmart(cfg, {mailbox: mbox, sinceUid, beforeUid, limit: want, isGmail})
+    let batch = fetched.res
     if !batch.ok
       extSaid = batch.error == "" ? "IMAP sync failed." : batch.error
       break
@@ -432,7 +434,7 @@ action extSyncAccount(id: string, mode: string, maxMsgs: number)
             primaryCustomFolder = clean
 
       // Parse RFC822 locally on this device
-      let parsed: json = mailParse(fm.raw) else err => none
+      let parsed: json = mailParse(fs.open(fm.raw)?) else err => none
       if parsed == none
         totalSkipped += 1
         continue
@@ -506,12 +508,43 @@ action extSyncAccount(id: string, mode: string, maxMsgs: number)
 
 component AccountsPage
   let saved = extAccountsIn(folded)
+  let actD = activeMailDaemon()
+  let dOnline = mailDaemonOnline(actD)
   column flex=1 min-height=0 background=bg color=fg
     PaneHead title="Gmail & IMAP Sync" back="/"
       row gap=8 align-items=center
+        Button (actD != none ? (dOnline ? `Mac: ${actD.name}` : `Mac: ${actD.name} (offline)`) : "Link Mac daemon") press={mailLinkOpen = true} variant="outline" size="xs"
         Button "Add account" press=extStartNew variant="outline" size="xs"
     Page width=760
       column gap=20
+        // All-in-one local macOS `os-daemon` bridge status card
+        column gap=10 padding="14px 16px" border="1px solid" border-color=line border-radius=10 background=card
+          row gap=12 align-items=center flex-wrap=wrap
+            view width=34 height=34 border-radius=8 background=bg border="1px solid" border-color=line display=flex align-items=center justify-content=center flex-shrink=0
+              if dOnline
+                icon "laptop" size=16 color=ok stroke-width=1.75
+              else
+                icon "laptop" size=16 color=dim stroke-width=1.75
+            column flex=1 min-width=200 gap=2
+              row gap=8 align-items=center
+                text "Local macOS Background Service (os-daemon)" font-size=13.5 font-weight=600
+                if actD != none
+                  if dOnline
+                    row gap=5 align-items=center padding="1px 8px" border="1px solid" border-color=line border-radius=999 font-size=11 color=ok
+                      view width=6 height=6 border-radius=50% background=ok
+                      text "Online"
+                  else
+                    row gap=5 align-items=center padding="1px 8px" border="1px solid" border-color=line border-radius=999 font-size=11 color=dim
+                      view width=6 height=6 border-radius=50% background=dim
+                      text "Offline — fallback to cloud"
+                else
+                  text "Not linked" font-size=11 color=dim padding="1px 8px" border="1px solid" border-color=line border-radius=999
+              text (actD != none ? `Linked to ${actD.name} (${actD.id}). IMAP & SMTP connect directly from your Mac so Gmail App Passwords never leave your machine.` : "Link your Mac's all-in-one os-daemon to run Gmail IMAP/SMTP locally over TLS with zero-knowledge E2EE.") font-size=12.5 color=dim line-height=1.45
+            row gap=6
+              Button (actD != none ? "Manage" : "Link Mac") press={mailLinkOpen = true} variant="outline" size="xs"
+          if actD != none
+            Checkbox "Prefer local macOS os-daemon for Gmail IMAP/SMTP (automatic cloud fallback when Mac is asleep)" checked=mailUseLocalDaemon
+
         // Connected accounts overview
         if saved.length > 0
           column gap=10
@@ -650,3 +683,35 @@ component AccountsPage
             Button (extEditingId == "" ? "Save encrypted account" : "Save changes") press=extSaveAccount
             if extEditingId != ""
               Button "New account" press=extStartNew variant="ghost" size="sm"
+
+    Dialog open=mailLinkOpen title="Link Local Mac Daemon (os-daemon)"
+      column gap=14
+        text "Install the all-in-one macOS background service once, then run `os-daemon link` to get a 16-character Pair Code (works for Mail, Chat, Code & Climb):" font-size=13 color=dim line-height=1.5
+        column gap=4 padding="10px 12px" border-radius=8 background=bg border="1px solid" border-color=line font-family=mono() font-size=12 color=fg
+          text "os-daemon service install"
+          text "os-daemon link"
+        column gap=6
+          text "16-character Pair Code" font-size=12.5 font-weight=500
+          OsField value=mailPairCode placeholder="abcd-efgh-ijkl-mnop" code=true
+        column gap=6
+          text "Machine label (optional)" font-size=12.5 font-weight=500
+          OsField value=mailPairName placeholder="My MacBook"
+        if mailLinkSaid != ""
+          text mailLinkSaid font-size=12.5 color=danger
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={mailLinkOpen = false} variant="ghost" size="sm"
+          Button "Link machine" press=linkMailMachine size="sm"
+        if mailDaemons.length > 0
+          column gap=6 padding-top=10 border-top="1px solid" border-color=line
+            text "Linked machines" font-size=12 font-weight=600 color=dim
+            for d in mailDaemons key=d.id
+              let on = mailDaemonOnline(d)
+              row gap=8 align-items=center padding="6px 10px" border="1px solid" border-color=line border-radius=7 background=bg
+                if on
+                  view width=7 height=7 border-radius=50% background=ok
+                else
+                  view width=7 height=7 border-radius=50% background=dim
+                column flex=1 min-width=0
+                  text d.name font-size=12.5 font-weight=500
+                  text `${d.id} · ${on ? "online" : `seen ${when(d.seen)}`}` font-size=11 color=dim font-family=mono()
+                Button "Unlink" press={unlinkMailMachine(d.id)} variant="ghost" size="xs"

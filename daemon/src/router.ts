@@ -1,17 +1,22 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { checkBudget, evaluateGate, HashChainedLedger, isProtectedPath, nodesDueForReap, type ClimbSpec, type ComputeNode } from "./climb.ts";
 import { discoverEnvCorpus, type DiscoveredSecret } from "./env-corpus.ts";
+import { runSandboxedCode } from "./exec.ts";
 import { UnifiedGateway, type GatewayKeys, type ProviderRouting } from "./gateway.ts";
+import { localImapFetchBatch, localImapInspect, localSmtpSend, type ImapConfig, type SmtpConfig } from "./mail.ts";
 import { OptChatV3, type OptChatConfig } from "./optchat.ts";
 import { PROVIDER_PATTERNS } from "./redact.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 
 /**
  * Unified E2EE Request Router for `os-daemon`.
- * Dispatches decrypted JSON frames for both `code.os.software` and `climb.os.software`:
- *   - `secrets_sync`: in-memory key sync from ID OS (registered immediately in fail-closed Redactor)
+ * Dispatches decrypted JSON frames across all OS apps (`code`, `climb`, `mail`, `chat`):
+ *   - `ping` / `capabilities`: daemon health and supported feature advertisement
+ *   - `secrets_sync` / `redact.*`: in-memory key sync & fail-closed 7-boundary Scrub Guard
  *   - `workspace.*`: multi-folder workspace management & root-jailed file I/O
+ *   - `exec.*`: sandboxed local code execution (Python, Bun/TS, Shell) with Scrub Guard redaction
+ *   - `mail.imap.*` / `mail.smtp.send`: zero-knowledge local TLS IMAPS/SMTPS for Gmail & IMAP providers
  *   - `optchat.*`: OptChat v3 thread append, Epoch-Frozen compaction, and status
  *   - `climb.*`: Climb Flight-Check, deterministic code gate, protected-path guard, budget & reaper
  */
@@ -43,6 +48,7 @@ export class DaemonRouter {
   readonly threads = new Map<string, OptChatV3>();
   readonly climbs = new Map<string, ActiveClimb>();
   private readonly ledgerRoot: string;
+  private readonly sandboxRoot: string;
   private readonly homeDir?: string;
   private syncedKeys: GatewayKeys = {};
   private customScrubRules: Array<{ name: string; value: string }> = [];
@@ -51,8 +57,9 @@ export class DaemonRouter {
   private lastCorpus: DiscoveredSecret[] = [];
   private lastScanFolders: Array<{ alias: string; path: string }> = [];
 
-  constructor(opts: { ledgerRoot: string; gateway?: UnifiedGateway; homeDir?: string; autoArmLocalEnv?: boolean }) {
+  constructor(opts: { ledgerRoot: string; sandboxRoot?: string; gateway?: UnifiedGateway; homeDir?: string; autoArmLocalEnv?: boolean }) {
     this.ledgerRoot = opts.ledgerRoot;
+    this.sandboxRoot = opts.sandboxRoot ?? join(opts.ledgerRoot, "..", "sandbox");
     this.homeDir = opts.homeDir;
     this.gateway = opts.gateway ?? new UnifiedGateway();
     if (opts.autoArmLocalEnv !== false) {
@@ -103,6 +110,128 @@ export class DaemonRouter {
       switch (req.t) {
         case "ping":
           return { id: req.id, ok: true, data: { pong: true, at: Date.now() } };
+
+        case "capabilities":
+          return {
+            id: req.id,
+            ok: true,
+            data: {
+              capabilities: [
+                "mail.imap",
+                "mail.smtp",
+                "exec.python",
+                "exec.bun",
+                "exec.shell",
+                "workspace",
+                "optchat",
+                "climb",
+                "redact",
+              ],
+              platform: process.platform,
+              arch: process.arch,
+              bunVersion: typeof Bun !== "undefined" ? Bun.version : "node",
+              at: Date.now(),
+            },
+          };
+
+        case "mail.imap.inspect": {
+          const cfg: ImapConfig = {
+            host: String(p.host ?? "imap.gmail.com"),
+            port: Number(p.port ?? 993),
+            email: String(p.email ?? ""),
+            password: String(p.password ?? ""),
+          };
+          const res = await localImapInspect(cfg);
+          return { id: req.id, ok: res.ok, data: res as unknown as Record<string, unknown>, error: res.ok ? undefined : res.error };
+        }
+
+        case "mail.imap.fetch_batch": {
+          const cfg: ImapConfig = {
+            host: String(p.host ?? "imap.gmail.com"),
+            port: Number(p.port ?? 993),
+            email: String(p.email ?? ""),
+            password: String(p.password ?? ""),
+          };
+          const res = await localImapFetchBatch(cfg, {
+            mailbox: String(p.mailbox ?? "INBOX"),
+            sinceUid: Number(p.sinceUid ?? 0),
+            beforeUid: Number(p.beforeUid ?? 0),
+            limit: Number(p.limit ?? 20),
+            isGmail: Boolean(p.isGmail),
+            maxTotalBytes: typeof p.maxTotalBytes === "number" ? p.maxTotalBytes : undefined,
+          });
+          return { id: req.id, ok: res.ok, data: res as unknown as Record<string, unknown>, error: res.ok ? undefined : res.error };
+        }
+
+        case "mail.smtp.send": {
+          const cfg: SmtpConfig = {
+            host: String(p.host ?? "smtp.gmail.com"),
+            port: Number(p.port ?? 465),
+            email: String(p.email ?? ""),
+            password: String(p.password ?? ""),
+          };
+          const res = await localSmtpSend(cfg, {
+            from: String(p.from ?? cfg.email),
+            to: Array.isArray(p.to) ? (p.to as unknown[]).map((x) => String(x)) : [],
+            cc: Array.isArray(p.cc) ? (p.cc as unknown[]).map((x) => String(x)) : [],
+            rawB64u: String(p.rawB64u ?? ""),
+          });
+          return { id: req.id, ok: res.ok, data: res as unknown as Record<string, unknown>, error: res.ok ? undefined : res.error };
+        }
+
+        case "exec.run":
+        case "exec.python":
+        case "exec.bun":
+        case "exec.shell": {
+          const runtime =
+            req.t === "exec.python"
+              ? "python"
+              : req.t === "exec.bun"
+                ? "bun"
+                : req.t === "exec.shell"
+                  ? "shell"
+                  : p.runtime === "python" || p.runtime === "bun"
+                    ? p.runtime
+                    : "shell";
+          const code = String(p.code ?? p.command ?? "");
+          if (!code.trim()) throw new Error("Code or command is required");
+          let cwd: string | undefined;
+          if (typeof p.workspaceId === "string" && p.workspaceId.trim()) {
+            const ws = this.workspaces.workspaces.get(p.workspaceId.trim());
+            if (!ws) throw new Error(`Unknown workspace: ${p.workspaceId}`);
+            const folder =
+              (typeof p.folderAlias === "string" && ws.folders.find((f) => f.alias === p.folderAlias)) ||
+              ws.folders.find((f) => f.role === "primary") ||
+              ws.folders[0];
+            if (!folder) throw new Error(`Workspace ${ws.id} has no attached folders`);
+            if (typeof p.cwd === "string" && p.cwd.trim()) {
+              const candidate = resolve(folder.path, p.cwd.trim());
+              const rootNorm = resolve(folder.path);
+              if (candidate !== rootNorm && !candidate.startsWith(`${rootNorm}/`)) {
+                throw new Error(`cwd escapes workspace root: ${p.cwd}`);
+              }
+              cwd = candidate;
+            } else {
+              cwd = folder.path;
+            }
+          } else if (typeof p.cwd === "string" && p.cwd.trim()) {
+            const candidate = resolve(p.cwd.trim());
+            if (!existsSync(candidate)) throw new Error(`cwd does not exist: ${candidate}`);
+            cwd = candidate;
+          }
+          const result = await runSandboxedCode(
+            {
+              runtime,
+              code,
+              cwd,
+              timeoutMs: typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+              allowEnvNames: Array.isArray(p.allowEnvNames) ? (p.allowEnvNames as unknown[]).map((x) => String(x)) : undefined,
+            },
+            this.gateway.redactor,
+            this.sandboxRoot,
+          );
+          return { id: req.id, ok: true, data: result as unknown as Record<string, unknown> };
+        }
 
         case "secrets_sync": {
           const keys: GatewayKeys = {

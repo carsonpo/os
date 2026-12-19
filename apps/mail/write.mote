@@ -173,11 +173,11 @@ action send
   let own = sealFor(myX, myEk, composed, raw, extAcc == none && k.outside.length == 0)?
   keepOwn(mMailbox, own.envId, own.env, own.msgId, own.msg)?
   if extAcc != none
-    // Send directly over the user's connected Gmail / external SMTP server over TLS.
-    let smtpErr = smtpSendExternal({host: `${extAcc.smtpHost}`, port: Number(extAcc.smtpPort ?? 465), email: `${extAcc.email}`, password: `${extAcc.password}`}, {from: fromAddr, to: [...k.os, ...k.outside], cc: [], raw}) else err => `!${err.words}`
-    if smtpErr.startsWith("!")
+    // Send over the user's local macOS os-daemon if linked & online, else fallback to cloud TLS SMTP.
+    let smtpRes = mailSmtpSendSmart({host: `${extAcc.smtpHost}`, port: Number(extAcc.smtpPort ?? 465), email: `${extAcc.email}`, password: `${extAcc.password}`}, {from: fromAddr, to: [...k.os, ...k.outside], cc: [], raw})
+    if smtpRes.err != ""
       cSending = false
-      cSaid = smtpErr.slice(1)
+      cSaid = smtpRes.err
       return
   else
     let record = osRecordWire(osRecordMake(mSign ?? bytes.new(32), "send", {v: 1, account: mAccount, mailbox: mMailbox, object: own.msgId, rcpt: [...k.os, ...k.outside], at: now()})?)
