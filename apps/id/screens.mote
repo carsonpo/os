@@ -106,6 +106,15 @@ component Unlock
     Busy
     Said words=failure(unlockHere)
     Button "Unlock with passkey" press=unlockHere width=100% size="lg"
+    Button (idHandoffWaiting ? "Waiting for browser approval…" : "Approve in Browser (Touch ID)") press=startIdBrowserSignIn variant="outline" width=100% size="md" disabled=idHandoffWaiting
+    if idHandoffWaiting
+      column gap=8 padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=card font-size=12.5 color=dim
+        text "Approve sign-in in Safari/Chrome with Touch ID — this window unlocks automatically."
+        row gap=8
+          a "Open approval tab" href=idHandoffUrl target="_blank" color=fg font-weight=500 text-decoration=underline
+          Button "Cancel" press=cancelIdBrowserSignIn variant="ghost" size="xs"
+    if idHandoffError != ""
+      Said words=idHandoffError
     row justify-content=space-between font-size=13.5
       Button "Use password instead" press={siUsePassword = true} variant="ghost" size="sm"
       Button "Forget this device" press=forgetDevice variant="ghost" size="sm"
@@ -134,8 +143,15 @@ component SignIn
         Button "Load Emergency Kit (PDF or QR)" press=scanKit variant="outline" size="sm" id="scan-kit"
           icon "file-key-2" size=15
       Checkbox "Trust this device" checked=siTrust
-      Said words=(failure(signIn) ?? failure(unlockHere) ?? failure(scanKit))
+      Said words=(failure(signIn) ?? failure(unlockHere) ?? failure(scanKit) ?? (idHandoffError != "" ? idHandoffError : none))
       Button "Continue" press=signIn width=100% size="lg"
+      Button (idHandoffWaiting ? "Waiting for browser approval…" : "Approve in Browser (Touch ID)") press=startIdBrowserSignIn variant="outline" width=100% size="md" disabled=idHandoffWaiting
+      if idHandoffWaiting
+        column gap=8 padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=card font-size=12.5 color=dim
+          text "Approve sign-in in Safari/Chrome with Touch ID — this window unlocks automatically."
+          row gap=8
+            a "Open approval tab" href=idHandoffUrl target="_blank" color=fg font-weight=500 text-decoration=underline
+            Button "Cancel" press=cancelIdBrowserSignIn variant="ghost" size="xs"
       row justify-content=space-between font-size=13.5
         link "Create account" href="/signup" color=fg
     else

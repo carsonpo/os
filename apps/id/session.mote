@@ -536,6 +536,7 @@ state grantDenied = false
 state grantError = ""
 
 fn grantAppLabel(app: string): string
+  if app == "id" return "IdOS Desktop"
   if app == "mail" return "Mail"
   if app == "chat" return "Chat"
   if app == "code" return "Code"
@@ -544,6 +545,81 @@ fn grantAppLabel(app: string): string
   if app == "messenger" return "Messenger"
   if app == "" return "OS"
   return app.slice(0, 1).toUpperCase() + app.slice(1)
+
+// ---- E2EE IdOS Desktop Browser Handoff (`idh1.<state>.<ephemeral_pk_b64u>`) ----
+
+state idHandoffWaiting = false
+state idHandoffUrl = ""
+state idHandoffError = ""
+
+fn idSelfOrigin(): string = route.url.startsWith("http://localhost:") ? "http://localhost:4877" : "https://id.os.software"
+
+fn idHandoffSeal(targetPk: bytes, st: string, mk: bytes, akey: bytes): bytes
+  let eph = crypto.x25519.keyPair()?
+  let ss = crypto.x25519.shared(eph.private, targetPk)?
+  let key = crypto.hkdf(ss, {salt: "os/v1/id-handoff", info: cat([bytes(st), eph.public]), length: 32})?
+  let nonce = crypto.randomBytes(12)
+  let payload = akey.length == 16 ? cat([mk, akey]) : mk
+  let ct = crypto.aes.seal(key, nonce, payload, {aad: bytes(`idh1|${st}`)})?
+  return crypto.reveal(bytes.join([eph.public, nonce, ct]))
+
+fn idHandoffOpen(sk: bytes, st: string, blob: bytes): json
+  if blob.length < 92 return none
+  let ephPk = blob.slice(0, 32)
+  let nonce = blob.slice(32, 44)
+  let ct = blob.slice(44)
+  let ss = crypto.x25519.shared(sk, ephPk) else bytes.new(0)
+  if ss.length != 32 return none
+  let key = crypto.hkdf(ss, {salt: "os/v1/id-handoff", info: cat([bytes(st), ephPk]), length: 32}) else bytes.new(0)
+  if key.length != 32 return none
+  let plain = crypto.aes.open(key, nonce, ct, {aad: bytes(`idh1|${st}`)}) else none
+  if plain == none || (plain?.length ?? 0) < 32 return none
+  let p = plain ?? bytes.new(0)
+  let mk = p.slice(0, 32)
+  let akey: bytes? = p.length >= 48 ? p.slice(32, 48) : none
+  return {mk, akey}
+
+action startIdBrowserSignIn
+  if idHandoffWaiting return
+  let pair = crypto.x25519.keyPair()?
+  let st = b32(crypto.randomBytes(16))
+  let url = `${idSelfOrigin()}/approve#idh1.${st}.${crypto.reveal(pair.public.base64url())}`
+  idHandoffUrl = url
+  idHandoffError = ""
+  idHandoffWaiting = true
+  let _opened = screen.open(url)
+  for i in Array.from({length: 180}, (_, k) => k)
+    if !idHandoffWaiting || signedIn()
+      idHandoffWaiting = false
+      idHandoffUrl = ""
+      return
+    let taken = idHandoffTake(st) else none
+    if taken != none
+      let opened = idHandoffOpen(pair.private, st, taken?.ct ?? bytes.new(0))
+      idHandoffWaiting = false
+      idHandoffUrl = ""
+      if opened == none
+        idHandoffError = "Couldn't decrypt the sign-in approval. Try again."
+        return
+      idAccount = taken?.account ?? ""
+      idAddress = taken?.address ?? ""
+      idMk = opened?.mk
+      idAkey = opened?.akey
+      idKeyring = taken?.keyring
+      keepId()
+      afterSignIn()
+      if grantFrag == ""
+        go("/account")
+      return
+    time.sleep(1000)
+  idHandoffWaiting = false
+  idHandoffUrl = ""
+  idHandoffError = "Approval timed out. Click again to retry."
+
+action cancelIdBrowserSignIn
+  idHandoffWaiting = false
+  idHandoffUrl = ""
+  idHandoffError = ""
 
 fn isGrantHandoff(): bool = grantApproved || grantDenied || grantError != "" || (signedIn() && grantFrag != "")
 
@@ -584,13 +660,58 @@ task takeGrant
     if parsed != none
       grantTargetApp = parsed?.app ?? ""
       grantTargetOrigin = originOf(parsed?.app ?? "") else ""
+  else if f.startsWith("idh1.")
+    let parts = f.split(".")
+    if parts.length == 3 && parts[1].length == 26
+      grantFrag = f
+      grantError = ""
+      grantApproved = false
+      grantDenied = false
+      grantTargetApp = "id"
+      grantTargetOrigin = idSelfOrigin()
 
 // Explicit approval action triggered by the user clicking "Approve & continue" on `/approve`.
-// Seals the app key + one-time token to the asking tab's ephemeral X25519 key, delivers it via
-// that app's E2EE grant relay (`/v1/relay/put`), and closes this approval tab automatically.
+// Seals the app key + one-time token (or IdOS desktop session handoff) to the asking window's
+// ephemeral X25519 key, delivers it via relay, and closes this approval tab automatically.
 action approveGrant
   let mk = idMk
   if mk == none || grantFrag == "" || grantBusy return
+  if grantFrag.startsWith("idh1.")
+    let parts = grantFrag.split(".")
+    let st = parts.length == 3 ? parts[1] : ""
+    let targetPk = parts.length == 3 ? (bytes.base64url(parts[2]) else bytes.new(0)) : bytes.new(0)
+    if st.length != 26 || targetPk.length != 32
+      grantFrag = ""
+      grantTargetApp = ""
+      grantTargetOrigin = ""
+      grantError = "That IdOS desktop sign-in request was invalid or expired."
+      return
+    grantBusy = true
+    grantError = ""
+    let sealed = idHandoffSeal(targetPk, st, mk ?? bytes.new(32), idAkey ?? bytes.new(0)) else bytes.new(0)
+    if sealed.length < 76
+      grantBusy = false
+      grantError = "Couldn't seal the desktop sign-in handoff on this device."
+      return
+    let putErr = ""
+    let ok = idHandoffPut(st, sealed) else err => {
+      putErr = err.kind
+      return false
+    }
+    if !ok
+      grantBusy = false
+      if putErr == "signin" || putErr == "auth" || putErr == "unauthorized" || putErr == "forbidden" || putErr == "denied"
+        keepDrop("id")
+        idStale = true
+        return
+      grantError = "Couldn't deliver the approval to IdOS. Try again."
+      return
+    grantFrag = ""
+    grantBusy = false
+    grantApproved = true
+    time.sleep(150)
+    screen.close()
+    return
   let asked = osidGrantRead(grantFrag) else none
   if asked == none
     grantFrag = ""

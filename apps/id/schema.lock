@@ -1,4 +1,4 @@
-mote schema 7
+mote schema 8
 # Written by mote; keep it with the source. It is what the last build made of the models,
 # and every step a database takes to get there. Do not edit it: change the models.
 model Account key id
@@ -44,6 +44,12 @@ model Grant key hash
   field until i must
   field used b must
   index Grant_x_until plain until
+model IdHandoff key state
+  field state s must
+  field account s must
+  field ct y must
+  field until i must
+  index IdHandoff_x_until plain until
 model Record key path
   field path s must
   field type s must
@@ -129,3 +135,5 @@ step 7 server CREATE TABLE IF NOT EXISTS "IdDaemon" ("id" TEXT PRIMARY KEY, "acc
 step 7 server CREATE INDEX IF NOT EXISTS "IdDaemon_x_account" ON "IdDaemon"("account")
 step 7 server CREATE TABLE IF NOT EXISTS "IdFrame" ("id" TEXT PRIMARY KEY, "daemon" TEXT, "account" TEXT, "dir" TEXT, "ct" BLOB, "at" INTEGER)
 step 7 server CREATE INDEX IF NOT EXISTS "IdFrame_x_daemon_dir_at" ON "IdFrame"("daemon","dir","at")
+step 8 server CREATE TABLE IF NOT EXISTS "IdHandoff" ("state" TEXT PRIMARY KEY, "account" TEXT, "ct" BLOB, "until" INTEGER)
+step 8 server CREATE INDEX IF NOT EXISTS "IdHandoff_x_until" ON "IdHandoff"("until")

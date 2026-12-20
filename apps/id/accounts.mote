@@ -416,10 +416,47 @@ server fn redeem(token: bytes, app: string, appPk: bytes): Redeemed requires pee
   let ring = AppKeyring.get(`${a?.id ?? ""}/${app}`)?
   return {account: a?.id ?? "", address: a?.address ?? "", keyring: ring?.ct ?? bytes.new(0)}
 
+// Ephemeral single-use E2EE handoff for signing into IdOS inside OS.app (desktop WKWebView)
+// via a 1-tap Touch ID approval in the user's system browser. `ct` is X25519+AES-256-GCM sealed
+// to the requesting desktop window's ephemeral public key (kept in URL fragment, never sent here).
+model IdHandoff
+  state: string key
+  account: string
+  ct: bytes
+  until: time
+  index until
+
+shape IdHandoffTaken
+  account: string
+  address: string
+  ct: bytes
+  keyring: bytes
+
+fn idHandoffStateOk(state: string): bool = state.length == 26 && onlyOf(state, b32Alphabet())
+
+server fn idHandoffPut(state: string, ct: bytes): bool requires signedIn limit 30 per minute
+  if !idHandoffStateOk(state) || ct.length < 76 || ct.length > 4096 fail("Invalid handoff payload.", {kind: "invalid"})?
+  let a = mine()?
+  IdHandoff.del(state)?
+  IdHandoff.add({state, account: a.id, ct, until: now() + 120000})?
+  return true
+
+server fn idHandoffTake(state: string): IdHandoffTaken? requires anyone limit 120 per minute by ip
+  if !idHandoffStateOk(state) return none
+  let row = IdHandoff.get(state)?
+  if row == none return none
+  IdHandoff.del(state)?
+  if (row?.until ?? 0) <= now() return none
+  let a = Account.get(row?.account ?? "")?
+  if a == none return none
+  auth.signInAs(a?.user ?? "", {second: true})?
+  return {account: a?.id ?? "", address: a?.address ?? "", ct: row?.ct ?? bytes.new(0), keyring: a?.keyring ?? bytes.new(0)}
+
 // Old challenges go, each hour.
 server every 3600000
   Challenge.del({until: before(now() - 3600000)})?
   Grant.del({until: before(now() - 3600000)})?
+  IdHandoff.del({until: before(now() - 3600000)})?
 
 // An account's passkeys' credential ids (base64url), for an app's own device record: public, and
 // only to the apps' back ends (signed with MOTE_PEER_SECRET).
