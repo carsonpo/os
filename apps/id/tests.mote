@@ -218,6 +218,15 @@ test "names: malformed, reserved and taken are refused; a proof of work counts o
   expect signupBegin("-ab", powFor("-ab")?) fails kind "name"
   expect signupBegin("Ada Lovelace", powFor("Ada Lovelace")?) fails kind "name"
   expect available("postmaster")? == false
+  expect available("support")? == false
+  expect available("help")? == false
+  expect available("security")? == false
+  expect available("no.reply")? == false
+  expect available("mailos")? == false
+  expect available("codeos")? == false
+  expect available("os-support")? == false
+  expect available("admin.team")? == false
+  expect available("alex.smith")? == true
   expect signupBegin("dee", "12.AAAA") fails kind "pow"
   let pow = powFor("dee")?
   signupBegin("dee", pow)?

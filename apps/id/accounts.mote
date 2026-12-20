@@ -117,8 +117,65 @@ fn fakeSecret(): bytes
   if s.length != 32 fail("FAKE_SECRET is not 64 hex digits", {kind: "config"})?
   return s
 
-// Names nobody may take: the mail system's own, and ones that would mislead.
-fn reservedNames(): string[] = ["abuse", "admin", "administrator", "billing", "help", "hostmaster", "info", "mailer-daemon", "no-reply", "noreply", "os", "postmaster", "root", "security", "support", "system", "team", "webmaster", "www"]
+// Canonical reserved names (compared both literally and after stripping `.`, `-`, `_` so
+// impersonators cannot register `no.reply`, `post.master`, `mail.os`, etc.).
+fn reservedNames(): string[] = [
+  // RFC 2142 / Mail & infrastructure
+  "abuse", "postmaster", "hostmaster", "webmaster", "mailerdaemon", "daemon", "bounce", "bounces",
+  "noreply", "donotreply", "null", "devnull", "blackhole", "spam", "junk", "trash", "archive",
+  "inbox", "sent", "drafts", "mail", "email", "smtp", "imap", "pop", "pop3", "mx", "dns", "ns1",
+  "ns2", "ftp", "ssh", "ssl", "tls", "vpn", "proxy", "relay", "gateway", "cdn", "edge", "www",
+  "http", "https", "api", "rpc", "webhook", "webhooks", "callback", "status", "health", "healthz",
+  "metrics", "logs", "monitor", "alert", "alerts", "cron", "jobs", "worker", "workers", "queue",
+  "sync", "backup", "backups",
+  // Support, help, trust & security
+  "support", "help", "helpdesk", "service", "services", "care", "concierge", "feedback", "bug",
+  "bugs", "report", "reports", "security", "sec", "infosec", "trust", "safety", "trustandsafety",
+  "privacy", "legal", "terms", "tos", "dmca", "copyright", "compliance", "gdpr", "dpo", "cert",
+  "certs", "pgp", "gpg", "key", "keys", "verify", "verified", "verification", "official",
+  "authentic", "phishing", "fraud", "dispute", "disputes", "incident", "incidents", "emergency",
+  "recovery", "reset", "unlock",
+  // Admin, operations & leadership
+  "admin", "administrator", "administrators", "root", "sudo", "sys", "sysadmin", "system", "ops",
+  "devops", "sre", "infra", "infrastructure", "netops", "secops", "operator", "owner", "founder",
+  "founders", "ceo", "cto", "cfo", "coo", "ciso", "exec", "executive", "board", "staff", "team",
+  "crew", "mod", "moderator", "moderators", "internal", "employee", "employees",
+  // Company, billing & comms
+  "info", "information", "hello", "hey", "contact", "contactus", "inquiry", "inquiries", "general",
+  "office", "billing", "payment", "payments", "pay", "invoice", "invoices", "finance", "accounting",
+  "account", "accounts", "sales", "enterprise", "business", "commercial", "partner", "partners",
+  "partnerships", "affiliates", "reseller", "press", "media", "news", "newsroom", "blog", "updates",
+  "announce", "announcements", "marketing", "growth", "brand", "community", "events", "career",
+  "careers", "hiring", "recruit", "recruiting", "people", "investor", "investors", "donate",
+  "sponsor", "sponsors",
+  // OS suite & brand names
+  "os", "osid", "idos", "mailos", "chatos", "codeos", "climbos", "vaultos", "storeos",
+  "messengeros", "osmail", "ossoftware", "osdaemon", "carrier", "chat", "code", "climb", "vault",
+  "store", "messenger", "mote", "motelang", "poole", "pooleindustries", "auth", "oauth", "sso",
+  "login", "signin", "signup", "register", "logout", "signout", "passkey", "passkeys", "webauthn",
+  "session", "sessions", "token", "tokens", "secret", "secrets", "profile", "settings", "dashboard",
+  "console", "portal", "app", "apps", "cloud", "desktop", "mobile", "ios", "macos", "android",
+  "linux", "windows", "web", "home", "index", "search", "explore", "discover", "doc", "docs",
+  "documentation", "guide", "guides", "wiki", "faq", "forum", "forums", "discord", "github",
+  "twitter",
+  // AI, environments & generic confusables
+  "bot", "bots", "agent", "agents", "assistant", "copilot", "model", "models", "llm", "openrouter",
+  "test", "testing", "tester", "demo", "example", "sample", "sandbox", "stage", "staging", "dev",
+  "devel", "developer", "developers", "prod", "production", "beta", "alpha", "preview", "canary",
+  "local", "localhost", "guest", "anon", "anonymous", "nobody", "someone", "everyone", "all", "any",
+  "anyone", "user", "users", "member", "members", "client", "clients", "customer", "customers",
+  "public", "private", "you", "undefined", "none", "nil", "true", "false"
+]
+
+// Prefixes that would impersonate official OS roles (e.g. `os-support`, `admin.team`, `security_os`).
+fn reservedPrefixes(): string[] = ["os-", "os.", "os_", "admin-", "admin.", "admin_", "support-", "support.", "support_", "security-", "security.", "security_", "noreply-", "noreply.", "no-reply", "official-", "official.", "official_", "help-", "help.", "help_", "billing-", "billing.", "billing_", "postmaster-", "mailer-"]
+
+fn isReservedName(n: string): bool
+  let canon = n.replaceAll(".", "").replaceAll("-", "").replaceAll("_", "")
+  if reservedNames().includes(n) || reservedNames().includes(canon) return true
+  for p in reservedPrefixes()
+    if n.startsWith(p) return true
+  return false
 
 // A name as it is kept: 3 to 32 of a-z, 0-9, ".", "_" and "-", starting and ending with a letter
 // or digit, no two dots together. Fails with the reason.
@@ -129,7 +186,7 @@ fn nameOk(name: string): string
   let ends = "abcdefghijklmnopqrstuvwxyz0123456789"
   if !ends.includes(n[0]) || !ends.includes(n[n.length - 1]) fail("Start and end with a letter or a digit.", {kind: "name"})?
   if n.includes("..") fail("Two dots cannot be together.", {kind: "name"})?
-  if reservedNames().includes(n) fail("That name is taken.", {kind: "taken"})?
+  if isReservedName(n) fail("That name is taken.", {kind: "taken"})?
   return n
 
 fn loginIdOk(loginId: string): bool = loginId.length == 26 && onlyOf(loginId, b32Alphabet())
