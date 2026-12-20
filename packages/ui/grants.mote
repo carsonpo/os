@@ -1,0 +1,209 @@
+// Shared SSH Nodes & Explicit Secret Grants modal (`GrantsNodesModal`) for code.os.software
+// and climb.os.software. Reuses the E2EE `os-daemon` RPC bridge from `pkg:ui/scrub.mote`.
+//
+// - SSH Nodes tab: discovers `~/.ssh/config` hosts (never key paths) + registered cloud nodes
+//   so agents can run commands with `node: "<alias>"` and incremental `sync: true` (rsync).
+// - Secret Grants tab: lets users review & approve/deny explicit per-node `secret_request` cards,
+//   pre-grant a non-blacklisted secret (e.g. `HF_TOKEN`) to a node for a bounded TTL, or revoke
+//   active grants with one click. Raw values NEVER leave `os-daemon` RAM.
+
+state gnOpen = false
+state gnTab = "Grants"
+state gnLoading = false
+state gnErr = ""
+state gnNote = ""
+state gnHosts: json[] = []
+state gnPending: json[] = []
+state gnActive: json[] = []
+state gnGrantable: string[] = []
+// Pre-grant form state
+state gnPreNode = "local"
+state gnPreName = ""
+state gnPreTtl = 12
+state gnPreReason = "Pre-approved by owner"
+
+action refreshGrantsAndNodes
+  let dName = scrubActiveDaemonName()
+  if dName == ""
+    gnErr = "Link your os-daemon background service to inspect SSH nodes and manage per-node secret grants."
+    return
+  gnLoading = true
+  gnErr = ""
+  let res = scrubRpc("secret.list", {}, 15000)
+  gnLoading = false
+  if res.ok != true
+    gnErr = `${res.error ?? "Could not reach os-daemon."}`
+    return
+  let data: json = res.data ?? {}
+  gnPending = data.pending ?? []
+  gnActive = data.active ?? []
+  gnGrantable = data.grantableNames ?? []
+  gnHosts = data.hosts ?? []
+
+action openGrantsNodes
+  gnErr = ""
+  gnNote = ""
+  gnOpen = true
+  if scrubActiveDaemonName() != ""
+    refreshGrantsAndNodes()
+
+action decideSecretReq(id: string, decision: string, ttlHours: number)
+  gnErr = ""
+  gnNote = ""
+  let res = scrubRpc("secret.decide", {id, decision, ttlHours}, 15000)
+  if res.ok != true
+    gnErr = `${res.error ?? "Could not update secret request."}`
+    return
+  gnNote = decision == "approve" ? `Approved secret grant (${ttlHours}h TTL).` : "Denied secret request."
+  refreshGrantsAndNodes()
+
+action revokeSecretGrant(node: string, name: string)
+  gnErr = ""
+  gnNote = ""
+  let res = scrubRpc("secret.revoke", {node, name}, 15000)
+  if res.ok != true
+    gnErr = `${res.error ?? "Failed to revoke grant."}`
+    return
+  gnNote = `Revoked ${name} on ${node}.`
+  refreshGrantsAndNodes()
+
+action preGrantSecret
+  let nm = gnPreName.trim()
+  let nd = gnPreNode.trim() == "" ? "local" : gnPreNode.trim()
+  if nm == ""
+    gnErr = "Choose or enter an environment variable name to grant."
+    return
+  gnErr = ""
+  gnNote = ""
+  let rq = scrubRpc("secret.request", {title: `Pre-grant ${nm} to ${nd}`, names: [nm], reason: gnPreReason, node: nd, ttlHours: gnPreTtl}, 15000)
+  if rq.ok != true
+    gnErr = `${rq.error ?? "Could not create secret grant."}`
+    return
+  let rid = `${rq.data?.request?.id ?? ""}`
+  if rid == ""
+    gnErr = "Secret was missing or hard-blacklisted and cannot be granted."
+    return
+  let dec = scrubRpc("secret.decide", {id: rid, decision: "approve", ttlHours: gnPreTtl}, 15000)
+  if dec.ok != true
+    gnErr = `${dec.error ?? "Could not approve pre-grant."}`
+    return
+  gnPreName = ""
+  gnNote = `Granted ${nm} to ${nd} for ${gnPreTtl}h (armed in Scrub Guard).`
+  refreshGrantsAndNodes()
+
+fn gnRemainingLabel(expiresAt: number): string
+  let mins = Math.max(0, Math.round((expiresAt - now()) / 60000))
+  if mins >= 60
+    return `${Math.floor(mins / 60)}h ${mins % 60}m left`
+  return `${mins}m left`
+
+component GrantsNodesButton
+  let pendingN = gnPending.length
+  let activeN = gnActive.length
+  Button (pendingN > 0 ? `SSH & Secrets (${pendingN} pending)` : (activeN > 0 ? `SSH & Secrets (${activeN})` : "SSH & Secrets")) press=openGrantsNodes variant=(pendingN > 0 ? "default" : "outline") size="xs" title="SSH nodes (with rsync) & explicit per-node secret grants"
+    icon "terminal" size=12
+
+component GrantsNodesModal
+  let dName = scrubActiveDaemonName()
+  Dialog open=gnOpen title="SSH Nodes & Explicit Secret Grants" description="Run commands on ~/.ssh/config nodes with automatic workspace rsync, and approve time-bounded per-node secret grants." width=760 max-width="96vw"
+    column gap=12 max-height="80vh" min-height=0
+      row gap=8 align-items=center justify-content=space-between flex-wrap=wrap
+        Tabs value=gnTab options=["Grants", "SSH Nodes"]
+        row gap=6 align-items=center
+          if dName == ""
+            Button "Link os-daemon" press={gnOpen = false; scrubRequestLink()} size="xs"
+          else
+            Button (gnLoading ? "Refreshing…" : "Refresh") press=refreshGrantsAndNodes variant="outline" size="xs" disabled=gnLoading
+      if gnErr != ""
+        row gap=8 align-items=center flex-wrap=wrap
+          text gnErr font-size=12.5 color=danger flex=1
+          if dName == ""
+            Button "Link os-daemon →" press={gnOpen = false; scrubRequestLink()} variant="outline" size="xs"
+      if gnNote != ""
+        row gap=6 align-items=center font-size=12 color=ok
+          icon "check" size=13 color=ok
+          text gnNote
+
+      if gnTab == "Grants"
+        column gap=12 flex=1 overflow-y=auto min-height=200 max-height=420
+          // Pending agent requests
+          if gnPending.length > 0
+            column gap=6
+              text `Pending Agent Requests (${gnPending.length})` font-size=12 font-weight=600 color=warn text-transform=uppercase letter-spacing="0.04em"
+              for r in gnPending key=r.id
+                let rid = `${r.id}`
+                let ttl = Number(r.ttlHours ?? 12)
+                column gap=8 padding="12px 14px" border="1px solid" border-color=warn border-radius=9 background=card
+                  row gap=8 align-items=center justify-content=space-between flex-wrap=wrap
+                    text `${r.title}` font-size=13.5 font-weight=600
+                    Badge `node: ${r.node} · ${ttl}h TTL` variant="outline"
+                  row gap=6 flex-wrap=wrap
+                    for nm in (r.names ?? []) key=nm
+                      Badge `${nm}` variant="secondary"
+                  text `${r.reason}` font-size=12.5 color=dim line-height=1.45
+                  row gap=8 justify-content=flex-end
+                    Button "Deny" press={decideSecretReq(rid, "deny", ttl)} variant="ghost" size="xs"
+                    Button `Approve (${ttl}h)` press={decideSecretReq(rid, "approve", ttl)} size="xs"
+
+          // Active grants
+          column gap=6
+            text `Active Per-Node Grants (${gnActive.length})` font-size=12 font-weight=600 color=dim text-transform=uppercase letter-spacing="0.04em"
+            if gnActive.length == 0
+              column padding=14 border="1px solid" border-color=line border-radius=8 background=bg
+                text "No active secret grants. Agents never receive env secrets unless you approve a secret_request or pre-grant one below." font-size=12.5 color=dim line-height=1.45
+            else
+              column border="1px solid" border-color=line border-radius=8 overflow=hidden
+                for g in gnActive key=g.id
+                  row gap=10 align-items=center padding="8px 12px" border-bottom="1px solid" border-color=line
+                    icon "lock" size=13 color=ok
+                    column flex=1 min-width=0 gap=1
+                      row gap=6 align-items=center
+                        text `${g.name}` font-family=mono() font-size=12.5 font-weight=600
+                        Badge `${g.node}` variant="outline"
+                      text `${gnRemainingLabel(Number(g.expiresAt ?? 0))} · ${g.reason}` font-size=11.5 color=dim
+                    Button "Revoke" press={revokeSecretGrant(`${g.node}`, `${g.name}`)} variant="ghost" size="xs"
+
+          // Pre-grant form
+          column gap=8 padding="12px 14px" border="1px solid" border-color=line border-radius=9 background=card
+            text "Pre-grant a secret to a node (optional)" font-size=13 font-weight=600
+            text "Values stay in daemon RAM, are injected only into explicitly tagged commands on that node, and stay armed in Scrub Guard." font-size=12 color=dim
+            row gap=8 flex-wrap=wrap align-items=center
+              select value=gnPreNode height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
+                option "local (this Mac)" value="local"
+                for h in gnHosts key=h.alias
+                  option `${h.alias}${h.hostName != none ? ` (${h.hostName})` : ""}` value=`${h.alias}`
+              if gnGrantable.length > 0
+                select value=gnPreName height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5 flex=1 min-width=160
+                  option "Choose env var…" value=""
+                  for nm in gnGrantable key=nm
+                    option nm value=nm
+              else
+                view flex=1 min-width=160
+                  OsField value=gnPreName placeholder="Env var (e.g. HF_TOKEN)" code=true
+              select value=`${gnPreTtl}` change={gnPreTtl = Number(it) || 12} height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
+                option "1h" value="1"
+                option "4h" value="4"
+                option "12h" value="12"
+                option "24h" value="24"
+              Button "Grant" press=preGrantSecret size="sm" disabled=(dName == "" || gnPreName.trim() == "")
+
+      else
+        column gap=10 flex=1 overflow-y=auto min-height=200 max-height=420
+          text "Hosts discovered from ~/.ssh/config (including Include files; private key paths are never surfaced). Agents run on any node with `node: \"<alias>\"` and `sync: true` to incrementally rsync your workspace while preserving remote .gitignore'd venvs & build caches." font-size=12.5 color=dim line-height=1.5
+          if gnHosts.length == 0
+            column padding=20 align-items=center border="1px solid" border-color=line border-radius=8
+              text (dName == "" ? "Link os-daemon to list your ~/.ssh/config nodes." : "No non-wildcard Host aliases found in ~/.ssh/config.") font-size=12.5 color=dim
+          else
+            column border="1px solid" border-color=line border-radius=8 overflow=hidden
+              for h in gnHosts key=h.alias
+                row gap=10 align-items=center padding="9px 12px" border-bottom="1px solid" border-color=line
+                  icon "terminal" size=14 color=dim
+                  column flex=1 min-width=0 gap=1
+                    row gap=6 align-items=center
+                      text `${h.alias}` font-family=mono() font-size=13 font-weight=600
+                      Badge `${h.source}` variant="outline"
+                    text `${h.user != none ? `${h.user}@` : ""}${h.hostName ?? h.alias}${h.port != none ? `:${h.port}` : ""}` font-family=mono() font-size=11.5 color=dim
+                  Button "Pre-grant secret" press={gnPreNode = `${h.alias}`; gnTab = "Grants"} variant="ghost" size="xs"
+
+      row justify-content=flex-end padding-top=8 border-top="1px solid" border-color=line
+        Button "Close" press={gnOpen = false} variant="ghost" size="sm"

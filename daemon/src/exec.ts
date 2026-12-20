@@ -18,6 +18,8 @@ export interface ExecRequest {
   cwd?: string;
   timeoutMs?: number;
   allowEnvNames?: string[];
+  /** Explicitly user-approved secret values injected into this child process only (still armed in Redactor). */
+  extraEnv?: Record<string, string>;
 }
 
 export interface ExecResult {
@@ -93,7 +95,7 @@ export async function runSandboxedCode(req: ExecRequest, redactor: Redactor, def
   try {
     const proc = Bun.spawn(argv, {
       cwd: sandboxDir,
-      env: buildSafeEnv(req.allowEnvNames),
+      env: { ...buildSafeEnv(req.allowEnvNames), ...(req.extraEnv ?? {}) },
       stdout: "pipe",
       stderr: "pipe",
     });

@@ -206,6 +206,7 @@ component CodeApp
             for d in daemons key=d.id
               Button d.name press={linkOpen = true} variant="secondary" size="xs"
           ScrubGuardButton
+          GrantsNodesButton
         // Workspaces & Threads
         column flex=1 overflow-y=auto padding="8px 0" gap=10
           if wsList().length == 0
@@ -339,6 +340,7 @@ component CodeApp
               text "Epoch-Frozen Prefix locks the first ~75% of <chat> across rollovers; <recent-orders> sits after <chat>; sliding fold triggers on working tokens instead of a 20-minute wall timer." font-size=12 color=dim line-height=1.5
     // Dialogs
     ScrubGuardModal
+    GrantsNodesModal
     Dialog open=linkOpen title="Link & Set Up os-daemon" description="Pair your Mac, Linux workstation, or remote dev box to code.os.software over an end-to-end encrypted outbound relay." width=640 max-width="95vw"
       column gap=14 max-height="78vh" overflow-y=auto
         DaemonSetupSteps relayUrl=(local() ? "http://localhost:4875" : "https://code.os.software") machineExample="my-mac"

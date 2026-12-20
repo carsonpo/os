@@ -220,6 +220,7 @@ component ClimbHome
         if climb != none
           Button (climb.state == "paused" ? "Resume" : "Pause") press={toggleClimbState(climb)} variant="outline" size="xs"
         ScrubGuardButton
+        GrantsNodesButton
         Button (climbDaemons.length > 0 ? `Daemon (${climbDaemons.length})` : "Setup Daemon") press={clLinkOpen = true} variant="outline" size="xs"
           icon "link" size=12
         Button "+ New Climb" press={go("/architect")} size="xs"
@@ -391,6 +392,7 @@ component ClimbHome
             Button "More" press={mobileTab = "More"; centerTab = "Models & OptChat"} variant=(mobileTab == "More" ? "default" : "ghost") size="xs"
     ClimbLinkDialog
     ScrubGuardModal
+    GrantsNodesModal
     Dialog open=proposeOpen title="Propose Experiment"
       column gap=10
         OsField value=propTitle placeholder="Experiment title (e.g. Fuse RMSNorm into MoE gather)"

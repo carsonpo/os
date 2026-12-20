@@ -13,6 +13,7 @@ import { addRelaysToConfig, DEFAULT_RELAYS, loadDaemonConfig, loadOrCreateIdenti
 import { DaemonRouter } from "./router.ts";
 import { imapParseListLine, imapQuote } from "./mail.ts";
 import { buildLaunchAgentPlist, resolveServicePaths, SERVICE_LABEL } from "./service.ts";
+import { buildRemoteStdinScript, buildRsyncArgs, parseSshConfigText } from "./ssh.ts";
 
 function tempDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), `os-daemon-${prefix}-`));
@@ -818,6 +819,156 @@ describe("OptChat v3 Feedback Upgrades: Deduplicated Notes, Compact +1 Tools, Sl
       const sysContent = mainReq.messages[0]?.content as Array<{ text?: string; cache_control?: { type?: string } }>;
       expect(sysContent[0]?.cache_control?.type).toBe("ephemeral");
       expect(sysContent[0]?.text).toContain("<notes>");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("SSH Node Discovery, Rsync Workspace Sync & Explicit Per-Node Secret Grants", () => {
+  test("parses ~/.ssh/config + Include globs without exposing IdentityFile paths and builds .gitignore-aware rsync args", async () => {
+    const root = tempDir("ssh-cfg");
+    try {
+      const { mkdirSync } = await import("node:fs");
+      const sshDir = join(root, ".ssh");
+      const confD = join(sshDir, "config.d");
+      const projDir = join(root, "proj");
+      mkdirSync(confD, { recursive: true });
+      mkdirSync(projDir, { recursive: true });
+      writeFileSync(join(projDir, ".gitignore"), "build/\n*.cubin\n");
+
+      writeFileSync(
+        join(confD, "gpu.conf"),
+        [
+          "Host h100-1x-8a49",
+          "  HostName 10.20.30.40",
+          "  User ubuntu",
+          "  Port 2222",
+          "  IdentityFile ~/.ssh/secret_gpu_key",
+        ].join("\n"),
+      );
+      const mainCfg = [
+        "Include config.d/*.conf",
+        "Host *",
+        "  ServerAliveInterval 60",
+        "Host dev-box",
+        "  HostName 192.168.1.50",
+        "  User studio",
+      ].join("\n");
+
+      const hosts = parseSshConfigText(mainCfg, { baseDir: sshDir, homeDir: root });
+      expect(hosts.map((h) => h.alias)).toEqual(["h100-1x-8a49", "dev-box"]);
+      expect(hosts[0]?.hostName).toBe("10.20.30.40");
+      expect(hosts[0]?.user).toBe("ubuntu");
+      expect(hosts[0]?.port).toBe(2222);
+      // Never leaks IdentityFile paths
+      expect(JSON.stringify(hosts)).not.toContain("secret_gpu_key");
+
+      const pushArgs = buildRsyncArgs({ localDir: projDir, node: "h100-1x-8a49", remoteDir: "~/os-work/proj" });
+      expect(pushArgs).toContain("--filter=:- .gitignore");
+      expect(pushArgs).toContain(".git");
+      expect(pushArgs).toContain(".venv");
+      expect(pushArgs[pushArgs.length - 1]).toBe("h100-1x-8a49:~/os-work/proj/");
+
+      const stdinScript = buildRemoteStdinScript({
+        runtime: "shell",
+        code: "echo running",
+        remoteDir: "~/os-work/proj",
+        injectedEnv: { HF_TOKEN: "hf_val_123" },
+      });
+      expect(stdinScript).toContain("export HF_TOKEN='hf_val_123'");
+      expect(stdinScript).toContain("cd '~/os-work/proj'");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces explicit user-approved per-node secret grants, blocks blacklisted keys, injects into exec, and scrubs output fail-closed", async () => {
+    const root = tempDir("secret-grants");
+    try {
+      const fakeHf = ["hf", "grantTestToken99887766554433"].join("_");
+      const fakeStripe = ["sk", "live", "grantBlockedStripe112233445566"].join("_");
+      writeFileSync(join(root, ".envrc"), `export HF_TOKEN="${fakeHf}"\nexport STRIPE_API_KEY="${fakeStripe}"\n`);
+
+      const router = new DaemonRouter({
+        ledgerRoot: join(root, "climbs"),
+        sandboxRoot: join(root, "sandbox"),
+        homeDir: root,
+        autoArmLocalEnv: true,
+      });
+
+      // 1. Hard-blacklisted secrets can NEVER be requested.
+      const badReq = await router.handle({
+        id: "g1",
+        t: "secret.request",
+        payload: { title: "Try stripe", names: ["STRIPE_API_KEY"], reason: "nope", node: "local" },
+      });
+      expect(badReq.ok).toBe(false);
+      expect(badReq.error).toContain("hard-blacklisted");
+
+      // 2. Running exec with ungranted HF_TOKEN fails closed!
+      const deniedExec = await router.handle({
+        id: "g2",
+        t: "exec.shell",
+        payload: { command: "echo len=${#HF_TOKEN}", secrets: ["HF_TOKEN"] },
+      });
+      expect(deniedExec.ok).toBe(false);
+      expect(deniedExec.error).toContain("not granted");
+
+      // 3. Agent requests HF_TOKEN for local; list shows pending with ZERO raw values leaked.
+      const reqRes = await router.handle({
+        id: "g3",
+        t: "secret.request",
+        payload: { title: "Download HF weights", names: ["HF_TOKEN"], reason: "Need gated model", node: "local", ttlHours: 4 },
+      });
+      expect(reqRes.ok).toBe(true);
+      const reqId = String((reqRes.data?.request as { id?: string })?.id ?? "");
+      expect(reqId).toMatch(/^sg_/);
+
+      const listed = await router.handle({ id: "g4", t: "secret.list" });
+      expect(listed.ok).toBe(true);
+      expect(JSON.stringify(listed.data)).not.toContain(fakeHf);
+      expect(JSON.stringify(listed.data)).not.toContain(fakeStripe);
+
+      // 4. User approves request -> exec on `local` receives HF_TOKEN in env (verified by length),
+      //    while stdout is scrubbed fail-closed so the LLM never sees the raw value!
+      const approved = await router.handle({
+        id: "g5",
+        t: "secret.decide",
+        payload: { id: reqId, decision: "approve", ttlHours: 4 },
+      });
+      expect(approved.ok).toBe(true);
+
+      const okExec = await router.handle({
+        id: "g6",
+        t: "exec.shell",
+        payload: { command: 'printf "len=%s raw=%s\\n" "${#HF_TOKEN}" "$HF_TOKEN"', secrets: ["HF_TOKEN"] },
+      });
+      expect(okExec.ok).toBe(true);
+      expect(String(okExec.data?.stdout)).toContain(`len=${fakeHf.length}`);
+      expect(String(okExec.data?.stdout)).not.toContain(fakeHf);
+      expect(String(okExec.data?.stdout)).toContain("«redacted:HF_TOKEN»");
+
+      // 5. Strict per-node isolation: grant on `local` does NOT authorize `h100-1x-8a49`!
+      const crossNode = await router.handle({
+        id: "g7",
+        t: "exec.shell",
+        payload: { command: "echo hi", node: "h100-1x-8a49", sync: false, secrets: ["HF_TOKEN"] },
+      });
+      expect(crossNode.ok).toBe(false);
+      expect(crossNode.error).toContain('not granted for node "h100-1x-8a49"');
+
+      // 6. Revoking immediately blocks subsequent executions.
+      const rev = await router.handle({ id: "g8", t: "secret.revoke", payload: { node: "local", name: "HF_TOKEN" } });
+      expect(rev.ok).toBe(true);
+      expect(rev.data?.revoked).toBe(1);
+
+      const afterRev = await router.handle({
+        id: "g9",
+        t: "exec.shell",
+        payload: { command: "echo hi", secrets: ["HF_TOKEN"] },
+      });
+      expect(afterRev.ok).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

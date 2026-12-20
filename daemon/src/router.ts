@@ -7,6 +7,8 @@ import { UnifiedGateway, type GatewayKeys, type ProviderRouting } from "./gatewa
 import { localImapFetchBatch, localImapInspect, localSmtpSend, type ImapConfig, type SmtpConfig } from "./mail.ts";
 import { cutAtClauseBoundary, DEFAULT_OPTCHAT_V3, OptChatV3, type OcKind, type OptChatV3Config } from "./optchat.ts";
 import { PROVIDER_PATTERNS } from "./redact.ts";
+import { SecretGrantManager, type SecretLookupHit } from "./secret-grants.ts";
+import { discoverSshHosts, runRemoteSshCode, runRsyncTransfer, type SshHostInfo } from "./ssh.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 
 /**
@@ -42,11 +44,68 @@ interface ActiveClimb {
   nodes: ComputeNode[];
 }
 
+export const AGENT_EXEC_TOOLS: Array<Record<string, unknown>> = [
+  {
+    type: "function",
+    function: {
+      name: "ssh_hosts",
+      description: "List available SSH node aliases discovered from ~/.ssh/config and registered cloud nodes (never exposes key paths).",
+      parameters: { type: "object", properties: {} },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "secret_request",
+      description:
+        "Request user approval to grant named environment secrets from their local vault (e.g. ['HF_TOKEN']) to a specific node ('local' or an SSH node alias) for a limited TTL. Values are never shown to you; once approved, pass the names in run_command's `secrets` array.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: { type: "string", description: "Short heading shown on the user's approval card" },
+          names: { type: "array", items: { type: "string" }, description: "Env var names to request (e.g. ['HF_TOKEN'])" },
+          reason: { type: "string", description: "Why this task needs these secrets" },
+          node: { type: "string", description: "Target node ('local' or SSH alias from ssh_hosts)" },
+          ttl_hours: { type: "number", description: "Grant lifetime in hours (0.25..72, default 12)" },
+        },
+        required: ["title", "names", "reason"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "run_command",
+      description:
+        "Run a shell, Python, or Bun command locally or on an SSH node from ssh_hosts. When `node` is set and `sync` is true (default), incrementally rsyncs the workspace there first while preserving remote .gitignore'd artifacts/venvs. Pass granted env var names via `secrets` to inject them safely without ever exposing values to the LLM.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: { type: "string", description: "Shell command or Python/Bun code to execute" },
+          runtime: { type: "string", enum: ["shell", "python", "bun"], description: "Runtime (default: shell)" },
+          node: { type: "string", description: "Optional SSH node alias from ssh_hosts (omit or 'local' for local Mac)" },
+          sync: { type: "boolean", description: "With node: rsync workspace to node before running (default: true)" },
+          remoteDir: { type: "string", description: "Optional remote working directory on the SSH node" },
+          secrets: {
+            type: "array",
+            items: { type: "string" },
+            description: "Names of secrets already granted to this node via secret_request to inject into env",
+          },
+          timeoutMs: { type: "number", description: "Timeout in milliseconds" },
+        },
+        required: ["command"],
+      },
+    },
+  },
+];
+
 export class DaemonRouter {
   readonly workspaces = new WorkspaceManager();
   readonly gateway: UnifiedGateway;
   readonly threads = new Map<string, OptChatV3>();
   readonly climbs = new Map<string, ActiveClimb>();
+  readonly secretGrants = new SecretGrantManager();
+  private readonly registeredNodes = new Map<string, SshHostInfo>();
   private readonly ledgerRoot: string;
   private readonly sandboxRoot: string;
   private readonly threadsRoot: string;
@@ -102,6 +161,60 @@ export class DaemonRouter {
       }
     }
     return { armedNames: this.gateway.redactor.registeredNames(), discoveredCount: items.length };
+  }
+
+  private lookupSecret(name: string): SecretLookupHit | null {
+    if (this.lastCorpus.length === 0) {
+      this.rebuildRedactor();
+    }
+    const found = this.lastCorpus.find((c) => c.name === name);
+    if (found) {
+      return { name: found.name, value: found.value, blacklisted: found.blacklisted, source: found.source };
+    }
+    const custom = this.customScrubRules.find((r) => r.name === name);
+    if (custom) {
+      return { name: custom.name, value: custom.value, blacklisted: false, source: "custom-e2ee" };
+    }
+    const syncedCustom = this.syncedKeys.custom?.[name];
+    if (typeof syncedCustom === "string" && syncedCustom.trim()) {
+      return { name, value: syncedCustom, blacklisted: false, source: "id-os" };
+    }
+    return null;
+  }
+
+  private listAllSshHosts(): SshHostInfo[] {
+    const discovered = discoverSshHosts(this.homeDir);
+    const merged = new Map<string, SshHostInfo>();
+    for (const h of discovered) merged.set(h.alias, h);
+    for (const [alias, h] of this.registeredNodes.entries()) merged.set(alias, h);
+    return Array.from(merged.values());
+  }
+
+  private resolveExecDir(p: Record<string, unknown>): string | undefined {
+    if (typeof p.workspaceId === "string" && p.workspaceId.trim()) {
+      const ws = this.workspaces.workspaces.get(p.workspaceId.trim());
+      if (!ws) throw new Error(`Unknown workspace: ${p.workspaceId}`);
+      const folder =
+        (typeof p.folderAlias === "string" && ws.folders.find((f) => f.alias === p.folderAlias)) ||
+        ws.folders.find((f) => f.role === "primary") ||
+        ws.folders[0];
+      if (!folder) throw new Error(`Workspace ${ws.id} has no attached folders`);
+      if (typeof p.cwd === "string" && p.cwd.trim()) {
+        const candidate = resolve(folder.path, p.cwd.trim());
+        const rootNorm = resolve(folder.path);
+        if (candidate !== rootNorm && !candidate.startsWith(`${rootNorm}/`)) {
+          throw new Error(`cwd escapes workspace root: ${p.cwd}`);
+        }
+        return candidate;
+      }
+      return folder.path;
+    }
+    if (typeof p.cwd === "string" && p.cwd.trim()) {
+      const candidate = resolve(p.cwd.trim());
+      if (!existsSync(candidate)) throw new Error(`cwd does not exist: ${candidate}`);
+      return candidate;
+    }
+    return undefined;
   }
 
   private normalizeKind(raw: unknown): OcKind {
@@ -186,6 +299,9 @@ export class DaemonRouter {
                 "exec.python",
                 "exec.bun",
                 "exec.shell",
+                "ssh.exec",
+                "ssh.rsync",
+                "secret.grants",
                 "workspace",
                 "optchat",
                 "climb",
@@ -197,6 +313,111 @@ export class DaemonRouter {
               at: Date.now(),
             },
           };
+
+        case "ssh.hosts": {
+          return {
+            id: req.id,
+            ok: true,
+            data: { hosts: this.listAllSshHosts() },
+          };
+        }
+
+        case "ssh.register": {
+          const alias = String(p.alias ?? "").trim();
+          if (!alias || !/^[a-zA-Z0-9._@:-]{1,128}$/.test(alias)) throw new Error("Valid SSH node alias is required");
+          const info: SshHostInfo = {
+            alias,
+            hostName: typeof p.hostName === "string" && p.hostName.trim() ? p.hostName.trim() : undefined,
+            user: typeof p.user === "string" && p.user.trim() ? p.user.trim() : undefined,
+            port: typeof p.port === "number" && p.port > 0 ? p.port : undefined,
+            source: "registered",
+          };
+          this.registeredNodes.set(alias, info);
+          return { id: req.id, ok: true, data: { host: info, hosts: this.listAllSshHosts() } };
+        }
+
+        case "ssh.rsync": {
+          const node = String(p.node ?? "").trim();
+          if (!node) throw new Error("SSH node is required for rsync");
+          const localDir = this.resolveExecDir(p) ?? (typeof p.localDir === "string" ? resolve(p.localDir) : "");
+          if (!localDir) throw new Error("Provide workspaceId, cwd, or localDir for rsync");
+          const remoteDir = String(p.remoteDir ?? "").trim();
+          if (!remoteDir) throw new Error("remoteDir is required for rsync");
+          const direction = p.direction === "pull" ? "pull" : "push";
+          const res = await runRsyncTransfer(
+            {
+              localDir,
+              node,
+              remoteDir,
+              direction,
+              deleteRemoved: Boolean(p.deleteRemoved),
+              extraExcludes: Array.isArray(p.excludes) ? (p.excludes as unknown[]).map((x) => String(x)) : undefined,
+              timeoutMs: typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+            },
+            this.gateway.redactor,
+          );
+          return { id: req.id, ok: res.ok, data: res as unknown as Record<string, unknown>, error: res.ok ? undefined : res.stderr };
+        }
+
+        case "secret.request": {
+          const names = Array.isArray(p.names) ? (p.names as unknown[]).map((x) => String(x)) : [];
+          const reqObj = this.secretGrants.request(
+            {
+              title: String(p.title ?? "Grant secrets for task"),
+              names,
+              reason: String(p.reason ?? "Requested by agent"),
+              node: typeof p.node === "string" ? p.node : undefined,
+              ttlHours: typeof p.ttlHours === "number" ? p.ttlHours : typeof p.ttl_hours === "number" ? p.ttl_hours : 12,
+            },
+            (name) => this.lookupSecret(name),
+          );
+          return { id: req.id, ok: true, data: { request: reqObj } };
+        }
+
+        case "secret.list": {
+          if (this.lastCorpus.length === 0) this.rebuildRedactor();
+          const st = this.secretGrants.listState();
+          const grantableNames = Array.from(
+            new Set([
+              ...this.lastCorpus.filter((c) => !c.blacklisted && !c.tooShort).map((c) => c.name),
+              ...this.customScrubRules.map((r) => r.name),
+              ...Object.keys(this.syncedKeys.custom ?? {}),
+            ]),
+          ).sort();
+          return {
+            id: req.id,
+            ok: true,
+            data: {
+              ...st,
+              grantableNames,
+              hosts: this.listAllSshHosts(),
+            },
+          };
+        }
+
+        case "secret.decide": {
+          const id = String(p.id ?? "").trim();
+          const decision = p.decision === "approve" ? "approve" : "deny";
+          const out = this.secretGrants.decide(
+            id,
+            decision,
+            {
+              allowNames: Array.isArray(p.allowNames) ? (p.allowNames as unknown[]).map((x) => String(x)) : undefined,
+              ttlHours: typeof p.ttlHours === "number" ? p.ttlHours : undefined,
+            },
+            (name) => this.lookupSecret(name),
+          );
+          return { id: req.id, ok: true, data: out as unknown as Record<string, unknown> };
+        }
+
+        case "secret.revoke": {
+          const count = this.secretGrants.revoke({
+            node: typeof p.node === "string" ? p.node : undefined,
+            name: typeof p.name === "string" ? p.name : undefined,
+            requestId: typeof p.requestId === "string" ? p.requestId : undefined,
+          });
+          return { id: req.id, ok: true, data: { revoked: count } };
+        }
 
         case "mail.imap.inspect": {
           const cfg: ImapConfig = {
@@ -259,30 +480,33 @@ export class DaemonRouter {
                     : "shell";
           const code = String(p.code ?? p.command ?? "");
           if (!code.trim()) throw new Error("Code or command is required");
-          let cwd: string | undefined;
-          if (typeof p.workspaceId === "string" && p.workspaceId.trim()) {
-            const ws = this.workspaces.workspaces.get(p.workspaceId.trim());
-            if (!ws) throw new Error(`Unknown workspace: ${p.workspaceId}`);
-            const folder =
-              (typeof p.folderAlias === "string" && ws.folders.find((f) => f.alias === p.folderAlias)) ||
-              ws.folders.find((f) => f.role === "primary") ||
-              ws.folders[0];
-            if (!folder) throw new Error(`Workspace ${ws.id} has no attached folders`);
-            if (typeof p.cwd === "string" && p.cwd.trim()) {
-              const candidate = resolve(folder.path, p.cwd.trim());
-              const rootNorm = resolve(folder.path);
-              if (candidate !== rootNorm && !candidate.startsWith(`${rootNorm}/`)) {
-                throw new Error(`cwd escapes workspace root: ${p.cwd}`);
-              }
-              cwd = candidate;
-            } else {
-              cwd = folder.path;
-            }
-          } else if (typeof p.cwd === "string" && p.cwd.trim()) {
-            const candidate = resolve(p.cwd.trim());
-            if (!existsSync(candidate)) throw new Error(`cwd does not exist: ${candidate}`);
-            cwd = candidate;
+          const node = typeof p.node === "string" && p.node.trim() ? p.node.trim() : undefined;
+          const secretNames = Array.isArray(p.secrets) ? (p.secrets as unknown[]).map((x) => String(x)) : [];
+          const injectedEnv = this.secretGrants.resolveForExec(
+            node,
+            secretNames,
+            (name) => this.lookupSecret(name),
+            this.gateway.redactor,
+          );
+          const cwd = this.resolveExecDir(p);
+
+          if (node && node !== "local") {
+            const remoteRes = await runRemoteSshCode(
+              {
+                node,
+                runtime,
+                code,
+                localSyncDir: cwd,
+                remoteDir: typeof p.remoteDir === "string" ? p.remoteDir : undefined,
+                sync: p.sync !== false,
+                timeoutMs: typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
+                injectedEnv,
+              },
+              this.gateway.redactor,
+            );
+            return { id: req.id, ok: true, data: remoteRes as unknown as Record<string, unknown> };
           }
+
           const result = await runSandboxedCode(
             {
               runtime,
@@ -290,11 +514,20 @@ export class DaemonRouter {
               cwd,
               timeoutMs: typeof p.timeoutMs === "number" ? p.timeoutMs : undefined,
               allowEnvNames: Array.isArray(p.allowEnvNames) ? (p.allowEnvNames as unknown[]).map((x) => String(x)) : undefined,
+              extraEnv: injectedEnv,
             },
             this.gateway.redactor,
             this.sandboxRoot,
           );
-          return { id: req.id, ok: true, data: result as unknown as Record<string, unknown> };
+          return {
+            id: req.id,
+            ok: true,
+            data: {
+              ...result,
+              node: "local",
+              injectedSecretNames: Object.keys(injectedEnv),
+            } as unknown as Record<string, unknown>,
+          };
         }
 
         case "secrets_sync": {
@@ -557,7 +790,10 @@ export class DaemonRouter {
           });
           const messages: Array<Record<string, unknown>> = [...built.messages];
           const extraTools = Array.isArray(p.tools) ? (p.tools as Array<Record<string, unknown>>) : [];
-          const tools = [...built.tools, ...extraTools];
+          const agentTools = p.enableAgentTools === true ? AGENT_EXEC_TOOLS : [];
+          const tools = [...built.tools, ...agentTools, ...extraTools];
+          const wsId = typeof p.workspaceId === "string" ? p.workspaceId : undefined;
+          const folderAlias = typeof p.folderAlias === "string" ? p.folderAlias : undefined;
 
           let reply = "";
           let reasoning = "";
@@ -565,7 +801,7 @@ export class DaemonRouter {
           const redactedHits = new Set<string>();
           const toolCallsLog: Array<{ name: string; args: Record<string, unknown>; result: string }> = [];
 
-          for (let round = 0; round < 5; round++) {
+          for (let round = 0; round < 6; round++) {
             const res = await this.gateway.chatCompletion({
               model: String(p.model ?? "anthropic/claude-opus-4.6"),
               messages,
@@ -589,8 +825,8 @@ export class DaemonRouter {
             const tcs = msg?.tool_calls ?? [];
             if (tcs.length === 0) break;
 
-            // Handle built-in OptChat zoom/date drill-down tools automatically in-loop
-            const handledAll = tcs.every((tc) => tc.function?.name === "optchat_zoom" || tc.function?.name === "optchat_date");
+            const builtinNames = new Set(["optchat_zoom", "optchat_date", "ssh_hosts", "secret_request", "run_command"]);
+            const handledAll = tcs.every((tc) => builtinNames.has(tc.function?.name ?? ""));
             if (!handledAll) break;
             messages.push({ role: "assistant", content: msg?.content ?? null, tool_calls: tcs });
             for (const tc of tcs) {
@@ -601,10 +837,26 @@ export class DaemonRouter {
               } catch {
                 args = {};
               }
-              const result =
-                fnName === "optchat_zoom"
-                  ? thread.zoom(Number(args.id ?? 0), Number(args.n ?? 1))
-                  : thread.date(Number(args.id ?? 0));
+              let result = "";
+              if (fnName === "optchat_zoom") {
+                result = thread.zoom(Number(args.id ?? 0), Number(args.n ?? 1));
+              } else if (fnName === "optchat_date") {
+                result = thread.date(Number(args.id ?? 0));
+              } else if (fnName === "ssh_hosts") {
+                result = JSON.stringify({ hosts: this.listAllSshHosts() });
+              } else if (fnName === "secret_request") {
+                const sr = await this.handle({ id: `${req.id}-sr-${round}`, t: "secret.request", payload: args });
+                result = JSON.stringify(sr.ok ? sr.data : { ok: false, error: sr.error });
+              } else if (fnName === "run_command") {
+                const ex = await this.handle({
+                  id: `${req.id}-ex-${round}`,
+                  t: "exec.run",
+                  payload: { ...args, workspaceId: args.workspaceId ?? wsId, folderAlias: args.folderAlias ?? folderAlias },
+                });
+                thread.append("tool", `${fnName}: ${JSON.stringify(args)}`, { toolName: fnName, at: Date.now() });
+                result = JSON.stringify(ex.ok ? ex.data : { ok: false, error: ex.error });
+                thread.append("echo", result.slice(0, 8000), { at: Date.now() });
+              }
               toolCallsLog.push({ name: fnName, args, result });
               messages.push({ role: "tool", tool_call_id: tc.id ?? `call_${round}`, content: result });
             }
