@@ -186,6 +186,32 @@ component AccountView
         column gap=4
           text idAddress font-size=17 font-weight=600 letter-spacing="-0.01em"
           text "Signed in. Your keys are open on this device until you lock it, sign out, or leave it unused for as long as you chose below." font-size=13 color=dim
+        Section title="OS Daemon Status" note="One background macOS/Linux service powers local Gmail IMAP/SMTP, ChatOS code execution, CodeOS SSH/rsync, and ClimbOS."
+          if idDaemons.length == 0
+            SetRow glyph="laptop"
+              Two title="No OS Daemon linked to IdOS yet" sub="Run `os-daemon service install` then `os-daemon link` on your Mac."
+              Button "Link daemon" press={idLinkOpen = true} variant="outline" size="sm"
+          else
+            for d in idDaemons key=d.id
+              let on = idDaemonOnline(d)
+              SetRow glyph="laptop"
+                Two title=`${d.name} · ${on ? "Online" : "Offline"}` sub=`ID ${d.id} · seen ${when(d.seen)}`
+                row gap=6
+                  Button (idCheckBusy ? "Checking…" : "Check health") press={checkIdDaemonHealth(d)} variant="outline" size="xs" disabled=idCheckBusy
+                  Button "Unlink" press={idDaemonUnlink(d.id) else false} variant="ghost" size="xs"
+            row gap=6 padding="4px 0"
+              Button "Link another machine" press={idLinkOpen = true} variant="ghost" size="xs"
+          if idCheckErr != ""
+            text idCheckErr font-size=12.5 color=danger padding="6px 0"
+          if idCheckInfo != none
+            column gap=8 padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=card margin-top=6
+              row gap=8 align-items=center justify-content=space-between flex-wrap=wrap
+                text `${idCheckInfo.name} · E2EE OK (${Number(idCheckInfo.latencyMs ?? 0)}ms)` font-size=13 font-weight=600 color=ok
+                text `${idCheckInfo.platform}/${idCheckInfo.arch} · Bun ${idCheckInfo.runtime}` font-size=11.5 color=dim font-family=mono()
+              text `${Number(idCheckInfo.sshHostCount ?? 0)} SSH hosts discovered · ${Number(idCheckInfo.activeGrants ?? 0)} active secret grants (${Number(idCheckInfo.pendingGrants ?? 0)} pending)` font-size=12 color=dim
+              row gap=4 flex-wrap=wrap
+                for cap in (idCheckInfo.capabilities ?? []) key=cap
+                  Badge `${cap}` variant="outline"
         Section title="Passkeys" note="Every sign-in needs one. You can have up to five: say one for each device and a security key kept somewhere safe. Removing one needs another."
           for k in acct?.passkeys ?? [] key=k.id.hex()
             SetRow glyph=(k.backup ? "fingerprint" : "usb")
@@ -239,3 +265,17 @@ component AccountView
             Two title="Sign out everywhere" sub="Every session of this account, this one too"
             Button "Sign out everywhere" press=signOutAll variant="outline" size="sm"
           Button "Sign out" press=signOutHere variant="ghost" size="sm"
+    Dialog open=idLinkOpen title="Link OS Daemon to IdOS" description="Monitor live OS Daemon health, capabilities, SSH hosts, and secret grants from your account page." width=580 max-width="95vw"
+      column gap=12
+        DaemonSetupSteps relayUrl="https://id.os.software" machineExample="my-mac"
+        column gap=6
+          text "16-character Pair Code" font-size=12.5 font-weight=500
+          OsField value=idPairCode placeholder="abcd-efgh-ijkl-mnop" code=true
+        column gap=6
+          text "Machine label (optional)" font-size=12.5 font-weight=500
+          OsField value=idPairName placeholder="My MacBook"
+        if idLinkSaid != ""
+          text idLinkSaid font-size=12.5 color=danger
+        row gap=8 justify-content=flex-end
+          Button "Cancel" press={idLinkOpen = false} variant="ghost" size="sm"
+          Button "Link daemon" press=linkIdDaemon size="sm"

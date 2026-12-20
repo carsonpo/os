@@ -2,7 +2,7 @@
 // sign-in, staying unlocked, the account page, the public records, and handing each app its key.
 // Tests: `mote test apps/id/app.mote`; the browser suites in test/id.
 // Run: ID_RP_ID=localhost ID_ORIGINS=http://localhost:4877 FAKE_SECRET=… mote dev apps/id/app.mote --port 4877
-app "OS" "Your OS account" accent=#334155 routes=paths policy=strict update=ask connect="https://cloudflare-dns.com https://dns.google https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://mail.os.software https://chat.os.software https://code.os.software https://climb.os.software https://vault.os.software https://messenger.os.software http://localhost:4883 http://localhost:4871 http://localhost:4873 http://localhost:4875 http://localhost:4879 http://localhost:4897"
+app "IdOS" "One passkey identity for the entire OS suite: manage WebAuthn keys, Emergency Kit recovery, synced OpenRouter/Exa/Firecrawl keys, and live OS Daemon health." accent=#334155 url="https://id.os.software" routes=paths policy=strict update=ask connect="https://cloudflare-dns.com https://dns.google https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://mail.os.software https://chat.os.software https://code.os.software https://climb.os.software https://vault.os.software https://messenger.os.software http://localhost:4883 http://localhost:4871 http://localhost:4873 http://localhost:4875 http://localhost:4879 http://localhost:4897"
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"
@@ -17,6 +17,7 @@ use "./webauthn.mote"
 use "./accounts.mote"
 use "./records.mote"
 use "./account.mote"
+use "./daemon.mote"
 use "./integrations.mote"
 use "./session.mote"
 use "./kit.mote"

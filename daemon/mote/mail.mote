@@ -1,0 +1,302 @@
+// Pure-Mote local TLS IMAPS/SMTPS engine for `os-daemon` (zero TypeScript, native `tcp.open`).
+
+fn dmImapQuote(s: string): string = `"${s.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`
+
+fn dmDigits(s: string): bool = s != "" && re.test(s, r"^[0-9]+$")
+
+fn dmExtractNumAfter(s: string, key: string): number
+  let idx = s.toUpperCase().indexOf(key.toUpperCase())
+  if idx < 0 return 0
+  let rest = s.slice(idx + key.length).trim()
+  let n = ""
+  let i = 0
+  while i < rest.length
+    let ch = rest.slice(i, i + 1)
+    if ch >= "0" && ch <= "9"
+      n = `${n}${ch}`
+      i += 1
+    else
+      break
+  return n == "" ? 0 : Number(n)
+
+fn dmExtractParensAfter(s: string, key: string): string
+  let idx = s.toUpperCase().indexOf(key.toUpperCase())
+  if idx < 0 return ""
+  let open = s.indexOf("(", idx + key.length)
+  if open < 0 return ""
+  let i = open + 1
+  let inQ = false
+  let esc = false
+  while i < s.length
+    let ch = s.slice(i, i + 1)
+    if esc esc = false
+    else if ch == "\\" && inQ esc = true
+    else if ch == "\"" inQ = !inQ
+    else if ch == ")" && !inQ return s.slice(open + 1, i)
+    i += 1
+  return ""
+
+fn dmParseTokens(inner: string): string[]
+  let out: string[] = []
+  let i = 0
+  let n = inner.length
+  while i < n
+    while i < n && inner.slice(i, i + 1) == " "
+      i += 1
+    if i >= n break
+    if inner.slice(i, i + 1) == "\""
+      i += 1
+      let buf = ""
+      while i < n
+        let ch = inner.slice(i, i + 1)
+        if ch == "\\" && i + 1 < n
+          buf = `${buf}${inner.slice(i + 1, i + 2)}`
+          i += 2
+        else if ch == "\""
+          i += 1
+          break
+        else
+          buf = `${buf}${ch}`
+          i += 1
+      if buf != "" out.push(buf)
+    else
+      let start = i
+      while i < n && inner.slice(i, i + 1) != " "
+        i += 1
+      let tok = inner.slice(start, i)
+      if tok != "" out.push(tok)
+  return out
+
+fn dmImapExec(c: socket, tag: string, cmd: string): json
+  c.write(`${tag} ${cmd}\r\n`)?
+  let items: json[] = []
+  let guard = 0
+  while guard < 4000
+    guard += 1
+    let ln = c.line(45000, 65536)?
+    if ln == none fail("IMAP server closed connection.")?
+    let line = `${ln}`
+    if line.startsWith(`${tag} `)
+      let rest = line.slice(tag.length + 1)
+      return {ok: rest.toUpperCase().startsWith("OK"), status: rest, items}
+    let lit = bytes.new(0)
+    if line.endsWith("}")
+      let open = line.lastIndexOf("{")
+      if open >= 0
+        let sizeStr = line.slice(open + 1, line.length - 1)
+        if dmDigits(sizeStr)
+          let sz = Number(sizeStr)
+          if sz > 0 && sz <= 4194304
+            lit = c.read(sz, 45000)?
+    items.push({line, lit})
+  return {ok: false, status: "IMAP response too long", items}
+
+fn dmImapConnect(cfg: json): socket
+  let host = `${cfg?.host ?? "imap.gmail.com"}`.trim()
+  let port = Number(cfg?.port ?? 993) || 993
+  let email = `${cfg?.email ?? ""}`.trim()
+  let password = `${cfg?.password ?? ""}`
+  let c = tcp.open(host, port, {tls: port == 993, servername: host, timeout: 20000})?
+  let greet = c.line(20000, 8192)?
+  if greet == none || !`${greet}`.startsWith("* ")
+    c.close()
+    fail("Unexpected IMAP greeting.")?
+  if port == 143
+    let st = dmImapExec(c, "A0", "STARTTLS")?
+    if st.ok != true
+      c.close()
+      fail("IMAP STARTTLS refused.")?
+    c.startTls({servername: host})?
+  let login = dmImapExec(c, "A1", `LOGIN ${dmImapQuote(email)} ${dmImapQuote(password)}`)?
+  if login.ok != true
+    c.close()
+    fail(`IMAP login refused: ${login.status}`)?
+  return c
+
+fn dmImapInspect(cfg: json): json
+  let c = dmImapConnect(cfg) else none
+  if c == none
+    return {ok: false, error: "Could not connect to IMAP server.", isGmail: false, folders: [], inboxCount: 0, allMailCount: 0, defaultMailbox: "INBOX"}
+  let cap = dmImapExec(c, "A2", "CAPABILITY") else {ok: false, status: "", items: []}
+  let capText = (cap.items ?? []).map(it => `${it.line}`).join(" ").toUpperCase()
+  let isGmail = capText.includes("X-GM-EXT-1") || `${cfg?.host ?? ""}`.toLowerCase().includes("gmail.com")
+  let lr = dmImapExec(c, "A3", "LIST \"\" \"*\"") else {ok: false, status: "", items: []}
+  let folders: json[] = []
+  for it in (lr.items ?? [])
+    let ln = `${it.line}`
+    if !ln.toUpperCase().startsWith("* LIST ") continue
+    let flags = dmParseTokens(dmExtractParensAfter(ln, "* LIST"))
+    let close = ln.indexOf(")")
+    if close < 0 continue
+    let rest = ln.slice(close + 1).trim()
+    let after = rest.toUpperCase().startsWith("NIL ") ? rest.slice(4).trim() : (rest.startsWith("\"") ? rest.slice(rest.indexOf("\"", 1) + 1).trim() : rest.slice(rest.indexOf(" ") + 1).trim())
+    let name = after.startsWith("\"") && after.endsWith("\"") ? after.slice(1, after.length - 1).replaceAll("\\\"", "\"").replaceAll("\\\\", "\\") : after
+    if name == "" continue
+    let lf = flags.map(x => x.toLowerCase())
+    let noselect = lf.includes("\\noselect")
+    let special = lf.includes("\\all") ? "all" : (lf.includes("\\inbox") || name.toUpperCase() == "INBOX" ? "inbox" : (lf.includes("\\sent") ? "sent" : (lf.includes("\\trash") ? "trash" : (lf.includes("\\junk") ? "spam" : (lf.includes("\\drafts") ? "drafts" : (lf.includes("\\flagged") ? "starred" : ""))))))
+    folders.push({name, delimiter: "/", flags, noselect, special})
+  let allBox = folders.find(f => f.special == "all" && f.noselect != true)?.name ?? ""
+  let inboxR = dmImapExec(c, "A4", `STATUS ${dmImapQuote("INBOX")} (MESSAGES)`) else {ok: false, status: "", items: []}
+  let inboxCount = 0
+  for it in (inboxR.items ?? [])
+    let n = dmExtractNumAfter(`${it.line}`, "MESSAGES ")
+    if n > 0 inboxCount = n
+  let allMailCount = inboxCount
+  if allBox != ""
+    let allR = dmImapExec(c, "A5", `STATUS ${dmImapQuote(`${allBox}`)} (MESSAGES)`) else {ok: false, status: "", items: []}
+    for it in (allR.items ?? [])
+      let n = dmExtractNumAfter(`${it.line}`, "MESSAGES ")
+      if n > 0 allMailCount = n
+  dmImapExec(c, "A9", "LOGOUT") else {}
+  c.close()
+  return {ok: true, error: "", isGmail, folders, inboxCount, allMailCount, defaultMailbox: allBox != "" ? `${allBox}` : "INBOX"}
+
+fn dmImapFetchBatch(cfg: json, req: json): json
+  let lim = Math.min(25, Math.max(1, Number(req?.limit ?? 15) || 15))
+  let mbox = `${req?.mailbox ?? "INBOX"}`.trim()
+  if mbox == "" mbox = "INBOX"
+  let isGmail = req?.isGmail == true
+  let sinceUid = Number(req?.sinceUid ?? 0) || 0
+  let beforeUid = Number(req?.beforeUid ?? 0) || 0
+  let c = dmImapConnect(cfg) else none
+  if c == none
+    return {ok: false, error: "Could not connect to IMAP server.", uidValidity: 0, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+  let ex = dmImapExec(c, "A2", `EXAMINE ${dmImapQuote(mbox)}`) else err => {ok: false, status: err.words, items: []}
+  if ex.ok != true
+    c.close()
+    return {ok: false, error: `Couldn't open ${mbox}: ${ex.status}`, uidValidity: 0, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+  let exists = 0
+  let uidValidity = 0
+  for it in (ex.items ?? [])
+    let ln = `${it.line}`
+    let up = ln.toUpperCase()
+    if up.includes(" EXISTS")
+      let parts = ln.trim().split(" ")
+      if parts.length >= 3 && dmDigits(parts[1]) exists = Number(parts[1])
+    if up.includes("UIDVALIDITY ")
+      let uv = dmExtractNumAfter(ln, "UIDVALIDITY ")
+      if uv > 0 uidValidity = uv
+  if exists == 0
+    dmImapExec(c, "A9", "LOGOUT") else {}
+    c.close()
+    return {ok: true, error: "", uidValidity, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+  let uids: number[] = []
+  let hasMoreOlder = false
+  let searchCmd = sinceUid > 0 ? `UID SEARCH UID ${sinceUid + 1}:*` : (beforeUid > 1 ? `UID SEARCH UID 1:${beforeUid - 1}` : `UID SEARCH ${Math.max(1, exists - lim + 1)}:${exists}`)
+  if sinceUid == 0 && beforeUid == 0 hasMoreOlder = exists > lim
+  let sr = dmImapExec(c, "A3", searchCmd) else {ok: false, status: "", items: []}
+  for it in (sr.items ?? [])
+    let ln = `${it.line}`
+    if ln.toUpperCase().startsWith("* SEARCH")
+      for p in ln.slice(8).trim().split(" ").filter(x => dmDigits(x))
+        let u = Number(p)
+        if (sinceUid == 0 || u > sinceUid) && (beforeUid <= 1 || u < beforeUid)
+          uids.push(u)
+  if uids.length > lim
+    if beforeUid > 1 hasMoreOlder = true
+    uids = uids.slice(uids.length - lim)
+  if uids.length == 0
+    dmImapExec(c, "A9", "LOGOUT") else {}
+    c.close()
+    return {ok: true, error: "", uidValidity, exists, highestUid: sinceUid, lowestUid: beforeUid, hasMoreOlder, messages: []}
+  let fields = isGmail ? "(UID FLAGS X-GM-LABELS X-GM-THRID RFC822.SIZE BODY.PEEK[])" : "(UID FLAGS RFC822.SIZE BODY.PEEK[])"
+  let fr = dmImapExec(c, "A4", `UID FETCH ${uids.map(u => `${u}`).join(",")} ${fields}`) else err => {ok: false, status: err.words, items: []}
+  dmImapExec(c, "A9", "LOGOUT") else {}
+  c.close()
+  if fr.ok != true
+    return {ok: false, error: `IMAP fetch failed: ${fr.status}`, uidValidity, exists, highestUid: 0, lowestUid: 0, hasMoreOlder, messages: []}
+  let msgs: json[] = []
+  let items: json[] = fr.items ?? []
+  let idx = 0
+  let totalRaw = 0
+  while idx < items.length
+    let it = items[idx]
+    let ln = `${it.line}`
+    if ln.startsWith("* ") && ln.toUpperCase().includes(" FETCH ")
+      let meta = ln
+      let raw: bytes = it.lit
+      let j = idx + 1
+      while j < items.length && !`${items[j].line}`.startsWith("* ")
+        meta = `${meta} ${items[j].line}`
+        if raw.length == 0 && items[j].lit.length > 0 raw = items[j].lit
+        j += 1
+      idx = j
+      let uid = dmExtractNumAfter(meta, "UID ")
+      if uid > 0 && raw.length > 0 && totalRaw + raw.length <= 310000
+        totalRaw += raw.length
+        msgs.push({
+          uid,
+          flags: dmParseTokens(dmExtractParensAfter(meta, "FLAGS ")),
+          gmLabels: isGmail ? dmParseTokens(dmExtractParensAfter(meta, "X-GM-LABELS ")) : [],
+          gmThreadId: "",
+          internalDate: "",
+          size: raw.length,
+          rawB64u: raw.base64url()
+        })
+    else
+      idx += 1
+  let hi = msgs.reduce((a, m) => Math.max(a, Number(m.uid)), 0)
+  let lo = msgs.reduce((a, m) => a == 0 ? Number(m.uid) : Math.min(a, Number(m.uid)), 0)
+  return {ok: true, error: "", uidValidity, exists, highestUid: hi, lowestUid: lo, hasMoreOlder, messages: msgs}
+
+fn dmSmtpReply(c: socket): json
+  let lines: string[] = []
+  while true
+    let ln = c.line(45000, 16384)?
+    if ln == none fail("SMTP closed connection.")?
+    let s = `${ln}`
+    lines.push(s.slice(4))
+    if s.slice(3, 4) != "-"
+      return {code: Number(s.slice(0, 3)), text: lines.join("\n")}
+  return {code: 0, text: ""}
+
+fn dmSmtpSay(c: socket, cmd: string, want: number): json
+  c.write(`${cmd}\r\n`)?
+  let r = dmSmtpReply(c)?
+  if Math.floor(Number(r.code) / 100) != want
+    c.close()
+    fail(`SMTP refused (${r.code}): ${r.text}`)?
+  return r
+
+fn dmSmtpSendInner(cfg: json, msg: json): string
+  let host = `${cfg?.host ?? "smtp.gmail.com"}`.trim()
+  let port = Number(cfg?.port ?? 465) || 465
+  let user = `${cfg?.email ?? ""}`.trim()
+  let password = `${cfg?.password ?? ""}`
+  let rcpts: string[] = [...(msg?.to ?? []), ...(msg?.cc ?? [])].map(x => `${x}`.trim()).filter(x => x != "")
+  if rcpts.length == 0 fail("At least one recipient is required.")?
+  let c = tcp.open(host, port, {tls: port == 465, servername: host, timeout: 20000})?
+  let g = dmSmtpReply(c)?
+  if Number(g.code) != 220
+    c.close()
+    fail(`SMTP greeting rejected (${g.code})`)?
+  let ehlo = dmSmtpSay(c, "EHLO os-daemon.local", 2)?
+  if port == 587
+    dmSmtpSay(c, "STARTTLS", 2)?
+    c.startTls({servername: host})?
+    ehlo = dmSmtpSay(c, "EHLO os-daemon.local", 2)?
+  let up = `${ehlo.text ?? ""}`.toUpperCase()
+  if up.includes("PLAIN")
+    dmSmtpSay(c, `AUTH PLAIN ${bytes(`\0${user}\0${password}`).base64()}`, 2)?
+  else
+    dmSmtpSay(c, "AUTH LOGIN", 3)?
+    dmSmtpSay(c, bytes(user).base64(), 3)?
+    dmSmtpSay(c, bytes(password).base64(), 2)?
+  dmSmtpSay(c, `MAIL FROM:<${user}>`, 2)?
+  for r in rcpts
+    dmSmtpSay(c, `RCPT TO:<${r}>`, 2)?
+  dmSmtpSay(c, "DATA", 3)?
+  let rawBytes = bytes.base64url(`${msg?.rawB64u ?? ""}`) else bytes.new(0)
+  let body = rawBytes.text().replaceAll("\r\n", "\n").replaceAll("\r", "\n").split("\n").map(l => l.startsWith(".") ? `.${l}` : l).join("\r\n")
+  c.write(`${body}\r\n.\r\n`)?
+  let done = dmSmtpReply(c)?
+  c.write("QUIT\r\n") else none
+  c.close()
+  if Math.floor(Number(done.code) / 100) != 2 fail(`SMTP rejected (${done.code}): ${done.text}`)?
+  return `${done.text}`
+
+fn dmSmtpSend(cfg: json, msg: json): json
+  let reply = dmSmtpSendInner(cfg, msg) else err => `!${err.words}`
+  if reply.startsWith("!") return {ok: false, error: reply.slice(1)}
+  return {ok: true, reply}

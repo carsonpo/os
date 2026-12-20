@@ -11,6 +11,7 @@ import { b32Encode, generateDaemonIdentity, sha256, type DaemonIdentity, type Pa
  */
 
 export const DEFAULT_RELAYS = [
+  "https://id.os.software",
   "https://code.os.software",
   "https://climb.os.software",
   "https://mail.os.software",

@@ -1,0 +1,161 @@
+// Pure-Mote 7-boundary fail-closed secret redactor & local env corpus discovery for os-daemon.
+
+fn dmBlacklistedName(name: string): bool
+  let u = name.toUpperCase()
+  for k in ["STRIPE", "AWS_SECRET", "AWS_SESSION", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "PRIVATE_KEY", "SSH:", "PEM", "MNEMONIC", "SEED_PHRASE", "PASSWORD", "PASSWD"]
+    if u.includes(k) return true
+  return false
+
+fn dmPublicName(name: string): bool
+  let u = name.toUpperCase()
+  for k in ["REGION", "ZONE", "HOST", "PORT", "USER", "HOME", "PATH", "SHELL", "LANG", "TERM", "NODE_ENV", "PUBLIC_"]
+    if u == k || u.endsWith(`_${k}`) || u.startsWith(k) return true
+  return false
+
+fn dmSecretLikeName(name: string): bool
+  let u = name.toUpperCase()
+  for k in ["KEY", "TOKEN", "SECRET", "AUTH", "API", "CRED", "BEARER", "COOKIE", "DSN", "DATABASE_URL", "MOTE_SQL"]
+    if u.includes(k) return true
+  return false
+
+fn dmMaskPreview(val: string): string
+  let n = val.length
+  if n <= 8 return "••••"
+  return `${val.slice(0, 3)}…${val.slice(n - 3)} (${n} chars)`
+
+// Parse `.env` / `.envrc` lines (`export KEY="val"` or `KEY=val`) into `{name, value, source}`.
+fn dmParseEnvText(text: string, source: string): json[]
+  let out: json[] = []
+  for raw in text.split("\n")
+    let line = raw.trim()
+    if line == "" || line.startsWith("#") continue
+    if line.startsWith("export ")
+      line = line.slice(7).trim()
+    let eq = line.indexOf("=")
+    if eq <= 0 continue
+    let name = line.slice(0, eq).trim()
+    if !re.test(name, r"^[A-Za-z_][A-Za-z0-9_]*$") continue
+    let val = line.slice(eq + 1).trim()
+    if (val.startsWith("\"") && val.endsWith("\"")) || (val.startsWith("'") && val.endsWith("'"))
+      val = val.slice(1, val.length - 1)
+    if val != ""
+      let blacklisted = dmBlacklistedName(name)
+      let isPublic = !blacklisted && dmPublicName(name)
+      let tooShort = val.length < 8
+      let suggested = !tooShort && (blacklisted || (!isPublic && dmSecretLikeName(name)))
+      out.push({
+        id: `${source}:${name}`,
+        name,
+        value: val,
+        source,
+        preview: dmMaskPreview(val),
+        blacklisted,
+        isPublic,
+        tooShort,
+        suggested
+      })
+  return out
+
+// Discover local secrets from `~/.envrc`, `~/.env`, attached workspace `.env*`, and `~/.ssh` private keys.
+fn dmDiscoverCorpus(homeDir: string, folders: json[]): json[]
+  let out: json[] = []
+  let seen: json = {}
+  let homeF = fs.folder(homeDir) else none
+  if homeF != none
+    for fname in [".envrc", ".env"]
+      let txt = homeF.text(fname) else ""
+      if txt != ""
+        for item in dmParseEnvText(txt, `~/${fname}`)
+          if seen[`${item.name}`] != true
+            seen[`${item.name}`] = true
+            out.push(item)
+    // Scan `~/.ssh` for PEM private keys (blacklisted, never grantable, always armed in redactor)
+    let sshEntries = homeF.entries(".ssh") else []
+    for e in sshEntries
+      if e.folder || e.name.endsWith(".pub") || e.name == "config" || e.name.startsWith("known_hosts") || e.size > 16384 continue
+      let body = homeF.text(`.ssh/${e.name}`) else ""
+      if body.includes("PRIVATE KEY-----")
+        let nm = `ssh:${e.name}`
+        if seen[nm] != true
+          seen[nm] = true
+          out.push({
+            id: `~/.ssh/${e.name}:${nm}`,
+            name: nm,
+            value: body,
+            source: `~/.ssh/${e.name}`,
+            preview: `PEM private key (${body.length} chars)`,
+            blacklisted: true,
+            isPublic: false,
+            tooShort: false,
+            suggested: true
+          })
+  // Scan attached workspace folders for `.env*`
+  for f in folders
+    let fp = `${f?.path ?? ""}`
+    let alias = `${f?.alias ?? "repo"}`
+    if fp == "" continue
+    let wf = fs.folder(fp) else none
+    if wf == none continue
+    let entries = wf.entries() else []
+    for e in entries
+      if e.folder || !e.name.startsWith(".env") || e.name.endsWith(".example") || e.size > 65536 continue
+      let txt = wf.text(e.name) else ""
+      if txt != ""
+        for item in dmParseEnvText(txt, `${alias}/${e.name}`)
+          if seen[`${item.name}`] != true
+            seen[`${item.name}`] = true
+            out.push(item)
+  return out
+
+// 7-boundary fail-closed secret scrubber: exact, base64, hex, 16-char windows, and provider patterns.
+fn dmScrubText(input: string, secrets: json[]): {text: string, hits: string[]}
+  if input == "" return {text: "", hits: []}
+  let out = input
+  let hits: string[] = []
+  for s in secrets
+    let nm = `${s?.name ?? ""}`
+    let val = `${s?.value ?? ""}`
+    if nm == "" || val.length < 8 continue
+    let marker = `«redacted:${nm}»`
+    let matched = false
+    if out.includes(val)
+      out = out.replaceAll(val, marker)
+      matched = true
+    let b64 = bytes(val).base64()
+    if b64.length >= 12 && out.includes(b64)
+      out = out.replaceAll(b64, marker)
+      matched = true
+    let hx = bytes(val).hex()
+    if hx.length >= 16 && out.includes(hx)
+      out = out.replaceAll(hx, marker)
+      matched = true
+    // 16-char sliding windows for long secrets (>= 24 chars)
+    if val.length >= 24
+      let step = 8
+      let idx = 0
+      while idx + 16 <= val.length
+        let win = val.slice(idx, idx + 16)
+        if out.includes(win)
+          out = out.replaceAll(win, marker)
+          matched = true
+        idx += step
+    if matched && !hits.includes(nm)
+      hits.push(nm)
+
+  // Provider credential shape patterns (fail-closed even if unregistered)
+  let shapes: json[] = [
+    {name: "OPENROUTER_KEY", pat: r"sk-or-v1-[A-Za-z0-9]{16,}"},
+    {name: "OPENAI_KEY", pat: r"sk-(?:proj-)?[A-Za-z0-9_-]{24,}"},
+    {name: "ANTHROPIC_KEY", pat: r"sk-ant-[A-Za-z0-9_-]{20,}"},
+    {name: "GITHUB_PAT", pat: r"gh[pousr]_[A-Za-z0-9]{20,}"},
+    {name: "HF_TOKEN", pat: r"hf_[A-Za-z0-9]{18,}"},
+    {name: "STRIPE_KEY", pat: r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"},
+    {name: "AWS_KEY", pat: r"AKIA[0-9A-Z]{16}"},
+    {name: "PEM_KEY", pat: r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]{20,}?-----END [A-Z ]*PRIVATE KEY-----"}
+  ]
+  for sh in shapes
+    if re.test(out, `${sh.pat}`)
+      out = re.replace(out, `${sh.pat}`, `«redacted:${sh.name}»`)
+      if !hits.includes(`${sh.name}`)
+        hits.push(`${sh.name}`)
+  return {text: out, hits}

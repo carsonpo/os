@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join, resolve, relative } from "node:path";
 
 /**
  * Multi-Folder / Multi-Repo Workspaces for code.os.software & climb.os.software.
- * Replaces Conmigo's single-repo-per-thread binding with 1..N attached folders per workspace,
- * strict root jailing, coordinated git worktrees, and multi-repo diff/land.
+ * Supports 1..N attached folders per workspace, strict root jailing, coordinated git worktrees,
+ * Git-aware file exploration, and multi-repo diff/land.
  */
 
 export interface WorkspaceFolder {
@@ -132,6 +133,57 @@ export class WorkspaceManager {
       .slice(0, 300);
     const parent = abs === "/" ? null : resolve(abs, "..");
     return { path: abs, parent, git: existsSync(join(abs, ".git")), dirs: entries };
+  }
+
+  /** Lists a directory with Git branch/dirty metadata and marks which child folders are Git repos. */
+  async exploreTree(dirPath: string): Promise<{
+    path: string;
+    parent: string;
+    isGit: boolean;
+    branch: string;
+    dirtyCount: number;
+    entries: Array<{ name: string; path: string; kind: "dir" | "file"; size: number; isGit: boolean }>;
+  }> {
+    const raw = dirPath.trim();
+    const target = !raw || raw === "~" ? homedir() : raw.startsWith("~/") ? join(homedir(), raw.slice(2)) : raw;
+    const abs = resolve(target);
+    const parent = abs === "/" ? "" : resolve(abs, "..");
+    const isGit = existsSync(join(abs, ".git"));
+    let branch = "";
+    let dirtyCount = 0;
+    if (isGit) {
+      try {
+        const bProc = Bun.spawn(["git", "-C", abs, "rev-parse", "--abbrev-ref", "HEAD"], { stdout: "pipe", stderr: "pipe" });
+        branch = (await new Response(bProc.stdout).text()).trim();
+        await bProc.exited;
+        const sProc = Bun.spawn(["git", "-C", abs, "status", "--porcelain"], { stdout: "pipe", stderr: "pipe" });
+        const stTxt = await new Response(sProc.stdout).text();
+        await sProc.exited;
+        dirtyCount = stTxt.split("\n").map((l) => l.trim()).filter(Boolean).length;
+      } catch {
+        // ignore git errors
+      }
+    }
+    const rawEntries = readdirSync(abs, { withFileTypes: true })
+      .filter((e) => e.name !== ".git" && e.name !== ".DS_Store")
+      .map((e) => {
+        const full = join(abs, e.name);
+        const isDir = e.isDirectory();
+        return {
+          name: e.name,
+          path: full,
+          kind: (isDir ? "dir" : "file") as "dir" | "file",
+          size: isDir ? 0 : WorkspaceManager.fileSizeSafe(full),
+          isGit: isDir ? existsSync(join(full, ".git")) : false,
+        };
+      })
+      .sort((a, b) => {
+        if (a.kind !== b.kind) return a.kind === "dir" ? -1 : 1;
+        if (a.name.startsWith(".") !== b.name.startsWith(".")) return a.name.startsWith(".") ? 1 : -1;
+        return a.name.localeCompare(b.name);
+      })
+      .slice(0, 250);
+    return { path: abs, parent, isGit, branch, dirtyCount, entries: rawEntries };
   }
 
   /** Summarizes git status across every attached git repo in a multi-folder workspace. */

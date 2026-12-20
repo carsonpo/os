@@ -1,6 +1,6 @@
 // climb.os.software: general-purpose autonomous hill-climbing studio with LLM-Assisted
 // Climb Architect, OptChat v3, pluggable cloud connectors, custom tools/MCP, and budgets.
-app "Climb" "Autonomous hill-climbing studio" accent=#ea580c routes=paths policy=strict update=ask connect="https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://id.os.software http://localhost:4877"
+app "ClimbOS" "Autonomous hill-climbing studio with LLM-assisted architecture, deterministic benchmark gates, multi-cloud compute connectors, hard spend caps, and OptChat v3." accent=#ea580c url="https://climb.os.software" routes=paths policy=strict update=ask connect="https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://id.os.software http://localhost:4877"
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"

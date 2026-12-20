@@ -572,11 +572,12 @@ component AccountsPage
                   text `Ignoring ${(acc.ignoreLabels ?? []).length} label pattern${(acc.ignoreLabels ?? []).length == 1 ? "" : "s"}`
                   text `Excluding ${(acc.excludeLabels ?? []).length} folder${(acc.excludeLabels ?? []).length == 1 ? "" : "s"}`
                   text `Accepting ${(acc.acceptLabels ?? []).length} label${(acc.acceptLabels ?? []).length == 1 ? "" : "s"}${acc.acceptAllOther != false ? " + others" : ""}`
-        if extSyncProgress != ""
+        if extSyncProgress != "" || pending(extSyncAccount)
+          let workerStage = `${progress(extSyncAccount)?.stage ?? ""}`
           row gap=10 align-items=center padding="10px 14px" border="1px solid" border-color=line border-radius=9 background=card
             view width=8 height=8 border-radius=50% background=ok animation="pulse 1.4s ease-in-out infinite"
-            text extSyncProgress font-size=13 flex=1
-            Button "Stop" press={extSyncStop = true} variant="outline" size="xs"
+            text `${extSyncProgress}${workerStage != "" ? ` · ${workerStage}` : ""}` font-size=13 flex=1
+            Button "Stop" press={extSyncStop = true; cancel(extSyncAccount)} variant="outline" size="xs"
         if extSyncSummary != ""
           row gap=10 align-items=center padding="10px 14px" border="1px solid" border-color=line border-radius=9 background=card
             icon "check" size=15 color=ok
@@ -628,7 +629,8 @@ component AccountsPage
               input value=`${extSmtpPort}` change={extSmtpPort = Number(it) || 465} height=36 padding="0 10px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
 
           row gap=10 align-items=center flex-wrap=wrap
-            Button (extBusy != "" ? extBusy : "Test & discover folders") press=extTestAndDiscover variant="outline" size="sm" disabled=(extBusy != "")
+            let inspectStage = `${progress(extTestAndDiscover)?.stage ?? ""}`
+            Button (extBusy != "" ? (inspectStage != "" ? inspectStage : extBusy) : "Test & discover folders") press=extTestAndDiscover variant="outline" size="sm" disabled=(extBusy != "")
             if extOk != ""
               text extOk font-size=12.5 color=ok
             if extSaid != ""

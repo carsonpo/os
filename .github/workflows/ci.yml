@@ -63,6 +63,14 @@ jobs:
             "$MOTE" test "$target"
           done
 
+      - name: Build pure-Mote os-daemon (--lib)
+        working-directory: os
+        env:
+          MOTE: ${{ github.workspace }}/mote/compiler/target/release/mote
+        run: |
+          "$MOTE" build daemon/mote/daemon.mote --lib --out daemon/dist
+          bun -e 'import * as dm from "./daemon/dist/lib.js"; const r = await dm.dmDispatchRpc("/tmp", {}, {id: "ci", t: "capabilities"}); if (!r.ok || r.data?.engine !== "mote") process.exit(1); console.log("[ci mote-daemon --lib ok]");'
+
       - name: Run os-daemon unit tests
         working-directory: os/daemon
         run: |

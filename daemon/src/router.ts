@@ -8,7 +8,7 @@ import { localImapFetchBatch, localImapInspect, localSmtpSend, type ImapConfig, 
 import { cutAtClauseBoundary, DEFAULT_OPTCHAT_V3, OptChatV3, type OcKind, type OptChatV3Config } from "./optchat.ts";
 import { PROVIDER_PATTERNS } from "./redact.ts";
 import { SecretGrantManager, type SecretLookupHit } from "./secret-grants.ts";
-import { discoverSshHosts, runRemoteSshCode, runRsyncTransfer, type SshHostInfo } from "./ssh.ts";
+import { discoverSshHosts, probeSshHost, runRemoteSshCode, runRsyncTransfer, type SshHostInfo } from "./ssh.ts";
 import { WorkspaceManager } from "./workspaces.ts";
 
 /**
@@ -320,6 +320,17 @@ export class DaemonRouter {
             ok: true,
             data: { hosts: this.listAllSshHosts() },
           };
+        }
+
+        case "ssh.probe": {
+          const all = this.listAllSshHosts();
+          const targetAlias = typeof p.alias === "string" && p.alias.trim() ? p.alias.trim() : "";
+          const subset = targetAlias
+            ? all.filter((h) => h.alias === targetAlias)
+            : all.slice(0, 12);
+          const toProbe = subset.length > 0 ? subset : targetAlias ? [{ alias: targetAlias, source: "registered" as const }] : [];
+          const results = await Promise.all(toProbe.map((h) => probeSshHost(h, this.gateway.redactor, 6_000)));
+          return { id: req.id, ok: true, data: { probes: results } };
         }
 
         case "ssh.register": {
@@ -655,6 +666,11 @@ export class DaemonRouter {
 
         case "workspace.browse": {
           const res = this.workspaces.browseLocal(String(p.path ?? "/"));
+          return { id: req.id, ok: true, data: res as unknown as Record<string, unknown> };
+        }
+
+        case "workspace.tree": {
+          const res = await this.workspaces.exploreTree(String(p.path ?? ""));
           return { id: req.id, ok: true, data: res as unknown as Record<string, unknown> };
         }
 

@@ -1,0 +1,220 @@
+// Pure-Mote SSH node discovery, probe, .gitignore-aware rsync, local/remote exec, and Git file explorer.
+
+fn dmShellQuote(s: string): string = `'${s.replaceAll("'", "'\\''")}'`
+
+fn dmValidNode(node: string): bool
+  let n = node.trim()
+  return n != "" && !n.startsWith("-") && re.test(n, r"^[a-zA-Z0-9._@:-]{1,128}$")
+
+fn dmParseSshText(text: string, sshFolder: folder?, depth: number): json[]
+  let hosts: json[] = []
+  let current: json[] = []
+  for raw in text.split("\n")
+    let line = raw
+    let hash = line.indexOf("#")
+    if hash >= 0 line = line.slice(0, hash)
+    line = line.trim()
+    if line == "" continue
+    let sp = line.indexOf(" ")
+    let tab = line.indexOf("\t")
+    let cut = sp >= 0 && tab >= 0 ? Math.min(sp, tab) : (sp >= 0 ? sp : tab)
+    if cut <= 0 continue
+    let key = line.slice(0, cut).trim().toLowerCase()
+    let val = line.slice(cut + 1).trim()
+    if val.startsWith("=") val = val.slice(1).trim()
+
+    if key == "host"
+      current = []
+      for pat in val.split(" ").filter(x => x.trim() != "")
+        let p = pat.trim()
+        if p.includes("*") || p.includes("?") || p.includes("!") continue
+        let h: json = {alias: p, source: "ssh_config"}
+        current.push(h)
+        hosts.push(h)
+    else if key == "include" && depth < 3 && sshFolder != none
+      for tok in val.split(" ").filter(x => x.trim() != "")
+        let rel = tok.trim()
+        if rel.startsWith("~/.ssh/") rel = rel.slice(7)
+        if !rel.includes("*") && !rel.includes("?") && !rel.startsWith("/") && !rel.startsWith("..")
+          let sub = sshFolder.text(rel) else ""
+          if sub != ""
+            for sh in dmParseSshText(sub, sshFolder, depth + 1)
+              hosts.push(sh)
+        else if rel.includes("/") && !rel.startsWith("/") && !rel.startsWith("..")
+          let slash = rel.lastIndexOf("/")
+          let dirPart = rel.slice(0, slash)
+          let patPart = rel.slice(slash + 1)
+          let files = sshFolder.list(dirPart) else []
+          for fnm in files
+            let ok = patPart == "*" || (patPart.startsWith("*") && fnm.endsWith(patPart.slice(1))) || (patPart.endsWith("*") && fnm.startsWith(patPart.slice(0, patPart.length - 1)))
+            if ok
+              let sub = sshFolder.text(`${dirPart}/${fnm}`) else ""
+              if sub != ""
+                for sh in dmParseSshText(sub, sshFolder, depth + 1)
+                  hosts.push(sh)
+    else
+      for h in current
+        if key == "hostname" && h.hostName == none h.hostName = val
+        else if key == "user" && h.user == none h.user = val
+        else if key == "port" && h.port == none h.port = Number(val) || 22
+
+  let seen: json = {}
+  let out: json[] = []
+  for h in hosts
+    let a = `${h.alias}`
+    if seen[a] != true
+      seen[a] = true
+      out.push(h)
+  return out
+
+fn dmDiscoverSshHosts(homeDir: string): json[]
+  let sshF = fs.folder(`${homeDir}/.ssh`) else none
+  if sshF == none return []
+  let cfg = sshF.text("config") else ""
+  if cfg == "" return []
+  return dmParseSshText(cfg, sshF, 0)
+
+fn dmProbeSshHost(host: json, secrets: json[]): json
+  let alias = `${host?.alias ?? ""}`
+  let start = now()
+  let probeCmd = `printf 'H=%s\n' "$(hostname 2>/dev/null || echo unknown)"; printf 'O=%s\n' "$(uname -sm 2>/dev/null || echo unknown)"; printf 'L=%s\n' "$(uptime 2>/dev/null | sed 's/.*load average[s]*: //')"; printf 'G=%s\n' "$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 4 | paste -sd ',' - || true)"`
+  let r = proc.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", alias, probeCmd], {timeout: 6000}) else err => {code: 124, out: "", err: err.words, cut: false}
+  let latencyMs = Math.max(1, now() - start)
+  if r.code != 0
+    return {alias, hostName: host?.hostName, user: host?.user, port: host?.port, online: false, latencyMs, remoteHost: "", os: "", load: "", gpu: "", liaison: "offline", error: dmScrubText(r.err.trim(), secrets).text.slice(0, 240)}
+  let clean = dmScrubText(r.out, secrets).text
+  let remoteHost = alias
+  let osStr = ""
+  let loadStr = ""
+  let gpuStr = ""
+  for ln in clean.split("\n")
+    if ln.startsWith("H=") remoteHost = ln.slice(2).trim()
+    else if ln.startsWith("O=") osStr = ln.slice(2).trim()
+    else if ln.startsWith("L=") loadStr = ln.slice(2).trim()
+    else if ln.startsWith("G=") gpuStr = ln.slice(2).trim()
+  return {alias, hostName: host?.hostName, user: host?.user, port: host?.port, online: true, latencyMs, remoteHost, os: osStr, load: loadStr, gpu: gpuStr, liaison: "ssh-direct"}
+
+fn dmExploreTree(rawPath: string, homeDir: string): json
+  let p = rawPath.trim()
+  let target = p == "" || p == "~" ? homeDir : (p.startsWith("~/") ? `${homeDir}/${p.slice(2)}` : p)
+  let f = fs.folder(target)?
+  let abs = f.path
+  let slash = abs.lastIndexOf("/")
+  let parent = abs == "/" ? "" : (slash <= 0 ? "/" : abs.slice(0, slash))
+  let isGit = f.exists(".git") else false
+  let branch = ""
+  let dirtyCount = 0
+  if isGit
+    let br = proc.run(["git", "-C", abs, "rev-parse", "--abbrev-ref", "HEAD"], {timeout: 5000}) else {code: 1, out: "", err: "", cut: false}
+    if br.code == 0 branch = br.out.trim()
+    let st = proc.run(["git", "-C", abs, "status", "--porcelain"], {timeout: 5000}) else {code: 1, out: "", err: "", cut: false}
+    if st.code == 0 dirtyCount = st.out.split("\n").filter(x => x.trim() != "").length
+  let rawEntries = f.entries() else []
+  let dirs: json[] = []
+  let files: json[] = []
+  for e in rawEntries
+    if e.name == ".git" || e.name == ".DS_Store" continue
+    let full = abs == "/" ? `/${e.name}` : `${abs}/${e.name}`
+    if e.folder
+      let subGit = f.exists(`${e.name}/.git`) else false
+      dirs.push({name: e.name, path: full, kind: "dir", size: 0, isGit: subGit})
+    else
+      files.push({name: e.name, path: full, kind: "file", size: e.size, isGit: false})
+  return {path: abs, parent, isGit, branch, dirtyCount, entries: [...dirs, ...files].slice(0, 250)}
+
+fn dmExecLocal(runtime: string, code: string, cwd: string, timeoutMs: number, extraEnv: json, secrets: json[]): json
+  let limit = Math.min(120000, Math.max(1000, timeoutMs > 0 ? timeoutMs : 30000))
+  let cmd: string[] = runtime == "python" ? ["python3", "-c", code] : (runtime == "bun" ? ["bun", "-e", code] : ["/bin/sh", "-c", code])
+  let start = now()
+  let opts: json = {timeout: limit, max: 65536}
+  if cwd != "" opts.cwd = cwd
+  if extraEnv != none && Object.keys(extraEnv).length > 0 opts.env = extraEnv
+  let r = proc.run(cmd, opts) else err => {code: -999, out: "", err: err.words, cut: false}
+  let timedOut = r.code == -999 && r.err.toLowerCase().includes("time")
+  let finalCode = timedOut ? 124 : (r.code == -999 ? -1 : r.code)
+  let cleanOut = dmScrubText(r.out.slice(0, 48000), secrets)
+  let cleanErr = dmScrubText(r.err.slice(0, 24000), secrets)
+  return {
+    ok: !timedOut && finalCode == 0,
+    node: "local",
+    runtime,
+    exitCode: finalCode,
+    timedOut,
+    durationMs: now() - start,
+    cwd,
+    stdout: cleanOut.text,
+    stderr: cleanErr.text,
+    truncated: r.cut,
+    redactedHits: [...cleanOut.hits, ...cleanErr.hits]
+  }
+
+fn dmRsync(node: string, localDir: string, remoteDir: string, direction: string, secrets: json[]): json
+  if !dmValidNode(node) fail(`Invalid SSH node: ${node}`)?
+  let start = now()
+  let sshCmd = "ssh -T -o BatchMode=yes -o ConnectTimeout=12 -o ServerAliveInterval=15"
+  if direction != "pull"
+    let mk = proc.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=12", node, `mkdir -p ${dmShellQuote(remoteDir)}`], {timeout: 20000}) else err => {code: 1, out: "", err: err.words, cut: false}
+    if mk.code != 0
+      return {ok: false, durationMs: now() - start, exitCode: mk.code, stdout: "", stderr: dmScrubText(mk.err, secrets).text}
+  let args: string[] = ["rsync", "-az", "--compress", "-e", sshCmd]
+  let lf = fs.folder(localDir) else none
+  if direction != "pull" && lf != none && (lf.exists(".gitignore") else false)
+    args.push("--filter=:- .gitignore")
+  for ex in [".git", ".venv", "venv", "node_modules", "target", "__pycache__"]
+    args.push("--exclude")
+    args.push(ex)
+  if direction == "pull"
+    args.push(`${node}:${remoteDir}/`)
+    args.push(`${localDir}/`)
+  else
+    args.push(`${localDir}/`)
+    args.push(`${node}:${remoteDir}/`)
+  let r = proc.run(args, {timeout: 90000}) else err => {code: 124, out: "", err: err.words, cut: false}
+  return {ok: r.code == 0, durationMs: now() - start, exitCode: r.code, stdout: dmScrubText(r.out, secrets).text, stderr: dmScrubText(r.err, secrets).text}
+
+fn dmExecRemote(node: string, runtime: string, code: string, localDir: string, remoteDirIn: string, doSync: bool, timeoutMs: number, extraEnv: json, secrets: json[]): json
+  if !dmValidNode(node) fail(`Invalid SSH node: ${node}`)?
+  let rDir = remoteDirIn.trim() != "" ? remoteDirIn.trim() : (localDir != "" ? `~/os-work/${localDir.split("/").at(-1) ?? "work"}` : "~/os-work/scratch")
+  let synced = false
+  let syncMs = 0
+  if doSync && localDir != ""
+    let sr = dmRsync(node, localDir, rDir, "push", secrets)?
+    syncMs = Number(sr.durationMs ?? 0)
+    if sr.ok != true
+      return {ok: false, node, remoteDir: rDir, synced: false, syncMs, runtime, exitCode: Number(sr.exitCode ?? 1), timedOut: false, durationMs: syncMs, stdout: `${sr.stdout ?? ""}`, stderr: `Workspace rsync failed: ${sr.stderr ?? ""}`, truncated: false, redactedHits: []}
+    synced = true
+  let lines: string[] = ["set -o pipefail 2>/dev/null || true", `mkdir -p ${dmShellQuote(rDir)} && cd ${dmShellQuote(rDir)}`]
+  if extraEnv != none
+    for k in Object.keys(extraEnv)
+      if re.test(k, r"^[A-Za-z_][A-Za-z0-9_]*$")
+        lines.push(`export ${k}=${dmShellQuote(`${extraEnv[k]}`)}`)
+  let b64 = bytes(code).base64()
+  if runtime == "python"
+    lines.push(`python3 -c "import base64; exec(compile(base64.b64decode('${b64}').decode('utf-8'), '<os-remote>', 'exec'))"`)
+  else if runtime == "bun"
+    lines.push(`TMPF=$(mktemp /tmp/os-bun-XXXXXX.ts) && printf '%s' '${b64}' | base64 -d > "$TMPF" && bun run "$TMPF"; RC=$?; rm -f "$TMPF"; exit $RC`)
+  else
+    lines.push(code)
+  let script = `${lines.join("\n")}\n`
+  let limit = Math.min(300000, Math.max(1000, timeoutMs > 0 ? timeoutMs : 60000))
+  let start = now()
+  let r = proc.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", node, "sh -s"], {input: script, timeout: limit, max: 65536}) else err => {code: -999, out: "", err: err.words, cut: false}
+  let timedOut = r.code == -999 && r.err.toLowerCase().includes("time")
+  let finalCode = timedOut ? 124 : (r.code == -999 ? -1 : r.code)
+  let cleanOut = dmScrubText(r.out.slice(0, 48000), secrets)
+  let cleanErr = dmScrubText(r.err.slice(0, 24000), secrets)
+  return {
+    ok: !timedOut && finalCode == 0,
+    node,
+    remoteDir: rDir,
+    synced,
+    syncMs,
+    runtime,
+    exitCode: finalCode,
+    timedOut,
+    durationMs: now() - start,
+    stdout: cleanOut.text,
+    stderr: cleanErr.text,
+    truncated: r.cut,
+    redactedHits: [...cleanOut.hits, ...cleanErr.hits]
+  }

@@ -1,6 +1,6 @@
 // os.software: the landing page. One static page, no back end.
 // Run: mote dev apps/www/app.mote
-app "OS" "Mail, chat, code and climb that only you can read" accent=#111111 edges=cover url="https://os.software"
+app "OS" "A private, end-to-end encrypted software suite — MailOS, ChatOS, CodeOS, ClimbOS, VaultOS, MessengerOS, and IdOS — powered by your own keys and local macOS daemon." accent=#111111 edges=cover url="https://os.software"
 
 root var-bg=(screen.dark ? "#0f0f0f" : "#ffffff") var-fg=(screen.dark ? "#ededed" : "#111111") var-dim=(screen.dark ? "#8b8b8b" : "#6f6f6f") var-card=(screen.dark ? "#1a1a1a" : "#f5f5f5") var-line=(screen.dark ? "#262626" : "#e8e8e8") var-accent=(screen.dark ? "#ededed" : "#111111") var-ok=(screen.dark ? "#4cc38a" : "#18794e") var-warn=(screen.dark ? "#e2a336" : "#ad5700") var-danger=(screen.dark ? "#ff6369" : "#cd2b31") font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif" font-size=16 -webkit-font-smoothing="antialiased" scroll-behavior="smooth"
 

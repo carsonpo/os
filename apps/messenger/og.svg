@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <!-- MessengerOS OpenGraph share card (1200 x 630), styled after Mote's OG cards. -->
+  <defs>
+    <radialGradient id="glow" cx="0.12" cy="0.1" r="0.9">
+      <stop offset="0" stop-color="#0e3d21"/>
+      <stop offset="0.55" stop-color="#0a1f13"/>
+      <stop offset="1" stop-color="#06120b"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4ade80"/>
+      <stop offset="0.6" stop-color="#16a34a"/>
+      <stop offset="1" stop-color="#15803d"/>
+    </linearGradient>
+    <clipPath id="orb"><circle cx="32" cy="32" r="26"/></clipPath>
+  </defs>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+
+  <g transform="translate(88 84)">
+    <rect width="112" height="112" rx="26" fill="url(#mark)"/>
+    <g transform="translate(16 16) scale(1.25)">
+      <circle cx="32" cy="32" r="26" fill="none" stroke="#fff" stroke-width="4"/>
+      <g clip-path="url(#orb)" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round">
+        <path d="M4 27 C 13 19, 22 19, 32 27 S 51 35, 60 27"/>
+        <path d="M4 40 C 13 32, 22 32, 32 40 S 51 48, 60 40"/>
+      </g>
+    </g>
+  </g>
+
+  <g font-family="'Iowan Old Style', 'Palatino', Georgia, serif" fill="#f8fafc">
+    <text x="84" y="316" font-size="102" font-weight="600" letter-spacing="-3.5">MessengerOS</text>
+  </g>
+  <g font-family="-apple-system, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" fill="#cbd5e1" font-size="32">
+    <text x="88" y="384">End-to-end encrypted messages</text>
+    <text x="88" y="426">and private voice &amp; video calls.</text>
+    <text x="88" y="468" fill="#94a3b8">Verified by your OS handle.</text>
+  </g>
+  <text x="88" y="560" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="25" fill="#4ade80">messenger.os.software</text>
+  <text x="427.5" y="560" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="25" fill="#64748b">· private chat</text>
+
+  <g transform="translate(686 120)">
+    <rect width="440" height="390" rx="22" fill="#090c12" stroke="#1c4d30" stroke-width="2"/>
+    <circle cx="30" cy="30" r="7" fill="#1c4d30"/>
+    <circle cx="54" cy="30" r="7" fill="#1c4d30"/>
+    <circle cx="78" cy="30" r="7" fill="#1c4d30"/>
+    <text x="414" y="36" text-anchor="end" font-family="'SF Mono', Menlo, monospace" font-size="16" fill="#64748b">messenger · room</text>
+    <g font-family="'SF Mono', Menlo, Consolas, monospace" font-size="19.5" fill="#e2e8f0">
+      <text x="30" y="92"><tspan fill="#4ade80">chat</tspan>     E2EE · signed handle</text>
+      <text x="30" y="128"><tspan fill="#4ade80">calls</tspan>    WebRTC peer verified</text>
+      <text x="30" y="164"><tspan fill="#86efac">push</tspan>     sealed previews</text>
+      <text x="30" y="236"><tspan fill="#94a3b8">keys</tspan>     X25519 + ML-KEM-768</text>
+      <text x="30" y="272"><tspan fill="#a1a1aa">server</tspan>   blind relay only</text>
+    </g>
+  </g>
+</svg>

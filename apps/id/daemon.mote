@@ -1,0 +1,248 @@
+// Live OS Daemon health & status relay for id.os.software:
+// Lets users check their macOS/Linux `os-daemon` status, capabilities, SSH host count, and
+// E2EE round-trip health directly from the IdOS Account page.
+
+model IdPair
+  id: string key
+  body: string
+  until: time
+  index until
+
+model IdDaemon
+  id: string key
+  account: string
+  name: string
+  signPk: string
+  xPk: string
+  record: bytes
+  seen: time = now
+  index account
+
+model IdFrame
+  id: string key
+  daemon: string
+  account: string
+  dir: string
+  ct: bytes
+  at: time = now
+  index daemon, dir, at
+
+shape IdDaemonSeen
+  id: string
+  name: string
+  signPk: string
+  xPk: string
+  seen: time
+
+server fn idPairGet(id: string): string? requires signedIn limit 30 per minute
+  let row = IdPair.get(id)?
+  if row == none || (row?.until ?? 0) < now() return none
+  return row?.body
+
+server fn idDaemonLink(id: string, name: string, signPk: string, xPk: string, record: bytes): bool requires signedIn limit 20 per hour
+  let a = mine()?
+  if id.length < 12 || name.trim() == "" || record.length < 16 fail("Malformed daemon record.", {kind: "invalid"})?
+  let clean = name.trim().slice(0, 60)
+  let ex = IdDaemon.get(id)?
+  if ex != none && ex?.account != a.id fail("That daemon belongs to another account.", {kind: "refused"})?
+  if ex == none
+    IdDaemon.add({id, account: a.id, name: clean, signPk, xPk, record, seen: now()})?
+  else
+    IdDaemon.set(id, {name: clean, signPk, xPk, record, seen: now()})?
+  return true
+
+server fn idDaemonUnlink(id: string): bool requires signedIn limit 20 per hour
+  let a = mine()?
+  let d = IdDaemon.get(id)?
+  if d == none || d?.account != a.id fail("Not your daemon.", {kind: "refused"})?
+  IdFrame.del({daemon: id}) else 0
+  IdDaemon.del(id)?
+  return true
+
+server live fn myIdDaemons(): IdDaemonSeen[] requires signedIn
+  let a = mine()?
+  return IdDaemon.find({account: a.id}, {order: "seen desc"})?.map(d => ({id: d.id, name: d.name, signPk: d.signPk, xPk: d.xPk, seen: d.seen}))
+
+server fn idFrameSend(daemonId: string, dir: string, ct: bytes): string requires signedIn limit 300 per minute
+  let a = mine()?
+  let d = IdDaemon.get(daemonId)?
+  if d == none || d?.account != a.id fail("Not your daemon.", {kind: "refused"})?
+  if (dir != "c2d" && dir != "d2c") || ct.length < 28 || ct.length > 524288 fail("Invalid frame.", {kind: "invalid"})?
+  let fid = b32(crypto.randomBytes(12))
+  IdFrame.add({id: fid, daemon: daemonId, account: a.id, dir, ct, at: now()})?
+  IdDaemon.set(daemonId, {seen: now()})?
+  return fid
+
+server fn idFramePoll(daemonId: string, dir: string): bytes[] requires signedIn limit 300 per minute
+  let a = mine()?
+  let d = IdDaemon.get(daemonId)?
+  if d == none || d?.account != a.id fail("Not your daemon.", {kind: "refused"})?
+  let rows = IdFrame.find({daemon: daemonId, dir}, {order: "at", limit: 50})?
+  for r in rows
+    IdFrame.del(r.id) else 0
+  return rows.map(r => r.ct)
+
+server every 600000
+  IdPair.del({until: before(now())})?
+  IdFrame.del({at: before(now() - 3600000)})?
+
+fn verifyIdDaemonReq(daemonId: string, msg: string, ts: number, sigB64u: string): IdDaemon?
+  if Math.abs(now() - ts) > 60000 return none
+  let d = IdDaemon.get(daemonId) else none
+  if d == none return none
+  let pk = bytes.base64url(d?.signPk ?? "") else bytes.new(0)
+  let sig = bytes.base64url(sigB64u) else bytes.new(0)
+  if pk.length != 32 || sig.length != 64 return none
+  let ok = crypto.ed25519.verify(pk, bytes(msg), sig) else false
+  return ok ? d : none
+
+server route POST "/v1/daemon/pair"(req) requires anyone limit 30 per minute by ip
+  let j: json = req.json() else {}
+  let id = `${j.id ?? ""}`
+  let body = `${j.body ?? ""}`
+  if id.length < 16 || id.length > 64 || body.length < 10 || body.length > 4096
+    return {status: 400, json: {error: "Invalid pairing record."}}
+  if (IdPair.get(id) else none) != none
+    return {status: 409, json: {error: "Pairing id already exists."}}
+  let saved = IdPair.add({id, body, until: now() + 600000}) else none
+  if saved == none return {status: 500, json: {error: "Store error."}}
+  return {status: 200, json: {ok: true}}
+
+server route POST "/v1/daemon/send"(req) requires anyone limit 300 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let ctB64u = `${j.ctB64u ?? ""}`
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyIdDaemonReq(daemonId, `os/v1/daemon-send|${daemonId}|${ts}|${ctB64u}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let ct = bytes.base64url(ctB64u) else bytes.new(0)
+  if ct.length < 28 || ct.length > 524288 return {status: 400, json: {error: "Invalid frame size."}}
+  let fid = b32(crypto.randomBytes(12))
+  let saved = IdFrame.add({id: fid, daemon: daemonId, account: d?.account ?? "", dir: "d2c", ct, at: now()}) else none
+  if saved == none return {status: 500, json: {error: "Store error."}}
+  IdDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {ok: true, id: fid}}
+
+server route POST "/v1/daemon/poll"(req) requires anyone limit 300 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyIdDaemonReq(daemonId, `os/v1/daemon-poll|${daemonId}|${ts}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let rows = IdFrame.find({daemon: daemonId, dir: "c2d"}, {order: "at", limit: 50}) else []
+  for r in rows
+    IdFrame.del(r.id) else 0
+  IdDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {frames: rows.map(r => r.ct.base64url())}}
+
+// ── Client-side Status Checker & Pairing ──────────────────────────────────────────────────
+
+live idDaemons: IdDaemonSeen[] = myIdDaemons() else []
+
+state idLinkOpen = false
+state idPairCode = ""
+state idPairName = ""
+state idLinkSaid = ""
+state idCheckBusy = false
+state idCheckErr = ""
+state idCheckInfo: json = none
+
+fn idDaemonOnline(d: IdDaemonSeen?): bool = d != none && (now() - Number(d?.seen ?? 0)) < 45000
+
+fn idDaemonRpc(d: IdDaemonSeen, t: string, payload: json, timeoutMs: number): json
+  let xPk = bytes.base64url(d.xPk) else bytes.new(0)
+  if xPk.length != 32 return {ok: false, error: "Invalid daemon X25519 key."}
+  let eph = crypto.x25519.keyPair() else none
+  if eph == none return {ok: false, error: "Could not create ephemeral key."}
+  let ss = crypto.x25519.shared(eph.private, xPk) else bytes.new(0)
+  let okm = crypto.hkdf(ss, {salt: "os/v1/daemon-rpc", info: cat([bytes(d.id), eph.public]), length: 64}) else bytes.new(0)
+  if okm.length != 64 return {ok: false, error: "Key derivation failed."}
+  let reqKey = okm.slice(0, 32)
+  let resKey = okm.slice(32, 64)
+  let reqId = b32(crypto.randomBytes(6))
+  let nonce = crypto.randomBytes(12)
+  let body = bytes(JSON.stringify({id: reqId, t, payload}))
+  let ct = crypto.aes.seal(reqKey, nonce, body, {aad: bytes(`c2d|${d.id}`)}) else bytes.new(0)
+  if ct.length == 0 return {ok: false, error: "Encryption failed."}
+  let frame = crypto.reveal(bytes.join([eph.public, nonce, ct]))
+  let sent = idFrameSend(d.id, "c2d", frame) else err => ""
+  if sent == "" return {ok: false, error: "Relay refused frame."}
+  let deadline = now() + timeoutMs
+  let ephHex = eph.public.hex()
+  while now() < deadline
+    let frames = idFramePoll(d.id, "d2c") else err => []
+    for f in frames
+      if f.length >= 60 && f.slice(0, 32).hex() == ephHex
+        let plain = crypto.aes.open(resKey, f.slice(32, 44), f.slice(44), {aad: bytes(`d2c|${d.id}`)}) else none
+        if plain != none
+          let parsed: json = JSON.parse(plain.text()) else {}
+          return parsed
+    time.sleep(300)
+  return {ok: false, error: `Timed out waiting for "${d.name}". Check \`os-daemon service status\`.`}
+
+action checkIdDaemonHealth(d: IdDaemonSeen)
+  idCheckBusy = true
+  idCheckErr = ""
+  let t0 = now()
+  let cap = idDaemonRpc(d, "capabilities", {}, 12000)
+  if cap.ok != true
+    idCheckBusy = false
+    idCheckErr = `${cap.error ?? "Daemon did not respond."}`
+    return
+  let latencyMs = Math.max(1, now() - t0)
+  let sshRes = idDaemonRpc(d, "ssh.hosts", {}, 8000)
+  let secRes = idDaemonRpc(d, "secret.list", {}, 8000)
+  idCheckBusy = false
+  idCheckInfo = {
+    daemonId: d.id,
+    name: d.name,
+    latencyMs,
+    platform: `${cap.data?.platform ?? ""}`,
+    arch: `${cap.data?.arch ?? ""}`,
+    runtime: `${cap.data?.bunVersion ?? ""}`,
+    capabilities: cap.data?.capabilities ?? [],
+    sshHostCount: (sshRes.data?.hosts ?? []).length,
+    activeGrants: (secRes.data?.active ?? []).length,
+    pendingGrants: (secRes.data?.pending ?? []).length,
+    checkedAt: now()
+  }
+
+action linkIdDaemon
+  let code = idPairCode.trim().toLowerCase().replaceAll("-", "")
+  if code.length != 16
+    idLinkSaid = "Enter the 16-character Pair Code printed by `os-daemon link`."
+    return
+  let rawSecret = unb32(code) else bytes.new(0)
+  if rawSecret.length != 10
+    idLinkSaid = "Pair Code must be 16 base32 characters (a-z, 2-7)."
+    return
+  let pairHash = sha([bytes("os/v1/daemon-pair"), rawSecret]) else bytes.new(0)
+  let pairId = pairHash.length >= 16 ? b32(pairHash.slice(0, 16)) : ""
+  let got = pairId != "" ? (idPairGet(pairId) else none) : none
+  if got == none
+    idLinkSaid = "Pair Code not found or expired (10m limit). Run `os-daemon link` on your Mac."
+    return
+  let bundle: json = JSON.parse(got ?? "{}") else {}
+  let bid = `${bundle.id ?? ""}`
+  let bname = `${bundle.name ?? ""}`
+  let signPk = `${bundle.signPk ?? ""}`
+  let xPk = `${bundle.xPk ?? ""}`
+  let tag = `${bundle.tag ?? ""}`
+  let signRaw = bytes.base64url(signPk) else bytes.new(0)
+  let xRaw = bytes.base64url(xPk) else bytes.new(0)
+  let checkMac = crypto.hmac(rawSecret, cat([bytes("os/v1/daemon-pair"), signRaw, xRaw, bytes(bname)])) else bytes.new(0)
+  if bid == "" || signRaw.length != 32 || xRaw.length != 32 || checkMac.hex() != tag
+    idLinkSaid = "Pairing tag verification failed."
+    return
+  let label = idPairName.trim() == "" ? bname : idPairName.trim()
+  let rec = bytes(JSON.stringify({v: 1, id: bid, name: label, signPk, xPk, at: now()}))
+  let ok = idDaemonLink(bid, label, signPk, xPk, rec) else err => false
+  if !ok
+    idLinkSaid = "Couldn't link daemon."
+    return
+  idPairCode = ""
+  idPairName = ""
+  idLinkSaid = ""
+  idLinkOpen = false

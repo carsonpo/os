@@ -270,17 +270,26 @@ fn imapStatusCount(c: socket, tag: string, mailbox: string): number
     if n > 0 return n
   return 0
 
-server fn imapInspect(cfg: ImapCfg): ImapInspectResult requires signedIn limit 30 per minute
+server off fn imapInspect(cfg: ImapCfg): ImapInspectResult requires signedIn limit 30 per minute
+  progress({stage: "Connecting over IMAPS TLS…"})
   let c = imapConnect(cfg)?
+  if cancelled()
+    c.close()
+    return {ok: false, error: "Cancelled.", isGmail: false, folders: [], inboxCount: 0, allMailCount: 0, defaultMailbox: "INBOX"}
   let cap = imapExec(c, "A2", "CAPABILITY") else err => {ok: false, status: "", items: []}
   let capText = cap.items.map(it => it.line).join(" ").toUpperCase()
   let isGmail = capText.includes("X-GM-EXT-1") || cfg.host.toLowerCase().includes("gmail.com")
+  progress({stage: "Discovering folders & Gmail labels…"})
   let listR = imapExec(c, "A3", "LIST \"\" \"*\"") else err => {ok: false, status: err.words, items: []}
   let folders: ImapFolderInfo[] = []
   for it in listR.items
     let f = imapParseListLine(it.line)
     if f != none
       folders.push(f ?? {name: "", delimiter: "/", flags: [], noselect: false, special: ""})
+  if cancelled()
+    c.close()
+    return {ok: false, error: "Cancelled.", isGmail, folders, inboxCount: 0, allMailCount: 0, defaultMailbox: "INBOX"}
+  progress({stage: `Found ${folders.length} folders · checking message counts…`})
   let allBox = folders.find(f => f.special == "all" && !f.noselect)?.name ?? ""
   let inboxCount = imapStatusCount(c, "A4", "INBOX")
   let allMailCount = allBox != "" ? imapStatusCount(c, "A5", allBox) : inboxCount
@@ -297,10 +306,15 @@ fn imapParseUidList(resp: ImapCmdResp): number[]
         uids.push(Number(p))
   return uids
 
-server fn imapFetchBatch(cfg: ImapCfg, req: ImapBatchReq): ImapBatchResult requires signedIn limit 120 per minute
+server off fn imapFetchBatch(cfg: ImapCfg, req: ImapBatchReq): ImapBatchResult requires signedIn limit 120 per minute
   let lim = Math.min(25, Math.max(1, Number(req.limit) || 15))
   let mbox = req.mailbox.trim() == "" ? "INBOX" : req.mailbox.trim()
+  progress({stage: `Connecting to ${cfg.host}…`})
   let c = imapConnect(cfg)?
+  if cancelled()
+    c.close()
+    return {ok: false, error: "Sync cancelled.", uidValidity: 0, exists: 0, highestUid: 0, lowestUid: 0, hasMoreOlder: false, messages: []}
+  progress({stage: `Examining ${mbox}…`})
   let ex = imapExec(c, "A2", `EXAMINE ${imapQuote(mbox)}`) else err => {ok: false, status: err.words, items: []}
   if !ex.ok
     c.close()
@@ -352,7 +366,13 @@ server fn imapFetchBatch(cfg: ImapCfg, req: ImapBatchReq): ImapBatchResult requi
     c.close()
     return {ok: true, error: "", uidValidity, exists, highestUid: req.sinceUid, lowestUid: req.beforeUid, hasMoreOlder, messages: []}
 
+  if cancelled()
+    imapExec(c, "A9", "LOGOUT") else {ok: false, status: "", items: []}
+    c.close()
+    return {ok: false, error: "Sync cancelled.", uidValidity, exists, highestUid: req.sinceUid, lowestUid: req.beforeUid, hasMoreOlder, messages: []}
+
   // Check sizes first so giant attachments never blow the RPC frame; skip > 3.5 MB bodies cleanly.
+  progress({stage: `Downloading ${targetUids.length} messages over IMAPS TLS…`, count: targetUids.length})
   let uidSet = targetUids.map(u => `${u}`).join(",")
   let fetchFields = req.isGmail ? "(UID FLAGS INTERNALDATE X-GM-LABELS X-GM-THRID RFC822.SIZE BODY.PEEK[])" : "(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])"
   let fr = imapExec(c, "A4", `UID FETCH ${uidSet} ${fetchFields}`) else err => {ok: false, status: err.words, items: []}
@@ -424,7 +444,7 @@ fn smtpDotStuff(raw: bytes): bytes
   let lines = txt.split("\n").map(l => l.startsWith(".") ? `.${l}` : l)
   return bytes(`${lines.join("\r\n")}\r\n.\r\n`)
 
-server fn smtpSendExternal(cfg: SmtpCfg, msg: SmtpOutMsg): string requires signedIn limit 60 per hour
+server off fn smtpSendExternal(cfg: SmtpCfg, msg: SmtpOutMsg): string requires signedIn limit 60 per hour
   let host = cfg.host.trim()
   let port = Number(cfg.port)
   if !mailHostSafe(host) fail("Invalid or disallowed SMTP host.", {kind: "invalid"})?

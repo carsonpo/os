@@ -1,7 +1,7 @@
 // chat.os.software: AI chat (PLAN.md §24.5.7). It opens with the OS account; the person's own
 // OpenRouter key stays on their devices and the page talks to OpenRouter itself; conversations are
 // one journal of the account's, sealed under AK_chat. Run: sh test/dev/up.sh id chat
-app "Chat" "Chat with any model" accent=#7c3aed routes=paths policy=strict update=ask connect="https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://id.os.software http://localhost:4877 http://localhost:4889"
+app "ChatOS" "End-to-end encrypted AI chat across every OpenRouter model with provider pinning, Exa & Firecrawl web search, and sandboxed local Python, Bun, and Shell execution." accent=#7c3aed url="https://chat.os.software" routes=paths policy=strict update=ask connect="https://openrouter.ai https://api.firecrawl.dev https://api.exa.ai https://id.os.software http://localhost:4877 http://localhost:4889"
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"

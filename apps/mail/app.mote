@@ -1,7 +1,7 @@
 // mail.os.software (PLAN.md §7). The back end so far; the mailbox screens come in phase 3 steps 5
 // and 6. Run beside the identity app:
 //   ID_BACKEND=http://localhost:4878 OPERATOR_PK=<b64u> IN_SECRET=… mote dev apps/mail/app.mote --port 4883
-app "Mail" "Your mail" accent=#2563eb routes=paths policy=strict update=ask connect="https://openrouter.ai"
+app "MailOS" "Zero-knowledge, end-to-end encrypted email with local Gmail IMAP/SMTP sync, Superhuman label filtering, AI rules, and backlog triage powered by your own keys." accent=#2563eb url="https://mail.os.software" routes=paths policy=strict update=ask connect="https://openrouter.ai"
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"

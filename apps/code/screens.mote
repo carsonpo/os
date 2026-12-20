@@ -35,15 +35,31 @@ state ntTitle = ""
 state ntWorktree = true
 state ntAuto = false
 
-state workbenchTab = "Diff"
+state workbenchTab = "Files"
 state wbOpen = true
 state mobileTab = "Threads"
 state promptText = ""
 state atEnd = true
 state orOpen = false
 state orRole = "main"
-state editFileText = "// Select a file from any attached workspace folder to inspect or edit.\n"
-state termOutput = "$ os-daemon connected · multi-folder PTY ready\n"
+state editFileText = "// Select a file from any folder in File Explorer to inspect (secrets scrubbed).\n"
+state editFilePath = ""
+state fePath = "~"
+state feParent = ""
+state feIsGit = false
+state feBranch = ""
+state feDirtyCount = 0
+state feEntries: json[] = []
+state feLoading = false
+state feErr = ""
+state termOutput = "$ os-daemon interactive shell ready · pick local (Mac) or an SSH node below\n"
+state termCmd = ""
+state termNode = "local"
+state termSync = true
+state termBusy = false
+state sshProbes: json[] = []
+state sshProbing = false
+state sshErr = ""
 
 // ---- Actions ----
 action linkMachine
@@ -135,6 +151,78 @@ action updateThreadOptChat(nextCfg: Oc3Config)
 action openRoleExplorer(role: string)
   orRole = role
   orOpen = true
+
+action loadFileTree(path: string)
+  let d = activeCodeDaemon()
+  if d == none
+    feErr = "Link os-daemon first to browse folders & Git repos."
+    return
+  feLoading = true
+  feErr = ""
+  let res = codeDaemonRpc(d, "workspace.tree", {path}, 15000)
+  feLoading = false
+  if res.ok != true
+    feErr = `${res.error ?? "Couldn't read directory."}`
+    return
+  let data: json = res.data ?? {}
+  fePath = `${data.path ?? path}`
+  feParent = `${data.parent ?? ""}`
+  feIsGit = data.isGit == true
+  feBranch = `${data.branch ?? ""}`
+  feDirtyCount = Number(data.dirtyCount ?? 0)
+  feEntries = data.entries ?? []
+
+action openExplorerFile(fullPath: string, name: string)
+  let d = activeCodeDaemon()
+  if d == none return
+  let res = codeDaemonRpc(d, "workspace.read_any", {folders: [{alias: "root", path: fePath}], path: `root/${name}`, maxChars: 24000}, 15000)
+  if res.ok != true
+    feErr = `${res.error ?? "Couldn't read file."}`
+    return
+  editFilePath = fullPath
+  editFileText = `${res.data?.text ?? ""}`
+
+action probeSshMachines
+  let d = activeCodeDaemon()
+  if d == none
+    sshErr = "Link os-daemon first to discover & probe ~/.ssh/config nodes."
+    return
+  sshProbing = true
+  sshErr = ""
+  let res = codeDaemonRpc(d, "ssh.probe", {}, 25000)
+  sshProbing = false
+  if res.ok != true
+    sshErr = `${res.error ?? "SSH probe failed."}`
+    return
+  sshProbes = res.data?.probes ?? []
+
+action runWorkbenchTerm(wsPath: string)
+  let cmd = termCmd.trim()
+  if cmd == "" || termBusy return
+  let d = activeCodeDaemon()
+  if d == none
+    termOutput = `${termOutput}\n[error] Link os-daemon first.\n`
+    return
+  termBusy = true
+  let target = termNode.trim() == "" ? "local" : termNode.trim()
+  let cwd = wsPath != "" ? wsPath : (fePath != "~" ? fePath : "")
+  termOutput = `${termOutput}\n$ [${target}${target != "local" && termSync ? " +rsync" : ""}] ${cmd}\n`
+  termCmd = ""
+  let payload: json = {command: cmd, node: target, sync: termSync}
+  if cwd != "" payload.cwd = cwd
+  let res = codeDaemonRpc(d, "exec.shell", payload, 65000)
+  termBusy = false
+  if res.ok != true
+    termOutput = `${termOutput}[rpc error] ${res.error ?? "Command failed"}\n`
+    return
+  let data: json = res.data ?? {}
+  if data.synced == true
+    termOutput = `${termOutput}[rsync ${Number(data.syncMs ?? 0)}ms -> ${data.remoteDir ?? ""}]\n`
+  if `${data.stdout ?? ""}` != ""
+    termOutput = `${termOutput}${data.stdout}`
+  if `${data.stderr ?? ""}` != ""
+    termOutput = `${termOutput}${data.stderr}`
+  termOutput = `${termOutput}[exit ${Number(data.exitCode ?? 0)} · ${Number(data.durationMs ?? 0)}ms]\n`
 
 action pickRoleModel(modelId: string)
   let t = threadOf(openThreadId())
@@ -301,38 +389,117 @@ component CodeApp
                     Button "OptChat & Cost" press={wbOpen = true; workbenchTab = "OptChat"} variant="ghost" size="xs"
                       icon "sliders-horizontal" size=12
                   PromptInputSubmit status=(thread.status == "running" ? "streaming" : "ready") press={journalWrite([{op: "thread.put", id: tid, status: "idle"}])}
-    // Right Workbench Pane (Desktop toggleable / Mobile tabs)
-    if thread != none && ((!screen.phone && wbOpen) || (screen.phone && mobileTab != "Threads" && mobileTab != "Chat"))
-      column width=(screen.phone ? "100%" : "420px") flex-shrink=0 min-height=0 border-left=(screen.phone ? "none" : "1px solid") border-color=line
+    // Right Workbench Pane (Desktop toggleable / Mobile tabs — available anytime once unlocked!)
+    if (!screen.phone && wbOpen) || (screen.phone && mobileTab != "Threads" && mobileTab != "Chat")
+      let activeWsPath = `${(ws?.folders ?? [])[0]?.path ?? ""}`
+      column width=(screen.phone ? "100%" : "440px") flex-shrink=0 min-height=0 border-left=(screen.phone ? "none" : "1px solid") border-color=line
         row flex-shrink=0 gap=4 align-items=center height=52 padding="0 10px" border-bottom="1px solid" border-color=line
-          Tabs value=workbenchTab options=["Diff", "Files", "Terminal", "OptChat"]
-        column flex=1 min-height=0 overflow-y=auto padding=14 gap=14
-          if workbenchTab == "Diff"
+          Tabs value=workbenchTab options=["Files", "Terminal", "SSH", "Diff", "OptChat"]
+        column flex=1 min-height=0 overflow-y=auto padding=14 gap=12
+          if workbenchTab == "Files"
+            column gap=10 flex=1 min-height=0
+              row gap=6 align-items=center justify-content=space-between flex-wrap=wrap
+                row gap=6 align-items=center
+                  text "File Explorer" font-size=13.5 font-weight=600
+                  if feIsGit
+                    Badge `git · ${feBranch}${feDirtyCount > 0 ? ` · ${feDirtyCount} dirty` : ""}` variant=(feDirtyCount > 0 ? "outline" : "secondary")
+                row gap=4
+                  if feParent != ""
+                    Button "↑ Up" press={loadFileTree(feParent)} variant="ghost" size="xs"
+                  Button (feLoading ? "Loading…" : "Refresh") press={loadFileTree(fePath == "~" && activeWsPath != "" ? activeWsPath : fePath)} variant="outline" size="xs" disabled=feLoading
+              row gap=4 flex-wrap=wrap
+                for f in ws?.folders ?? [] key=f.alias
+                  Button `${f.alias}` press={loadFileTree(`${f.path}`)} variant=(fePath == `${f.path}` ? "default" : "outline") size="xs"
+                Button "~" press={loadFileTree("~")} variant=(fePath == "~" ? "default" : "ghost") size="xs"
+              text fePath font-family=mono() font-size=11.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+              if feErr != ""
+                text feErr font-size=12 color=danger
+              column max-height=220 overflow-y=auto border="1px solid" border-color=line border-radius=8 background=bg
+                if feEntries.length == 0
+                  column padding=16 align-items=center gap=6
+                    text "Click a folder above or Browse to inspect files & Git repos." font-size=12 color=dim text-align=center
+                    Button "Browse machine" press={loadFileTree(activeWsPath != "" ? activeWsPath : "~")} variant="outline" size="xs"
+                else
+                  for ent in feEntries key=ent.path
+                    if ent.kind == "dir"
+                      row gap=8 align-items=center padding="6px 10px" border-bottom="1px solid" border-color=line cursor=pointer press={loadFileTree(`${ent.path}`)}
+                        hover background=card
+                        icon "folder" size=13 color=dim
+                        text `${ent.name}/` font-family=mono() font-size=12 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                        if ent.isGit == true
+                          Badge "git" variant="secondary"
+                    else
+                      row gap=8 align-items=center padding="6px 10px" border-bottom="1px solid" border-color=line cursor=pointer press={openExplorerFile(`${ent.path}`, `${ent.name}`)}
+                        hover background=card
+                        icon "file-code" size=13 color=dim
+                        text `${ent.name}` font-family=mono() font-size=12 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                        text `${Math.max(1, Math.round(Number(ent.size ?? 0) / 1024))}k` font-size=11 color=dim font-family=mono()
+              if editFilePath != ""
+                text editFilePath font-family=mono() font-size=11 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+              editor value=editFileText lang="ts" lines=true height=240
+          else if workbenchTab == "Terminal"
+            column gap=8 flex=1 min-height=0
+              row gap=6 align-items=center justify-content=space-between flex-wrap=wrap
+                text "Interactive Terminal" font-size=13.5 font-weight=600
+                row gap=6 align-items=center
+                  select value=termNode height=28 padding="0 6px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12
+                    option "local (Mac)" value="local"
+                    for p in sshProbes key=p.alias
+                      option `${p.alias}${p.online == true ? " ●" : ""}` value=`${p.alias}`
+                    for h in gnHosts key=h.alias
+                      option `${h.alias}` value=`${h.alias}`
+                  if termNode != "local"
+                    Checkbox "rsync" checked=termSync
+              row gap=6 align-items=center
+                view flex=1
+                  OsField value=termCmd placeholder=(termNode == "local" ? "Run local command (e.g. git status)…" : `Run on ${termNode} (${termSync ? "auto-rsync" : "no-sync"})…`) code=true
+                Button (termBusy ? "Running…" : "Run") press={runWorkbenchTerm(activeWsPath)} size="xs" disabled=(termBusy || termCmd.trim() == "")
+                Button "Clear" press={termOutput = ""} variant="ghost" size="xs"
+              terminal output=termOutput height=380
+          else if workbenchTab == "SSH"
+            column gap=10 flex=1 min-height=0
+              row gap=8 align-items=center justify-content=space-between
+                column gap=1
+                  text "SSH Machines & Liaison" font-size=13.5 font-weight=600
+                  text "Discovered from ~/.ssh/config · non-interactive BatchMode probes" font-size=11.5 color=dim
+                Button (sshProbing ? "Probing…" : "Probe all") press=probeSshMachines variant="outline" size="xs" disabled=sshProbing
+              if sshErr != ""
+                text sshErr font-size=12 color=danger
+              if sshProbes.length == 0
+                column padding=18 align-items=center gap=8 border="1px solid" border-color=line border-radius=8 background=bg
+                  text "Probe your ~/.ssh/config hosts to check live connectivity, latency, GPU availability, and liaison status." font-size=12.5 color=dim text-align=center line-height=1.45
+                  Button "Probe SSH machines" press=probeSshMachines size="sm" disabled=sshProbing
+              else
+                for p in sshProbes key=p.alias
+                  let isUp = p.online == true
+                  column gap=6 padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=card
+                    row gap=8 align-items=center
+                      if isUp
+                        view width=8 height=8 border-radius=50% background=ok flex-shrink=0
+                      else
+                        view width=8 height=8 border-radius=50% background=danger flex-shrink=0
+                      text `${p.alias}` font-family=mono() font-size=13 font-weight=600 flex=1
+                      Badge (isUp ? `${p.liaison} · ${Number(p.latencyMs ?? 0)}ms` : "offline") variant=(isUp ? "secondary" : "outline")
+                    if isUp
+                      text `${p.os}${p.gpu != "" ? ` · GPU: ${p.gpu}` : ""}${p.load != "" ? ` · load ${p.load}` : ""}` font-size=11.5 color=dim font-family=mono()
+                    else
+                      text `${p.error ?? "Unreachable"}` font-size=11.5 color=danger
+                    row gap=6
+                      Button "Terminal" press={termNode = `${p.alias}`; workbenchTab = "Terminal"} variant="outline" size="xs"
+                      Button "Secrets" press={gnPreNode = `${p.alias}`; gnTab = "Grants"; openGrantsNodes()} variant="ghost" size="xs"
+          else if workbenchTab == "Diff"
             column gap=10
               text "Multi-Repo Diff & Land" font-size=14 font-weight=600
               for f in ws?.folders ?? [] key=f.alias
                 column gap=6 padding=10 border="1px solid" border-color=line border-radius=8
                   row justify-content=space-between align-items=center
                     text `${f.alias}` font-family=mono() font-size=13 font-weight=600
-                    Badge (f.role == "readonly" ? "Read-only" : `${thread.branch}`) variant="outline"
+                    Badge (f.role == "readonly" ? "Read-only" : `${thread?.branch ?? "main"}`) variant="outline"
                   text `${f.path}` font-size=12 color=dim
                   if f.role != "readonly"
                     row gap=6
                       Button "Land to base" press={kSaid = `Queued coordinated land for ${f.alias}`} variant="outline" size="xs"
                       Button "Push branch" press={kSaid = `Queued push for ${f.alias}`} variant="ghost" size="xs"
-          else if workbenchTab == "Files"
-            column gap=10 flex=1 min-height=0
-              text "Workspace Folders" font-size=13.5 font-weight=600
-              for f in ws?.folders ?? [] key=f.alias
-                row gap=6 align-items=center font-size=12.5
-                  icon "folder" size=13 color=dim
-                  text `${f.alias}/` font-family=mono() font-weight=500
-                  text `${f.path}` color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
-              editor value=editFileText lang="ts" lines=true height=320
-          else if workbenchTab == "Terminal"
-            column gap=8 flex=1 min-height=0
-              text "Remote Daemon PTY" font-size=13.5 font-weight=600
-              terminal output=termOutput height=360
           else
             OptChatCostPanel cfg=cfg catalog=kCatalog change=updateThreadOptChat pickRole=openRoleExplorer
             column gap=6 padding=12 border="1px solid" border-color=line border-radius=8

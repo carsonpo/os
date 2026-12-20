@@ -402,3 +402,87 @@ export async function runRemoteSshCode(
     redactedHits: hits,
   };
 }
+
+export interface SshProbeResult {
+  alias: string;
+  hostName?: string;
+  user?: string;
+  port?: number;
+  online: boolean;
+  latencyMs: number;
+  remoteHost: string;
+  os: string;
+  load: string;
+  gpu: string;
+  liaison: "ssh-direct" | "offline";
+  error?: string;
+}
+
+/** Fast non-interactive SSH health & liaison probe (<= 6s timeout). */
+export async function probeSshHost(host: SshHostInfo, redactor: Redactor, timeoutMs = 6_000): Promise<SshProbeResult> {
+  const start = Date.now();
+  const cmd =
+    `printf 'H=%s\\n' "$(hostname 2>/dev/null || echo unknown)"; ` +
+    `printf 'O=%s\\n' "$(uname -sm 2>/dev/null || echo unknown)"; ` +
+    `printf 'L=%s\\n' "$(uptime 2>/dev/null | sed 's/.*load average[s]*: //')"; ` +
+    `printf 'G=%s\\n' "$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 4 | paste -sd ',' - || true)"`;
+  const proc = Bun.spawn(
+    ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=accept-new", host.alias, cmd],
+    { stdout: "pipe", stderr: "pipe" },
+  );
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+  }, timeoutMs);
+
+  const [outBuf, errBuf, code] = await Promise.all([
+    new Response(proc.stdout).arrayBuffer(),
+    new Response(proc.stderr).arrayBuffer(),
+    proc.exited,
+  ]);
+  clearTimeout(timer);
+  const latencyMs = Date.now() - start;
+
+  if (timedOut || code !== 0) {
+    const errTxt = redactor.scrub(Buffer.from(errBuf).toString("utf8").trim()).text.slice(0, 240);
+    return {
+      alias: host.alias,
+      hostName: host.hostName,
+      user: host.user,
+      port: host.port,
+      online: false,
+      latencyMs,
+      remoteHost: "",
+      os: "",
+      load: "",
+      gpu: "",
+      liaison: "offline",
+      error: timedOut ? "SSH probe timed out" : errTxt || `exit ${code}`,
+    };
+  }
+
+  const out = redactor.scrub(Buffer.from(outBuf).toString("utf8")).text;
+  const kv = new Map<string, string>();
+  for (const line of out.split(/\r?\n/)) {
+    const idx = line.indexOf("=");
+    if (idx > 0) kv.set(line.slice(0, idx), line.slice(idx + 1).trim());
+  }
+  return {
+    alias: host.alias,
+    hostName: host.hostName,
+    user: host.user,
+    port: host.port,
+    online: true,
+    latencyMs,
+    remoteHost: kv.get("H") ?? host.alias,
+    os: kv.get("O") ?? "",
+    load: kv.get("L") ?? "",
+    gpu: kv.get("G") ?? "",
+    liaison: "ssh-direct",
+  };
+}

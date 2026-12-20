@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <!-- OS OpenGraph share card (1200 x 630), styled after Mote's OG cards. -->
+  <defs>
+    <radialGradient id="glow" cx="0.12" cy="0.1" r="0.9">
+      <stop offset="0" stop-color="#27272a"/>
+      <stop offset="0.55" stop-color="#141417"/>
+      <stop offset="1" stop-color="#0a0a0c"/>
+    </radialGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#52525b"/>
+      <stop offset="0.6" stop-color="#27272a"/>
+      <stop offset="1" stop-color="#09090b"/>
+    </linearGradient>
+    <clipPath id="orb"><circle cx="32" cy="32" r="26"/></clipPath>
+  </defs>
+  <rect width="1200" height="630" fill="url(#glow)"/>
+
+  <g transform="translate(88 84)">
+    <rect width="112" height="112" rx="26" fill="url(#mark)"/>
+    <g transform="translate(16 16) scale(1.25)">
+      <circle cx="32" cy="32" r="26" fill="none" stroke="#fff" stroke-width="4"/>
+      <g clip-path="url(#orb)" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round">
+        <path d="M4 27 C 13 19, 22 19, 32 27 S 51 35, 60 27"/>
+        <path d="M4 40 C 13 32, 22 32, 32 40 S 51 48, 60 40"/>
+      </g>
+    </g>
+  </g>
+
+  <g font-family="'Iowan Old Style', 'Palatino', Georgia, serif" fill="#f8fafc">
+    <text x="84" y="316" font-size="124" font-weight="600" letter-spacing="-3.5">OS</text>
+  </g>
+  <g font-family="-apple-system, 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" fill="#cbd5e1" font-size="32">
+    <text x="88" y="384">MailOS, ChatOS, CodeOS, ClimbOS</text>
+    <text x="88" y="426">and VaultOS that only you can read.</text>
+    <text x="88" y="468" fill="#94a3b8">Zero-knowledge. End-to-end encrypted.</text>
+  </g>
+  <text x="88" y="560" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="25" fill="#e4e4e7">os.software</text>
+  <text x="272.5" y="560" font-family="'SF Mono', Menlo, Consolas, monospace" font-size="25" fill="#64748b">· private suite</text>
+
+  <g transform="translate(686 120)">
+    <rect width="440" height="390" rx="22" fill="#090c12" stroke="#2e2e36" stroke-width="2"/>
+    <circle cx="30" cy="30" r="7" fill="#2e2e36"/>
+    <circle cx="54" cy="30" r="7" fill="#2e2e36"/>
+    <circle cx="78" cy="30" r="7" fill="#2e2e36"/>
+    <text x="414" y="36" text-anchor="end" font-family="'SF Mono', Menlo, monospace" font-size="16" fill="#64748b">os.software</text>
+    <g font-family="'SF Mono', Menlo, Consolas, monospace" font-size="19.5" fill="#e2e8f0">
+      <text x="30" y="92"><tspan fill="#a1a1aa">identity</tspan>  id.os.software</text>
+      <text x="30" y="128"><tspan fill="#60a5fa">mail</tspan>      mail.os.software</text>
+      <text x="30" y="164"><tspan fill="#2dd4bf">code</tspan>      code.os.software</text>
+      <text x="30" y="200"><tspan fill="#fb923c">climb</tspan>     climb.os.software</text>
+      <text x="30" y="236"><tspan fill="#a78bfa">chat</tspan>      chat.os.software</text>
+      <text x="30" y="272"><tspan fill="#fb7185">vault</tspan>     vault.os.software</text>
+      <text x="30" y="308"><tspan fill="#4ade80">messenger</tspan> messenger.os.software</text>
+      <text x="30" y="344"><tspan fill="#71717a">daemon</tspan>    os-daemon · E2EE</text>
+    </g>
+  </g>
+</svg>

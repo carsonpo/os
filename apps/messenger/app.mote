@@ -1,6 +1,6 @@
 // messenger.os.software: people writing to each other by their OS address (PLAN.md §24.5.8b;
 // PROTOCOL §7.6). Run: sh test/dev/up.sh id messenger
-app "Messenger" "Messages between people" accent=#16a34a routes=paths policy=strict update=ask
+app "MessengerOS" "End-to-end encrypted messaging and peer-verified voice & video calls with post-quantum hybrid encryption, sealed push previews, and zero-knowledge relay." accent=#16a34a url="https://messenger.os.software" routes=paths policy=strict update=ask
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"

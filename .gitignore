@@ -12,3 +12,4 @@ build/
 node_modules/
 deploy/containers/*/dist/
 test/scratch/dist/
+daemon/dist/

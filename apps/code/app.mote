@@ -1,6 +1,6 @@
 // code.os.software: remote coding agents with multi-folder workspaces, OptChat v3,
 // E2EE os-daemon relay, and shared OpenRouter Explorer.
-app "Code" "Remote coding agents" accent=#0d9488 routes=paths policy=strict update=ask connect="https://openrouter.ai https://id.os.software http://localhost:4877"
+app "CodeOS" "Remote multi-folder coding agents running on your Mac and SSH GPU nodes with automatic rsync, OptChat v3 prefix caching, live terminal, and E2EE secret scrubbing." accent=#0d9488 url="https://code.os.software" routes=paths policy=strict update=ask connect="https://openrouter.ai https://id.os.software http://localhost:4877"
 
 use "pkg:ui/ui.mote"
 use "pkg:crypto/encoding.mote"

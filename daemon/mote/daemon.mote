@@ -1,0 +1,345 @@
+// Pure-Mote All-in-One OS Daemon (`mote build --lib` — zero TypeScript!).
+// Powers IdOS, MailOS, ChatOS, CodeOS, and ClimbOS from a single background service:
+//   - Compatible with existing `~/.os-daemon/identity.json` (extracts raw 32-byte Ed25519/X25519 seeds from PKCS8 PEM)
+//   - Forward-secret X25519 + HKDF + AES-256-GCM E2EE relay RPC (`os/v1/daemon-rpc`)
+//   - Local TLS IMAPS/SMTPS (`mail.imap.*`, `mail.smtp.send`)
+//   - Sandboxed local & SSH+rsync remote code execution (`exec.*`, `ssh.hosts`, `ssh.probe`, `ssh.rsync`)
+//   - Explicit time-bounded per-node secret requests & grants (`secret.*`) + 7-boundary Scrub Guard (`redact.*`)
+//   - Git-aware file explorer (`workspace.tree`, `workspace.browse`, `workspace.read_any`)
+//   - Shared OptChat v3 engine (`pkg:optchat/optchat.mote`)
+
+use "pkg:crypto/encoding.mote"
+use "pkg:optchat/optchat.mote"
+use "./redact.mote"
+use "./ssh.mote"
+use "./mail.mote"
+
+fn dmDefaultRelays(): string[] = [
+  "https://id.os.software",
+  "https://code.os.software",
+  "https://climb.os.software",
+  "https://mail.os.software",
+  "https://chat.os.software"
+]
+
+// Extract the raw 32-byte seed from a PKCS8 Ed25519/X25519 PEM file so pure-Mote os-daemon
+// preserves the exact same `daemonId` as an existing `~/.os-daemon/identity.json`.
+fn dmSeedFromPem(pem: string): bytes
+  let body = pem.split("\n").filter(l => !l.trim().startsWith("-----") && l.trim() != "").join("").trim()
+  let der = bytes.base64(body) else bytes.new(0)
+  if der.length < 32 return bytes.new(0)
+  return der.slice(der.length - 32)
+
+fn dmLoadOrCreateIdentity(stateDir: string): json
+  let sf = fs.folder(stateDir) else none
+  if sf == none
+    proc.run(["mkdir", "-p", stateDir], {timeout: 5000}) else {code: 1, out: "", err: "", cut: false}
+    sf = fs.folder(stateDir)?
+  let f: folder = sf ?? fs.folder(stateDir)?
+  // 1. Check native Mote seed file first
+  let moteRaw = f.text("identity.mote.json") else ""
+  if moteRaw != ""
+    let j: json = JSON.parse(moteRaw) else {}
+    let sSeed = bytes.base64url(`${j.signSeed ?? ""}`) else bytes.new(0)
+    let xSeed = bytes.base64url(`${j.xSeed ?? ""}`) else bytes.new(0)
+    if sSeed.length == 32 && xSeed.length == 32
+      let spk = crypto.ed25519.keyPair(sSeed)?.public
+      let xpk = crypto.x25519.keyPair(xSeed)?.public
+      let did = b32(sha([spk])?.slice(0, 16))
+      return {daemonId: did, signSeedB64u: sSeed.base64url(), xSeedB64u: xSeed.base64url(), signPkB64u: spk.base64url(), xPkB64u: xpk.base64url()}
+  // 2. Migrate seamlessly from existing `~/.os-daemon/identity.json` (preserves existing pairings!)
+  let legacyRaw = f.text("identity.json") else ""
+  if legacyRaw != ""
+    let j: json = JSON.parse(legacyRaw) else {}
+    let sSeed = dmSeedFromPem(`${j.signPrivPem ?? ""}`)
+    let xSeed = dmSeedFromPem(`${j.xPrivPem ?? ""}`)
+    if sSeed.length == 32 && xSeed.length == 32
+      let spk = crypto.ed25519.keyPair(sSeed)?.public
+      let xpk = crypto.x25519.keyPair(xSeed)?.public
+      let did = b32(sha([spk])?.slice(0, 16))
+      f.write("identity.mote.json", JSON.stringify({signSeed: sSeed.base64url(), xSeed: xSeed.base64url()})) else false
+      return {daemonId: did, signSeedB64u: sSeed.base64url(), xSeedB64u: xSeed.base64url(), signPkB64u: spk.base64url(), xPkB64u: xpk.base64url()}
+  // 3. Generate fresh Ed25519 + X25519 identity
+  let sSeed = crypto.randomBytes(32)
+  let xSeed = crypto.randomBytes(32)
+  let spk = crypto.ed25519.keyPair(sSeed)?.public
+  let xpk = crypto.x25519.keyPair(xSeed)?.public
+  let did = b32(sha([spk])?.slice(0, 16))
+  f.write("identity.mote.json", JSON.stringify({signSeed: crypto.reveal(sSeed.base64url()), xSeed: crypto.reveal(xSeed.base64url())}))?
+  return {daemonId: did, signSeedB64u: crypto.reveal(sSeed.base64url()), xSeedB64u: crypto.reveal(xSeed.base64url()), signPkB64u: spk.base64url(), xPkB64u: xpk.base64url()}
+
+fn dmLoadConfig(stateDir: string): json
+  let sf = fs.folder(stateDir) else none
+  if sf != none
+    let raw = sf.text("config.json") else ""
+    if raw != ""
+      let j: json = JSON.parse(raw) else {}
+      let relays: string[] = (j.relays ?? []).map(x => `${x}`.trim()).filter(x => x.startsWith("http"))
+      if relays.length > 0
+        // Ensure id.os.software is included alongside existing OS relays
+        let merged = [...relays]
+        for d in dmDefaultRelays()
+          if !merged.includes(d) merged.push(d)
+        return {relays: merged, machineName: `${j.machineName ?? ""}`}
+  return {relays: dmDefaultRelays(), machineName: ""}
+
+fn dmSignRelay(signSeedB64u: string, msg: string): string
+  let seed = bytes.base64url(signSeedB64u)?
+  let sig = crypto.ed25519.sign(seed, bytes(msg))?
+  return crypto.reveal(sig.base64url())
+
+// Publish a single 16-character Pair Code across all configured OS relays (IdOS, CodeOS, ClimbOS, MailOS, ChatOS).
+fn dmLinkAll(stateDir: string, machineName: string, relaysIn: string[]): json
+  let id = dmLoadOrCreateIdentity(stateDir)?
+  let rawSecret = crypto.randomBytes(10)
+  let codeRaw = b32(rawSecret)
+  let secretCode = `${codeRaw.slice(0, 4)}-${codeRaw.slice(4, 8)}-${codeRaw.slice(8, 12)}-${codeRaw.slice(12, 16)}`
+  let pairId = b32(sha([bytes("os/v1/daemon-pair"), rawSecret])?.slice(0, 16))
+  let signPkRaw = bytes.base64url(`${id.signPkB64u}`)?
+  let xPkRaw = bytes.base64url(`${id.xPkB64u}`)?
+  let tagHex = crypto.hmac(rawSecret, cat([bytes("os/v1/daemon-pair"), signPkRaw, xPkRaw, bytes(machineName)]))?.hex()
+  let bundleBody = JSON.stringify({id: id.daemonId, name: machineName, signPk: id.signPkB64u, xPk: id.xPkB64u, tag: tagHex})
+  let relays = relaysIn.length > 0 ? relaysIn : dmDefaultRelays()
+  let results: json[] = []
+  for url in relays
+    let clean = url.endsWith("/") ? url.slice(0, url.length - 1) : url
+    let r = net.send("POST", `${clean}/v1/daemon/pair`, {body: {id: pairId, body: bundleBody}, timeout: 10000}) else err => none
+    if r != none && r.ok
+      results.push({url: clean, status: "published"})
+    else
+      results.push({url: clean, status: `offline (${r == none ? "network error" : r.status})`})
+  return {machine: machineName, daemonId: id.daemonId, pairCode: crypto.reveal(secretCode), pairId, relays: results}
+
+// Decrypt an incoming `c2d` E2EE RPC frame, dispatch it through the pure-Mote router, and seal the `d2c` reply.
+fn dmHandleEncryptedFrame(id: json, homeDir: string, mem: json, frameB64u: string): {ok: bool, replyB64u: string, rpcType: string, error: string}
+  let raw = bytes.base64url(frameB64u) else bytes.new(0)
+  if raw.length < 60 return {ok: false, replyB64u: "", rpcType: "", error: "Frame too short"}
+  let ephPk = raw.slice(0, 32)
+  let nonce = raw.slice(32, 44)
+  let ct = raw.slice(44)
+  let xSeed = bytes.base64url(`${id.xSeedB64u}`)?
+  let ss = crypto.x25519.shared(xSeed, ephPk) else bytes.new(0)
+  if ss.length != 32 return {ok: false, replyB64u: "", rpcType: "", error: "X25519 ECDH failed"}
+  let did = `${id.daemonId}`
+  let okm = crypto.hkdf(ss, {salt: "os/v1/daemon-rpc", info: cat([bytes(did), ephPk]), length: 64}) else bytes.new(0)
+  if okm.length != 64 return {ok: false, replyB64u: "", rpcType: "", error: "HKDF failed"}
+  let reqKey = okm.slice(0, 32)
+  let resKey = okm.slice(32, 64)
+  let plain = crypto.aes.open(reqKey, nonce, ct, {aad: bytes(`c2d|${did}`)}) else none
+  if plain == none return {ok: false, replyB64u: "", rpcType: "", error: "AES-GCM open failed"}
+  let req: json = JSON.parse(plain.text()) else {}
+  let rpcType = `${req.t ?? ""}`
+  let res = dmDispatchRpc(homeDir, mem, req)
+  let replyNonce = crypto.randomBytes(12)
+  let replyCt = crypto.aes.seal(resKey, replyNonce, bytes(JSON.stringify(res)), {aad: bytes(`d2c|${did}`)})?
+  let replyBuf = crypto.reveal(bytes.join([ephPk, replyNonce, replyCt]))
+  if replyBuf.length > 480000
+    let errCt = crypto.aes.seal(resKey, replyNonce, bytes(JSON.stringify({id: req.id, ok: false, error: "Response exceeded 480 KB relay frame cap."})), {aad: bytes(`d2c|${did}`)})?
+    return {ok: true, replyB64u: crypto.reveal(bytes.join([ephPk, replyNonce, errCt]).base64url()), rpcType, error: ""}
+  return {ok: true, replyB64u: replyBuf.base64url(), rpcType, error: ""}
+
+// Pure-Mote unified RPC dispatcher (ping, capabilities, mail.*, exec.*, ssh.*, secret.*, redact.*, workspace.*).
+fn dmDispatchRpc(homeDir: string, mem: json, req: json): json
+  let rid = `${req.id ?? ""}`
+  let t = `${req.t ?? ""}`
+  let p: json = req.payload ?? {}
+  if mem.corpus == none
+    mem.corpus = dmDiscoverCorpus(homeDir, [])
+  if mem.requests == none mem.requests = {}
+  if mem.grants == none mem.grants = {}
+  if mem.customRules == none mem.customRules = []
+  if mem.disabledNames == none mem.disabledNames = []
+  if mem.enabledNames == none mem.enabledNames = []
+  if mem.registeredNodes == none mem.registeredNodes = {}
+
+  let activeSecrets: json[] = [...(mem.corpus ?? []), ...(mem.customRules ?? [])]
+
+  if t == "ping"
+    return {id: rid, ok: true, data: {pong: true, engine: "mote", at: now()}}
+
+  if t == "capabilities"
+    return {
+      id: rid,
+      ok: true,
+      data: {
+        engine: "mote",
+        capabilities: ["mail.imap", "mail.smtp", "exec.python", "exec.bun", "exec.shell", "ssh.exec", "ssh.rsync", "secret.grants", "workspace", "optchat", "redact"],
+        platform: env("OS_PLATFORM") == "" ? "darwin" : env("OS_PLATFORM"),
+        arch: env("OS_ARCH") == "" ? "arm64" : env("OS_ARCH"),
+        bunVersion: "mote-lib",
+        at: now()
+      }
+    }
+
+  if t == "mail.imap.inspect"
+    let r = dmImapInspect(p)
+    return {id: rid, ok: r.ok == true, data: r, error: r.ok == true ? none : `${r.error ?? "IMAP inspect failed"}`}
+
+  if t == "mail.imap.fetch_batch"
+    let r = dmImapFetchBatch(p, p)
+    return {id: rid, ok: r.ok == true, data: r, error: r.ok == true ? none : `${r.error ?? "IMAP fetch failed"}`}
+
+  if t == "mail.smtp.send"
+    let r = dmSmtpSend(p, p)
+    return {id: rid, ok: r.ok == true, data: r, error: r.ok == true ? none : `${r.error ?? "SMTP send failed"}`}
+
+  if t == "ssh.hosts"
+    let hosts = [...dmDiscoverSshHosts(homeDir), ...Object.values(mem.registeredNodes ?? {})]
+    return {id: rid, ok: true, data: {hosts}}
+
+  if t == "ssh.probe"
+    let hosts = [...dmDiscoverSshHosts(homeDir), ...Object.values(mem.registeredNodes ?? {})]
+    let target = `${p.alias ?? ""}`.trim()
+    let subset = target != "" ? hosts.filter(h => `${h.alias}` == target) : hosts.slice(0, 12)
+    let probes: json[] = []
+    for h in subset
+      probes.push(dmProbeSshHost(h, activeSecrets))
+    return {id: rid, ok: true, data: {probes}}
+
+  if t == "ssh.rsync"
+    let r = dmRsync(`${p.node ?? ""}`, `${p.cwd ?? p.localDir ?? ""}`, `${p.remoteDir ?? ""}`, `${p.direction ?? "push"}`, activeSecrets) else err => {ok: false, stderr: err.words}
+    return {id: rid, ok: r.ok == true, data: r, error: r.ok == true ? none : `${r.stderr ?? "rsync failed"}`}
+
+  if t == "workspace.tree"
+    let r = dmExploreTree(`${p.path ?? "~"}`, homeDir) else err => none
+    if r == none return {id: rid, ok: false, error: "Could not read directory."}
+    return {id: rid, ok: true, data: r}
+
+  if t == "workspace.read_any"
+    let folders: json[] = p.folders ?? []
+    let f0 = folders[0]
+    if f0 == none return {id: rid, ok: false, error: "Provide folders[]"}
+    let rel = `${p.path ?? ""}`
+    let prefix = `${f0.alias ?? "root"}/`
+    if rel.startsWith(prefix) rel = rel.slice(prefix.length)
+    let wf = fs.folder(`${f0.path}`) else none
+    if wf == none return {id: rid, ok: false, error: "Folder not found"}
+    let rawTxt = wf.text(rel) else none
+    if rawTxt == none return {id: rid, ok: false, error: `Could not read ${rel}`}
+    let lim = Number(p.maxChars ?? 12000) || 12000
+    let clean = dmScrubText(`${rawTxt}`.slice(0, lim), activeSecrets)
+    return {id: rid, ok: true, data: {path: `${p.path ?? ""}`, text: clean.text, truncated: `${rawTxt}`.length > lim, redactedHits: clean.hits}}
+
+  if t == "redact.discover"
+    let folders: json[] = p.folders ?? []
+    let corpus = dmDiscoverCorpus(homeDir, folders)
+    mem.corpus = corpus
+    let disabled: string[] = mem.disabledNames ?? []
+    let enabled: string[] = mem.enabledNames ?? []
+    let candidates: json[] = []
+    let armed: string[] = []
+    for c in corpus
+      let nm = `${c.name}`
+      let sel = c.blacklisted == true || (c.tooShort != true && ((c.suggested == true && !disabled.includes(nm)) || enabled.includes(nm)))
+      if sel armed.push(nm)
+      candidates.push({id: c.id, name: c.name, source: c.source, preview: c.preview, blacklisted: c.blacklisted, isPublic: c.isPublic, tooShort: c.tooShort, suggested: c.suggested, selected: sel})
+    return {id: rid, ok: true, data: {candidates, armedNames: armed, armedCount: armed.length, patternCount: 8, e2ee: true}}
+
+  if t == "redact.configure"
+    if Array.isArray(p.disabledNames) mem.disabledNames = p.disabledNames.map(x => `${x}`)
+    if Array.isArray(p.enabledNames) mem.enabledNames = p.enabledNames.map(x => `${x}`)
+    if Array.isArray(p.customRules) mem.customRules = p.customRules
+    return {id: rid, ok: true, data: {armedCount: (mem.corpus ?? []).length + (mem.customRules ?? []).length, patternCount: 8}}
+
+  if t == "redact.test"
+    let clean = dmScrubText(`${p.sample ?? ""}`, activeSecrets)
+    return {id: rid, ok: true, data: {scrubbed: clean.text, hits: clean.hits}}
+
+  if t == "secret.request"
+    let node = `${p.node ?? "local"}`.trim()
+    if node == "" node = "local"
+    let ttlHours = Math.min(72, Math.max(0.25, Number(p.ttlHours ?? p.ttl_hours ?? 12) || 12))
+    let wantNames: string[] = (p.names ?? []).map(x => `${x}`.trim()).filter(x => x != "")
+    let valid: string[] = []
+    let missing: string[] = []
+    let blocked: string[] = []
+    for nm in wantNames
+      let hit = activeSecrets.find(c => `${c.name}` == nm)
+      if hit == none missing.push(nm)
+      else if hit.blacklisted == true blocked.push(nm)
+      else valid.push(nm)
+    if blocked.length > 0 && valid.length == 0
+      return {id: rid, ok: false, error: `Refused: [${blocked.join(", ")}] are hard-blacklisted secrets.`}
+    let reqId = `sg_${crypto.random(6)}`
+    let rq: json = {id: reqId, title: `${p.title ?? `Grant ${valid.join(", ")}`}`, names: valid, missing, blocked, reason: `${p.reason ?? "Requested by agent"}`, node, ttlHours, status: valid.length > 0 ? "pending" : "denied", createdAt: now()}
+    mem.requests[reqId] = rq
+    return {id: rid, ok: true, data: {request: rq}}
+
+  if t == "secret.list"
+    let reqs: json[] = Object.values(mem.requests ?? {})
+    let active: json[] = Object.values(mem.grants ?? {}).filter(g => g != none && Number(g.expiresAt ?? 0) > now())
+    let grantable: string[] = activeSecrets.filter(c => c.blacklisted != true && c.tooShort != true).map(c => `${c.name}`)
+    let hosts = [...dmDiscoverSshHosts(homeDir), ...Object.values(mem.registeredNodes ?? {})]
+    return {id: rid, ok: true, data: {pending: reqs.filter(r => r.status == "pending"), history: reqs.filter(r => r.status != "pending"), active, grantableNames: grantable, hosts}}
+
+  if t == "secret.decide"
+    let reqId = `${p.id ?? ""}`
+    let rq = mem.requests[reqId]
+    if rq == none return {id: rid, ok: false, error: `Unknown secret request: ${reqId}`}
+    if `${p.decision}` == "deny"
+      rq.status = "denied"
+      return {id: rid, ok: true, data: {request: rq, granted: []}}
+    let ttlHours = Math.min(72, Math.max(0.25, Number(p.ttlHours ?? rq.ttlHours ?? 12) || 12))
+    let expiresAt = now() + Math.round(ttlHours * 3600000)
+    let granted: json[] = []
+    for nm in (rq.names ?? [])
+      let g: json = {id: `gr_${crypto.random(5)}`, requestId: reqId, node: rq.node, name: nm, reason: rq.reason, grantedAt: now(), expiresAt}
+      mem.grants[`${rq.node}::${nm}`] = g
+      granted.push(g)
+    rq.status = "approved"
+    rq.expiresAt = expiresAt
+    return {id: rid, ok: true, data: {request: rq, granted}}
+
+  if t == "secret.revoke"
+    let node = `${p.node ?? ""}`
+    let name = `${p.name ?? ""}`
+    let count = 0
+    for k in Object.keys(mem.grants ?? {})
+      let g = mem.grants[k]
+      if g != none && (node == "" || `${g.node}` == node) && (name == "" || `${g.name}` == name)
+        mem.grants[k] = none
+        count += 1
+    return {id: rid, ok: true, data: {revoked: count}}
+
+  if t == "exec.run" || t == "exec.python" || t == "exec.bun" || t == "exec.shell"
+    let rt = t == "exec.python" ? "python" : (t == "exec.bun" ? "bun" : (t == "exec.shell" ? "shell" : `${p.runtime ?? "shell"}`))
+    let code = `${p.code ?? p.command ?? ""}`
+    if code.trim() == "" return {id: rid, ok: false, error: "Code or command is required."}
+    let node = `${p.node ?? "local"}`.trim()
+    if node == "" node = "local"
+    let reqSecrets: string[] = (p.secrets ?? []).map(x => `${x}`.trim()).filter(x => x != "")
+    let extraEnv: json = {}
+    for sn in reqSecrets
+      let g = mem.grants[`${node}::${sn}`]
+      if g == none || Number(g.expiresAt ?? 0) <= now()
+        return {id: rid, ok: false, error: `Secret [${sn}] is not granted for node "${node}". Call secret_request first.`}
+      let hit = activeSecrets.find(c => `${c.name}` == sn && c.blacklisted != true)
+      if hit == none
+        return {id: rid, ok: false, error: `Secret [${sn}] not found in vault.`}
+      extraEnv[sn] = `${hit.value}`
+    if node != "local"
+      let res = dmExecRemote(node, rt, code, `${p.cwd ?? ""}`, `${p.remoteDir ?? ""}`, p.sync != false, Number(p.timeoutMs ?? 60000), extraEnv, activeSecrets) else err => {ok: false, stderr: err.words}
+      return {id: rid, ok: true, data: res}
+    let res = dmExecLocal(rt, code, `${p.cwd ?? ""}`, Number(p.timeoutMs ?? 30000), extraEnv, activeSecrets)
+    return {id: rid, ok: true, data: res}
+
+  return {id: rid, ok: false, error: `Unknown frame type: ${t}`}
+
+// Poll one relay once (used by the multi-relay runner loop).
+fn dmPollOneRelay(id: json, homeDir: string, mem: json, relayUrl: string): json
+  let clean = relayUrl.endsWith("/") ? relayUrl.slice(0, relayUrl.length - 1) : relayUrl
+  let ts = now()
+  let sig = dmSignRelay(`${id.signSeedB64u}`, `os/v1/daemon-poll|${id.daemonId}|${ts}`) else ""
+  let r = net.send("POST", `${clean}/v1/daemon/poll`, {body: {daemonId: id.daemonId, ts, sigB64u: sig}, timeout: 15000}) else err => none
+  if r == none return {status: 0, handled: 0, error: "network error"}
+  if !r.ok return {status: r.status, handled: 0, error: `HTTP ${r.status}`}
+  let frames: string[] = r.json?.frames ?? []
+  let handled = 0
+  for fb in frames
+    let out = dmHandleEncryptedFrame(id, homeDir, mem, fb) else {ok: false, replyB64u: "", rpcType: "", error: "dispatch error"}
+    if out.ok && out.replyB64u != ""
+      let ts2 = now()
+      let sig2 = dmSignRelay(`${id.signSeedB64u}`, `os/v1/daemon-send|${id.daemonId}|${ts2}|${out.replyB64u}`) else ""
+      net.send("POST", `${clean}/v1/daemon/send`, {body: {daemonId: id.daemonId, ts: ts2, ctB64u: out.replyB64u, sigB64u: sig2}, timeout: 15000}) else none
+      handled += 1
+  return {status: 200, handled, error: ""}
