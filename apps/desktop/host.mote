@@ -1,0 +1,113 @@
+// Native macOS Desktop Local Host for OS.app (`desktop/host.js`).
+// Runs directly on 127.0.0.1 with a per-launch 256-bit MOTE_DESKTOP_TOKEN, reusing our pure-Mote
+// `os-daemon` modules (`redact.mote`, `ssh.mote`, `mail.mote`, `daemon.mote`) at loopback speed.
+
+use "pkg:crypto/encoding.mote"
+use "../../daemon/mote/redact.mote"
+use "../../daemon/mote/ssh.mote"
+use "../../daemon/mote/mail.mote"
+use "../../daemon/mote/daemon.mote"
+
+fn osHome(): string = env("HOME") == "" ? "/Users/studio" : env("HOME")
+fn osStateDir(): string = env("OS_DAEMON_HOME") == "" ? `${osHome()}/.os-daemon` : env("OS_DAEMON_HOME")
+
+native start
+  log("OS.app native desktop host ready")
+
+native stop
+  log("OS.app native desktop host stopping cleanly")
+
+native fn osHostStatus(): json
+  let home = osHome()
+  let stateDir = osStateDir()
+  let id = dmLoadOrCreateIdentity(stateDir) else {daemonId: "uninitialized"}
+  let cfg = dmLoadConfig(stateDir)
+  let host = (proc.run(["hostname"], {timeout: 3000}) else {code: 1, out: "mac", err: "", cut: false}).out.trim()
+  let macVer = (proc.run(["sw_vers", "-productVersion"], {timeout: 3000}) else {code: 1, out: "", err: "", cut: false}).out.trim()
+  let arch = (proc.run(["uname", "-m"], {timeout: 3000}) else {code: 1, out: "arm64", err: "", cut: false}).out.trim()
+  let cpus = (proc.run(["sysctl", "-n", "hw.ncpu"], {timeout: 3000}) else {code: 1, out: "?", err: "", cut: false}).out.trim()
+  let uidStr = (proc.run(["id", "-u"], {timeout: 3000}) else {code: 1, out: "501", err: "", cut: false}).out.trim()
+  let lc = proc.run(["/bin/launchctl", "print", `gui/${uidStr}/software.os.daemon`], {timeout: 3000}) else {code: 1, out: "", err: "", cut: false}
+  let bgRunning = lc.code == 0 && lc.out.includes("state = running")
+  let sshHosts = dmDiscoverSshHosts(home)
+  return {
+    daemonId: `${id.daemonId ?? ""}`,
+    host,
+    os: macVer != "" ? `macOS ${macVer}` : "macOS",
+    arch,
+    cpus: `${cpus} cores`,
+    bgRunning,
+    relays: cfg.relays ?? dmDefaultRelays(),
+    sshHostCount: sshHosts.length,
+    home,
+    checkedAt: time.clock(now(), {zone: "UTC"})
+  }
+
+native fn osGeneratePairCode(machineName: string): json
+  let name = machineName.trim() == "" ? (proc.run(["hostname"], {timeout: 3000}) else {code: 1, out: "mac", err: "", cut: false}).out.trim() : machineName.trim()
+  let cfg = dmLoadConfig(osStateDir())
+  return dmLinkAll(osStateDir(), name, cfg.relays ?? dmDefaultRelays())?
+
+native fn osExploreTree(dirPath: string): json
+  return dmExploreTree(dirPath, osHome())?
+
+native fn osWatchFolder(dirPath: string, prevId: string): string
+  if prevId != ""
+    fs.unwatch(prevId)
+  return fs.watch(dirPath, ev => emit("fsChanged", {kind: ev.kind, path: ev.path})) else ""
+
+native fn osReadFileScrubbed(dirPath: string, rel: string): json
+  let f = fs.folder(dirPath)?
+  let raw = f.text(rel)?
+  let corpus = dmDiscoverCorpus(osHome(), [{alias: "ws", path: dirPath}])
+  let clean = dmScrubText(raw.slice(0, 36000), corpus)
+  return {text: clean.text, truncated: raw.length > 36000, hits: clean.hits}
+
+native fn osDiscoverScrub(folders: json[]): json
+  let corpus = dmDiscoverCorpus(osHome(), folders)
+  let candidates: json[] = []
+  let armed = 0
+  for c in corpus
+    let sel = c.blacklisted == true || (c.tooShort != true && c.suggested == true)
+    if sel armed += 1
+    candidates.push({id: c.id, name: c.name, source: c.source, preview: c.preview, blacklisted: c.blacklisted, isPublic: c.isPublic, tooShort: c.tooShort, suggested: c.suggested, selected: sel})
+  return {candidates, armedCount: armed, total: candidates.length}
+
+native fn osSshHosts(): json[]
+  return dmDiscoverSshHosts(osHome())
+
+native off fn osProbeAllSsh(): json[]
+  let home = osHome()
+  let hosts = dmDiscoverSshHosts(home).slice(0, 12)
+  let corpus = dmDiscoverCorpus(home, [])
+  let out: json[] = []
+  let idx = 0
+  for h in hosts
+    if cancelled() break
+    idx += 1
+    progress({done: idx, total: hosts.length, current: `${h.alias}`})
+    out.push(dmProbeSshHost(h, corpus))
+  return out
+
+native off fn osRunCommand(node: string, runtime: string, code: string, cwd: string, doSync: bool, secretNames: string[]): json
+  let home = osHome()
+  let corpus = dmDiscoverCorpus(home, cwd != "" ? [{alias: "ws", path: cwd}] : [])
+  let extraEnv: json = {}
+  for nm in secretNames
+    let hit = corpus.find(c => `${c.name}` == nm && c.blacklisted != true)
+    if hit != none
+      extraEnv[nm] = `${hit.value}`
+  if node != "" && node != "local"
+    progress({stage: doSync ? `Syncing workspace via rsync & running on ${node}…` : `Running on ${node}…`})
+    return dmExecRemote(node, runtime, code, cwd, "", doSync, 90000, extraEnv, corpus)?
+  progress({stage: `Running ${runtime} locally…`})
+  return dmExecLocal(runtime, code, cwd, 60000, extraEnv, corpus)
+
+native off fn osTestImap(host: string, port: number, email: string, password: string): json
+  progress({stage: `Connecting to ${host}:${port} over TLS…`})
+  return dmImapInspect({host, port, email, password})
+
+native fn osRestartBgDaemon(): json
+  let uidStr = (proc.run(["id", "-u"], {timeout: 3000}) else {code: 1, out: "501", err: "", cut: false}).out.trim()
+  let r = proc.run(["/bin/launchctl", "kickstart", "-k", `gui/${uidStr}/software.os.daemon`], {timeout: 5000}) else err => {code: 1, out: "", err: err.words, cut: false}
+  return {ok: r.code == 0, detail: r.code == 0 ? "Restarted software.os.daemon" : r.err}

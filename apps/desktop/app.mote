@@ -1,0 +1,599 @@
+// OS.app — Unified Single-Window Liquid Glass macOS Desktop App for the OS Suite.
+// Switches cleanly between Overview, CodeOS, ChatOS, MailOS, ClimbOS, and Keys & Scrub inside
+// ONE native macOS window (with optional pop-out windows via desktop.openWindow), native Menu
+// Bar Tray (`desktop.tray`), macOS Keychain (`desktop.secretGet`/`secretSet`), Finder folder
+// drag-and-drop (`desktop.on("drop")`), global hotkeys, and live `fs.watch`.
+
+app "OS" "Unified native desktop workspace for MailOS, CodeOS, ClimbOS, ChatOS & IdOS" accent=#111111 update=ask
+
+use "pkg:ui/ui.mote"
+use "pkg:openrouter/pricing.mote"
+use "pkg:optchat/optchat.mote"
+use "pkg:optchat/panel.mote"
+use "./host.mote"
+
+fn glyphs(): string[] = [icon("layout-grid"), icon("terminal"), icon("mail"), icon("message-square"), icon("trending-up"), icon("shield"), icon("folder"), icon("file-code"), icon("refresh-cw"), icon("link"), icon("external-link"), icon("sparkles"), icon("check"), icon("x"), icon("key-round"), icon("laptop"), icon("plus"), icon("copy")]
+state glyphsNamed: string[] = glyphs()
+
+// Single-window active module ("overview" | "code" | "chat" | "mail" | "climb" | "keys")
+state activeApp = "overview"
+state statusLine = "Ready"
+state hostSt: json = none
+state pairInfo: json = none
+state pairBusy = false
+
+// CodeOS state (Git File Explorer + fs.watch + SSH + Terminal)
+state codeTab = "Files"
+state fePath = "~"
+state feParent = ""
+state feIsGit = false
+state feBranch = ""
+state feDirty = 0
+state feEntries: json[] = []
+state feWatchId = ""
+state feLastWatch = ""
+state filePreviewPath = ""
+state filePreviewText = "// Drop a folder from Finder or click a file in File Explorer to inspect (secrets scrubbed).\n"
+state sshHosts: json[] = []
+state sshProbes: json[] = []
+state termNode = "local"
+state termRuntime = "shell"
+state termSync = true
+state termCmd = ""
+state termOut = "$ OS.app native loopback shell ready · pick local (Mac) or an SSH node\n"
+state termSecrets = ""
+
+// ChatOS state (Keychain OpenRouter key + zero-latency local Python/Bun/Shell)
+state orKey = ""
+state orKeySaved = false
+state chatModel = "anthropic/claude-sonnet-4.5"
+state chatPrompt = ""
+state chatMsgs: json[] = []
+state chatBusy = false
+state chatErr = ""
+state chatLocalCode = true
+
+// MailOS local IMAPS tester state (Keychain App Password)
+state imapHost = "imap.gmail.com"
+state imapPort = 993
+state imapEmail = ""
+state imapPass = ""
+state imapResult: json = none
+state imapErr = ""
+state dockBadge = ""
+
+// ClimbOS OptChat cost state
+state climbOptCfg: Oc3Config = oc3DefaultConfig()
+state orCatalog: json[] = []
+
+// Keys & Scrub Guard state
+state scrubCandidates: json[] = []
+state scrubArmed = 0
+
+// Liquid Glass material helpers (macOS NSVisualEffectView vibrancy)
+fn glassBar(): string = "linear-gradient(180deg, light-dark(rgba(255,255,255,0.72), rgba(20,22,28,0.62)), light-dark(rgba(255,255,255,0.48), rgba(14,16,22,0.48)))"
+fn glassSide(): string = "linear-gradient(160deg, light-dark(rgba(255,255,255,0.62), rgba(24,26,34,0.52)), light-dark(rgba(248,250,252,0.44), rgba(12,14,20,0.42)))"
+fn glassCard(): string = "linear-gradient(165deg, light-dark(rgba(255,255,255,0.82), rgba(255,255,255,0.08)), light-dark(rgba(255,255,255,0.56), rgba(255,255,255,0.03)))"
+
+action switchApp(target: string)
+  activeApp = target
+  let titles: json = {overview: "OS — Overview & Daemon", code: "OS — CodeOS", chat: "OS — ChatOS", mail: "OS — MailOS", climb: "OS — ClimbOS", keys: "OS — Keys & Scrub Guard"}
+  if app.desktop
+    desktop.setTitle(`${titles[target] ?? "OS"}`)
+  if target == "code" && feEntries.length == 0
+    browseDir("~")
+  if target == "keys" && scrubCandidates.length == 0
+    refreshScrub()
+  if target == "climb" && orCatalog.length == 0
+    loadOrCatalog()
+
+action bootDesktop
+  hostSt = osHostStatus() else none
+  sshHosts = osSshHosts() else []
+  if app.desktop
+    desktop.on("tray", ev => onTray(ev))
+    desktop.on("hotkey", ev => onHotkey(ev))
+    desktop.on("drop", ev => onDrop(ev))
+    desktop.on("deepLink", ev => onDeepLink(ev))
+    desktop.tray({
+      title: "◎ OS",
+      tooltip: "OS Suite & Local Daemon",
+      items: [
+        {id: "overview", label: "Overview & Daemon"},
+        {id: "code", label: "CodeOS (Files · Terminal · SSH)"},
+        {id: "chat", label: "ChatOS (Local Code AI)"},
+        {id: "mail", label: "MailOS (Local Gmail Sync)"},
+        {id: "climb", label: "ClimbOS (Studio)"},
+        {separator: true},
+        {id: "pair", label: "Generate Pair Code"},
+        {id: "open-folder", label: "Open Workspace Folder…"},
+        {id: "new-win", label: "Pop Out New Window"}
+      ]
+    })
+    let _ = desktop.hotkey("quick-chat", "cmd+shift+space") else false
+    let k = desktop.secretGet("openrouter-key") else none
+    if k != none && `${k}` != ""
+      orKey = `${k}`
+      orKeySaved = true
+    let ge = desktop.secretGet("gmail-email") else none
+    if ge != none imapEmail = `${ge}`
+    let gp = desktop.secretGet("gmail-app-password") else none
+    if gp != none imapPass = `${gp}`
+    desktop.setTitle("OS — Overview & Daemon")
+  let home = `${hostSt?.home ?? "~"}`
+  browseDir(home)
+  refreshScrub()
+
+on fsChanged(ev: {kind: string, path: string})
+  feLastWatch = `${ev.kind}: ${ev.path}`
+  if fePath != ""
+    let res = osExploreTree(fePath) else none
+    if res != none
+      feIsGit = res.isGit == true
+      feBranch = `${res.branch ?? ""}`
+      feDirty = Number(res.dirtyCount ?? 0)
+      feEntries = res.entries ?? []
+
+action onTray(ev: json)
+  let id = `${ev?.id ?? ""}`
+  if id == "overview" || id == "code" || id == "chat" || id == "mail" || id == "climb" || id == "keys"
+    switchApp(id)
+  else if id == "pair"
+    switchApp("overview")
+    makePairCode()
+  else if id == "open-folder"
+    pickWorkspaceFolder()
+  else if id == "new-win"
+    popOutWindow()
+
+action onHotkey(ev: json)
+  if `${ev?.id ?? ""}` == "quick-chat"
+    switchApp("chat")
+    statusLine = "Quick-switched to ChatOS via ⌘⇧Space"
+
+action onDrop(ev: json)
+  let paths: string[] = ev?.paths ?? []
+  if paths.length > 0
+    switchApp("code")
+    browseDir(paths[0])
+    statusLine = `Attached dropped Finder folder: ${paths[0]}`
+
+action onDeepLink(ev: json)
+  let u = `${ev?.url ?? ""}`.toLowerCase()
+  if u.includes("code") switchApp("code")
+  else if u.includes("mail") switchApp("mail")
+  else if u.includes("chat") switchApp("chat")
+  else if u.includes("climb") switchApp("climb")
+  else if u.includes("key") || u.includes("scrub") switchApp("keys")
+  else switchApp("overview")
+
+action popOutWindow
+  if app.desktop
+    let _ = desktop.openWindow({title: `OS — ${activeApp}`, path: "/", width: 1080, height: 740}) else false
+
+action openWebUrl(url: string)
+  if app.desktop
+    desktop.openExternal(url)
+  else
+    screen.open(url)
+
+action refreshHost
+  hostSt = osHostStatus() else hostSt
+  sshHosts = osSshHosts() else sshHosts
+  statusLine = `Refreshed host telemetry (${hostSt?.checkedAt ?? ""})`
+
+action makePairCode
+  pairBusy = true
+  let res = osGeneratePairCode(`${hostSt?.host ?? ""}`) else none
+  pairBusy = false
+  if res != none
+    pairInfo = res
+    statusLine = `Published Pair Code ${res.pairCode} across ${(res.relays ?? []).length} OS relays`
+
+action restartDaemonSvc
+  let r = osRestartBgDaemon() else {ok: false, detail: "Failed"}
+  statusLine = `${r.detail ?? ""}`
+  refreshHost()
+
+action pickWorkspaceFolder
+  if !app.desktop return
+  let dir = desktop.openFolder({title: "Choose workspace folder"}) else none
+  if dir != none && `${dir}` != ""
+    switchApp("code")
+    browseDir(`${dir}`)
+
+action browseDir(dir: string)
+  let res = osExploreTree(dir) else none
+  if res == none return
+  fePath = `${res.path ?? dir}`
+  feParent = `${res.parent ?? ""}`
+  feIsGit = res.isGit == true
+  feBranch = `${res.branch ?? ""}`
+  feDirty = Number(res.dirtyCount ?? 0)
+  feEntries = res.entries ?? []
+  feWatchId = osWatchFolder(fePath, feWatchId) else feWatchId
+
+action openFilePreview(fullPath: string, name: string)
+  let res = osReadFileScrubbed(fePath, name) else none
+  if res == none return
+  filePreviewPath = fullPath
+  filePreviewText = `${res.text ?? ""}`
+  if (res.hits ?? []).length > 0
+    statusLine = `Opened ${name} (Scrub Guard redacted ${(res.hits ?? []).length} secret(s))`
+
+action runSshProbes
+  sshProbes = osProbeAllSsh() else sshProbes
+  statusLine = `Probed ${sshProbes.length} SSH node(s)`
+
+action runTermCmd
+  let cmd = termCmd.trim()
+  if cmd == "" return
+  let target = termNode.trim() == "" ? "local" : termNode.trim()
+  let secList = termSecrets.split(",").map(x => x.trim()).filter(x => x != "")
+  termOut = `${termOut}\n$ [${target}${target != "local" && termSync ? " +rsync" : ""}] ${cmd}\n`
+  termCmd = ""
+  let res = osRunCommand(target, termRuntime, cmd, fePath == "~" ? "" : fePath, termSync, secList) else err => {ok: false, exitCode: -1, durationMs: 0, stdout: "", stderr: err.words}
+  if res.synced == true
+    termOut = `${termOut}[rsync ${Number(res.syncMs ?? 0)}ms -> ${res.remoteDir ?? ""}]\n`
+  if `${res.stdout ?? ""}` != "" termOut = `${termOut}${res.stdout}`
+  if `${res.stderr ?? ""}` != "" termOut = `${termOut}${res.stderr}`
+  termOut = `${termOut}[exit ${Number(res.exitCode ?? 0)} · ${Number(res.durationMs ?? 0)}ms]\n`
+
+action refreshScrub
+  let res = osDiscoverScrub(fePath != "~" ? [{alias: "ws", path: fePath}] : []) else none
+  if res != none
+    scrubCandidates = res.candidates ?? []
+    scrubArmed = Number(res.armedCount ?? 0)
+
+action saveKeychainOrKey
+  if orKey.trim() == "" return
+  if app.desktop
+    let ok = desktop.secretSet("openrouter-key", orKey.trim()) else false
+    orKeySaved = ok
+    statusLine = ok ? "Saved OpenRouter key in macOS Keychain" : "Keychain write failed"
+
+action saveKeychainGmail
+  if app.desktop
+    let _e = desktop.secretSet("gmail-email", imapEmail.trim()) else false
+    let _p = desktop.secretSet("gmail-app-password", imapPass.trim()) else false
+    statusLine = "Saved Gmail IMAP credentials in macOS Keychain"
+
+action testLocalImap
+  imapErr = ""
+  imapResult = none
+  if imapEmail.trim() == "" || imapPass.trim() == ""
+    imapErr = "Enter Gmail address and App Password first."
+    return
+  let res = osTestImap(imapHost.trim(), imapPort, imapEmail.trim(), imapPass.trim()) else err => {ok: false, error: err.words}
+  if res.ok != true
+    imapErr = `${res.error ?? "IMAP connection failed."}`
+    return
+  imapResult = res
+  if app.desktop
+    desktop.setBadge(`${Number(res.inboxCount ?? 0)}`)
+  statusLine = `Connected to ${imapHost} directly from OS.app (${Number(res.inboxCount ?? 0)} in Inbox)`
+
+action sendDesktopChat
+  let q = chatPrompt.trim()
+  if q == "" || chatBusy return
+  if orKey.trim() == ""
+    chatErr = "Save your OpenRouter API key in Keys & Scrub first (stored in macOS Keychain)."
+    return
+  chatErr = ""
+  chatBusy = true
+  chatPrompt = ""
+  chatMsgs = [...chatMsgs, {id: uid(), role: "user", text: q, tools: []}]
+  let wire: json[] = chatMsgs.map(m => ({role: `${m.role}`, content: `${m.text}`}))
+  if chatLocalCode
+    wire.unshift({role: "system", content: "You are ChatOS inside OS.app on macOS. You have direct local tools run_python, run_bun, and run_shell on this Mac (secrets scrubbed fail-closed)."})
+  let tools: json[] = chatLocalCode ? [
+    {type: "function", function: {name: "run_python", description: "Run Python 3 locally on this Mac", parameters: {type: "object", properties: {code: {type: "string"}}, required: ["code"]}}},
+    {type: "function", function: {name: "run_bun", description: "Run TypeScript/JS with Bun locally on this Mac", parameters: {type: "object", properties: {code: {type: "string"}}, required: ["code"]}}},
+    {type: "function", function: {name: "run_shell", description: "Run a shell command locally on this Mac", parameters: {type: "object", properties: {command: {type: "string"}}, required: ["command"]}}}
+  ] : []
+  let runs: json[] = []
+  let finalReply = ""
+  let round = 0
+  while round < 4
+    round += 1
+    let body: json = {model: chatModel, messages: wire}
+    if tools.length > 0 body.tools = tools
+    let r = net.send("POST", "https://openrouter.ai/api/v1/chat/completions", {headers: {authorization: `Bearer ${orKey.trim()}`, "x-openrouter-title": "OS.app"}, body, timeout: 60000}) else err => none
+    if r == none || !r.ok
+      chatErr = r == none ? "Could not reach OpenRouter." : `OpenRouter refused (${r.status}).`
+      break
+    let msg = (r.json?.choices ?? [])[0]?.message
+    finalReply = `${msg?.content ?? ""}`
+    let tcs: json[] = msg?.tool_calls ?? []
+    if tcs.length == 0 break
+    wire.push({role: "assistant", content: msg?.content ?? none, tool_calls: tcs})
+    for tc in tcs
+      let fnName = `${tc.function?.name ?? ""}`
+      let args: json = JSON.parse(`${tc.function?.arguments ?? "{}"}`) else {}
+      let rt = fnName == "run_python" ? "python" : (fnName == "run_bun" ? "bun" : "shell")
+      let code = fnName == "run_shell" ? `${args.command ?? ""}` : `${args.code ?? ""}`
+      let ex = osRunCommand("local", rt, code, fePath == "~" ? "" : fePath, false, []) else err => {ok: false, exitCode: -1, stdout: "", stderr: err.words}
+      runs.push({id: uid(), name: fnName, ok: ex.ok == true, exitCode: ex.exitCode, stdout: `${ex.stdout ?? ""}`, stderr: `${ex.stderr ?? ""}`})
+      wire.push({role: "tool", tool_call_id: `${tc.id ?? "tc"}`, content: JSON.stringify({ok: ex.ok, exitCode: ex.exitCode, stdout: ex.stdout, stderr: ex.stderr})})
+  chatBusy = false
+  if finalReply != "" || runs.length > 0
+    chatMsgs = [...chatMsgs, {id: uid(), role: "assistant", text: finalReply, tools: runs}]
+
+action loadOrCatalog
+  let r: json = net.get("https://openrouter.ai/api/v1/models") else none
+  if r != none
+    orCatalog = r.data ?? []
+
+task init
+  bootDesktop()
+
+component NavBtn(id: string, label: string, glyph: string, dotColor: string)
+  let on = activeApp == id
+  button type=button press={switchApp(id)} display=flex align-items=center gap=10 width=100% padding="9px 12px" border="1px solid" border-color=(on ? "line" : "transparent") border-radius=10 background=(on ? "card" : "transparent") color=(on ? "fg" : "dim") font=inherit font-size=13.5 font-weight=(on ? 600 : 500) cursor=pointer text-align=left
+    hover background=card color=fg
+    icon glyph size=15 color=(on ? "fg" : "dim")
+    text label flex=1
+    if dotColor != ""
+      view width=7 height=7 border-radius=50% background=dotColor
+
+// ── Single-Window Liquid Glass Shell ──────────────────────────────────────────────────────
+
+column height=100dvh min-height=0 background="transparent" color=fg
+  // Unified macOS Liquid Glass Titlebar (traffic-light inset = 84px on left; draggable via .mote-drag)
+  row class="mote-drag" flex-shrink=0 height=46 align-items=center gap=10 padding="0 14px 0 84px" background=glassBar() border-bottom="1px solid" border-color=line
+    text "OS" font-weight=700 font-size=14 letter-spacing="-0.03em"
+    text "·" color=dim
+    text (activeApp == "overview" ? "Overview & Daemon" : (activeApp == "code" ? "CodeOS" : (activeApp == "chat" ? "ChatOS" : (activeApp == "mail" ? "MailOS" : (activeApp == "climb" ? "ClimbOS" : "Keys & Scrub Guard"))))) font-size=13 font-weight=500 color=dim
+    view flex=1
+    text statusLine font-size=11.5 color=dim max-width=360 white-space=nowrap overflow=hidden text-overflow=ellipsis
+    if app.desktop
+      Button "Open Folder" press=pickWorkspaceFolder variant="ghost" size="xs"
+      Button "Pop Out" press=popOutWindow variant="outline" size="xs"
+
+  row flex=1 min-height=0
+    // Left Liquid Glass App Switcher Rail (switches in-place inside the same window!)
+    column width=224 flex-shrink=0 min-height=0 padding="12px 10px" gap=4 background=glassSide() border-right="1px solid" border-color=line
+      text "WORKSPACE" font-size=10.5 font-weight=600 color=dim letter-spacing="0.06em" padding="4px 10px"
+      NavBtn id="overview" label="Overview" glyph="layout-grid" dotColor=""
+      NavBtn id="code" label="CodeOS" glyph="terminal" dotColor="#0d9488"
+      NavBtn id="mail" label="MailOS" glyph="mail" dotColor="#2563eb"
+      NavBtn id="chat" label="ChatOS" glyph="message-square" dotColor="#7c3aed"
+      NavBtn id="climb" label="ClimbOS" glyph="trending-up" dotColor="#ea580c"
+      NavBtn id="keys" label="Keys & Scrub" glyph="shield" dotColor="#334155"
+      view flex=1
+      column gap=6 padding="10px 10px" border="1px solid" border-color=line border-radius=10 background=glassCard() font-size=11.5
+        row gap=6 align-items=center
+          if hostSt?.bgRunning == true
+            view width=7 height=7 border-radius=50% background=ok
+          else
+            view width=7 height=7 border-radius=50% background=dim
+          text (hostSt?.bgRunning == true ? "os-daemon online" : "Direct native host") font-weight=600
+        text `${hostSt?.host ?? "mac"} · ${Number(hostSt?.sshHostCount ?? 0)} SSH · ${scrubArmed} scrubbed` color=dim font-family=mono() font-size=10.5
+
+    // Main Content Pane (in-place switching — zero new windows spun up)
+    column flex=1 min-width=0 min-height=0 overflow-y=auto padding="20px 24px" gap=18 background="light-dark(rgba(255,255,255,0.74), rgba(10,12,16,0.78))"
+      if activeApp == "overview"
+        column gap=18 max-width=860
+          row align-items=center justify-content=space-between flex-wrap=wrap gap=10
+            column gap=2
+              text "OS Desktop" font-size=22 font-weight=700 letter-spacing="-0.025em"
+              text "One Liquid Glass window for CodeOS, MailOS, ChatOS, ClimbOS, and your native local daemon host." font-size=13.5 color=dim
+            row gap=8
+              Button "Refresh" press=refreshHost variant="outline" size="sm"
+              Button (pairBusy ? "Publishing…" : "Generate Pair Code") press=makePairCode size="sm" disabled=pairBusy
+
+          row gap=12 flex-wrap=wrap
+            column flex=1 min-width=220 gap=4 padding="14px 16px" border="1px solid" border-color=line border-radius=12 background=glassCard()
+              text "THIS MACHINE" font-size=11 font-weight=600 color=dim letter-spacing="0.05em"
+              text `${hostSt?.host ?? "mac"}` font-size=16 font-weight=600
+              text `${hostSt?.os ?? "macOS"} · ${hostSt?.arch ?? "arm64"} · ${hostSt?.cpus ?? ""}` font-size=12 color=dim font-family=mono()
+            column flex=1 min-width=220 gap=4 padding="14px 16px" border="1px solid" border-color=line border-radius=12 background=glassCard()
+              text "BACKGROUND DAEMON" font-size=11 font-weight=600 color=dim letter-spacing="0.05em"
+              row gap=8 align-items=center
+                text (hostSt?.bgRunning == true ? "software.os.daemon active" : "Native host active") font-size=15 font-weight=600 color=ok
+                Button "Restart" press=restartDaemonSvc variant="ghost" size="xs"
+              text `ID: ${hostSt?.daemonId ?? "…"}` font-size=11.5 color=dim font-family=mono()
+            column flex=1 min-width=220 gap=4 padding="14px 16px" border="1px solid" border-color=line border-radius=12 background=glassCard()
+              text "SECURITY & NODES" font-size=11 font-weight=600 color=dim letter-spacing="0.05em"
+              text `${scrubArmed} secrets armed · ${Number(hostSt?.sshHostCount ?? 0)} SSH hosts` font-size=15 font-weight=600
+              text "macOS Keychain · 7-boundary Scrub Guard" font-size=12 color=dim
+
+          if pairInfo != none
+            column gap=8 padding="14px 16px" border="1px solid" border-color=ok border-radius=12 background=card
+              row align-items=center justify-content=space-between
+                text "All-in-One Pair Code (valid 10 min)" font-size=13.5 font-weight=600 color=ok
+                Button "Copy code" press={clipboard.put(`${pairInfo.pairCode}`) else false} variant="outline" size="xs"
+              text `${pairInfo.pairCode}` font-family=mono() font-size=22 font-weight=700 letter-spacing="0.06em"
+              row gap=6 flex-wrap=wrap
+                for r in (pairInfo.relays ?? []) key=r.url
+                  Badge `${r.url} (${r.status})` variant="outline"
+
+          column gap=8
+            text "Web Apps (Cloudflare Containers)" font-size=13 font-weight=600 color=dim
+            row gap=8 flex-wrap=wrap
+              Button "MailOS Web" press={openWebUrl("https://mail.os.software")} variant="outline" size="sm"
+              Button "CodeOS Web" press={openWebUrl("https://code.os.software")} variant="outline" size="sm"
+              Button "ClimbOS Web" press={openWebUrl("https://climb.os.software")} variant="outline" size="sm"
+              Button "ChatOS Web" press={openWebUrl("https://chat.os.software")} variant="outline" size="sm"
+              Button "IdOS Account" press={openWebUrl("https://id.os.software")} variant="outline" size="sm"
+              Button "VaultOS" press={openWebUrl("https://vault.os.software")} variant="outline" size="sm"
+
+      else if activeApp == "code"
+        column gap=14 flex=1 min-height=0
+          row align-items=center justify-content=space-between flex-wrap=wrap gap=8
+            row gap=8 align-items=center
+              text "CodeOS" font-size=18 font-weight=700
+              if feIsGit
+                Badge `git · ${feBranch}${feDirty > 0 ? ` · ${feDirty} dirty` : ""}` variant="secondary"
+              if feLastWatch != ""
+                text `watch: ${feLastWatch}` font-size=11.5 color=dim font-family=mono()
+            row gap=6
+              Tabs value=codeTab options=["Files", "Terminal", "SSH"]
+              if app.desktop
+                Button "Choose Folder…" press=pickWorkspaceFolder variant="outline" size="xs"
+          if codeTab == "Files"
+            row gap=14 flex=1 min-height=480
+              column width=300 flex-shrink=0 gap=8 border="1px solid" border-color=line border-radius=10 padding=10 background=card
+                row gap=6 align-items=center
+                  if feParent != ""
+                    Button "↑ Up" press={browseDir(feParent)} variant="ghost" size="xs"
+                  text fePath font-family=mono() font-size=11.5 color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                column flex=1 overflow-y=auto
+                  for ent in feEntries key=ent.path
+                    if ent.kind == "dir"
+                      row gap=6 align-items=center padding="6px 8px" border-radius=6 cursor=pointer press={browseDir(`${ent.path}`)}
+                        hover background=bg
+                        icon "folder" size=13 color=dim
+                        text `${ent.name}/` font-family=mono() font-size=12 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                        if ent.isGit == true
+                          Badge "git" variant="secondary"
+                    else
+                      row gap=6 align-items=center padding="6px 8px" border-radius=6 cursor=pointer press={openFilePreview(`${ent.path}`, `${ent.name}`)}
+                        hover background=bg
+                        icon "file-code" size=13 color=dim
+                        text `${ent.name}` font-family=mono() font-size=12 flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+              column flex=1 min-width=0 gap=6
+                row gap=8 align-items=center justify-content=space-between
+                  text (filePreviewPath != "" ? filePreviewPath : "Drop any folder from Finder onto this window") font-family=mono() font-size=12 color=dim
+                  if app.desktop && filePreviewPath != ""
+                    Button "Reveal in Finder" press={desktop.reveal(filePreviewPath)} variant="ghost" size="xs"
+                editor value=filePreviewText lang="ts" lines=true height=460
+          else if codeTab == "Terminal"
+            column gap=10 flex=1 min-height=0
+              row gap=8 align-items=center flex-wrap=wrap
+                select value=termNode height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=card color=fg font=inherit font-size=12.5
+                  option "local (this Mac)" value="local"
+                  for h in sshHosts key=h.alias
+                    option `${h.alias}` value=`${h.alias}`
+                select value=termRuntime height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=card color=fg font=inherit font-size=12.5
+                  option "shell" value="shell"
+                  option "python" value="python"
+                  option "bun" value="bun"
+                if termNode != "local"
+                  Checkbox "rsync workspace" checked=termSync
+                view width=200
+                  OsField value=termSecrets placeholder="Secrets (e.g. HF_TOKEN)" code=true
+              row gap=8 align-items=center
+                view flex=1
+                  OsField value=termCmd placeholder=(termNode == "local" ? "Run local command…" : `Run on ${termNode} (${termSync ? "auto-rsync" : "no-sync"})…`) code=true
+                Button (pending(runTermCmd) ? "Running…" : "Run") press=runTermCmd size="sm" disabled=(pending(runTermCmd) || termCmd.trim() == "")
+                if pending(runTermCmd)
+                  Button "Cancel" press={cancel(runTermCmd)} variant="outline" size="sm"
+                Button "Clear" press={termOut = ""} variant="ghost" size="sm"
+              if pending(runTermCmd) && progress(runTermCmd) != none
+                text `${progress(runTermCmd)?.stage ?? ""}` font-size=12 color=dim
+              terminal output=termOut height=440
+          else
+            column gap=10
+              row align-items=center justify-content=space-between
+                text `SSH Machines (${sshHosts.length} from ~/.ssh/config)` font-size=15 font-weight=600
+                row gap=6
+                  if pending(runSshProbes)
+                    Button "Cancel" press={cancel(runSshProbes)} variant="outline" size="xs"
+                  Button (pending(runSshProbes) ? `Probing ${progress(runSshProbes)?.done ?? 0}/${progress(runSshProbes)?.total ?? sshHosts.length}…` : "Probe all") press=runSshProbes size="xs" disabled=pending(runSshProbes)
+              for p in sshProbes key=p.alias
+                let up = p.online == true
+                row gap=10 align-items=center padding="10px 14px" border="1px solid" border-color=line border-radius=10 background=card
+                  if up
+                    view width=8 height=8 border-radius=50% background=ok
+                  else
+                    view width=8 height=8 border-radius=50% background=danger
+                  column flex=1 min-width=0 gap=2
+                    row gap=6 align-items=center
+                      text `${p.alias}` font-family=mono() font-weight=600 font-size=13.5
+                      Badge (up ? `${p.liaison} · ${Number(p.latencyMs ?? 0)}ms` : "offline") variant=(up ? "secondary" : "outline")
+                    text (up ? `${p.os}${p.gpu != "" ? ` · GPU: ${p.gpu}` : ""}` : `${p.error ?? "Unreachable"}`) font-size=12 color=dim font-family=mono()
+                  Button "Terminal" press={termNode = `${p.alias}`; codeTab = "Terminal"} variant="outline" size="xs"
+
+      else if activeApp == "chat"
+        column gap=12 flex=1 min-height=0 max-width=820
+          row align-items=center justify-content=space-between flex-wrap=wrap gap=8
+            column gap=2
+              text "ChatOS (Local Native Tools)" font-size=18 font-weight=700
+              text "Direct OpenRouter + zero-latency local Python, Bun & Shell execution with fail-closed secret scrubbing." font-size=12.5 color=dim
+            row gap=8 align-items=center
+              Checkbox "Local code tools" checked=chatLocalCode
+              view width=220
+                OsField value=chatModel placeholder="anthropic/claude-sonnet-4.5" code=true
+          if chatErr != ""
+            text chatErr font-size=12.5 color=danger
+          column flex=1 min-height=360 overflow-y=auto gap=12 padding="12px 14px" border="1px solid" border-color=line border-radius=12 background=card
+            if chatMsgs.length == 0
+              text "Ask anything — models can call run_python, run_bun, or run_shell directly on your Mac with zero relay latency." font-size=13 color=dim
+            for m in chatMsgs key=m.id
+              column gap=6 padding="10px 12px" border-radius=10 background=(m.role == "user" ? "bg" : "transparent") border="1px solid" border-color=line
+                text (m.role == "user" ? "You" : chatModel) font-size=11.5 font-weight=600 color=dim
+                for r in (m.tools ?? []) key=r.id
+                  column gap=4 padding="8px 10px" border-radius=8 background=bg border="1px solid" border-color=line font-family=mono() font-size=11.5
+                    text `${r.name} · exit ${Number(r.exitCode ?? 0)}` color=(r.ok == true ? "ok" : "danger")
+                    if `${r.stdout ?? ""}` != ""
+                      text `${r.stdout}` white-space=pre-wrap
+                    if `${r.stderr ?? ""}` != ""
+                      text `${r.stderr}` color=danger white-space=pre-wrap
+                text `${m.text}` font-size=13.5 line-height=1.55 white-space=pre-wrap
+          row gap=8 align-items=center
+            view flex=1
+              OsField value=chatPrompt placeholder="Ask ChatOS (⌘⇧Space anywhere on macOS focuses here)…"
+            Button (chatBusy ? "Thinking…" : "Send") press=sendDesktopChat size="sm" disabled=(chatBusy || chatPrompt.trim() == "")
+
+      else if activeApp == "mail"
+        column gap=14 max-width=760
+          row align-items=center justify-content=space-between
+            column gap=2
+              text "MailOS (Local Mac IMAPS/SMTPS)" font-size=18 font-weight=700
+              text "Gmail App Passwords stay in your macOS Keychain and connect directly over TLS from OS.app." font-size=13 color=dim
+            Button "Open MailOS Web" press={openWebUrl("https://mail.os.software/accounts")} variant="outline" size="sm"
+          column gap=10 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+            row gap=10 flex-wrap=wrap
+              column flex=1 min-width=200 gap=4
+                text "Gmail / IMAP Email" font-size=12 font-weight=500
+                OsField value=imapEmail placeholder="you@gmail.com"
+              column flex=1 min-width=200 gap=4
+                text "App Password (stored in macOS Keychain)" font-size=12 font-weight=500
+                OsField value=imapPass type="password" placeholder="xxxx xxxx xxxx xxxx" code=true
+            row gap=10 flex-wrap=wrap
+              column flex=1 min-width=160 gap=4
+                text "IMAP Host" font-size=12 color=dim
+                OsField value=imapHost placeholder="imap.gmail.com" code=true
+              column width=100 gap=4
+                text "Port" font-size=12 color=dim
+                input value=`${imapPort}` change={imapPort = Number(it) || 993} height=36 padding="0 10px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit
+            row gap=8 flex-wrap=wrap
+              Button "Save in Keychain" press=saveKeychainGmail variant="outline" size="sm"
+              Button (pending(testLocalImap) ? `${progress(testLocalImap)?.stage ?? "Testing…"}` : "Test Local IMAPS & Update Dock Badge") press=testLocalImap size="sm" disabled=pending(testLocalImap)
+            if imapErr != ""
+              text imapErr font-size=12.5 color=danger
+            if imapResult != none
+              column gap=6 padding="10px 12px" border="1px solid" border-color=ok border-radius=8 background=bg
+                text `Connected directly from Mac · ${Number(imapResult.inboxCount ?? 0)} in Inbox · ${Number(imapResult.allMailCount ?? 0)} in All Mail · ${(imapResult.folders ?? []).length} folders/labels` font-size=13 color=ok font-weight=600
+
+      else if activeApp == "climb"
+        column gap=14 max-width=820
+          row align-items=center justify-content=space-between
+            column gap=2
+              text "ClimbOS Studio" font-size=18 font-weight=700
+              text "OptChat v3 prefix-cache cost modeling & autonomous hill-climbing control." font-size=13 color=dim
+            Button "Open ClimbOS Web" press={openWebUrl("https://climb.os.software")} variant="outline" size="sm"
+          OptChatCostPanel cfg=climbOptCfg catalog=orCatalog change={climbOptCfg = it} pickRole={switchApp("climb")}
+
+      else
+        column gap=14 max-width=820
+          text "macOS Keychain & E2EE Scrub Guard" font-size=18 font-weight=700
+          column gap=10 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+            text "OpenRouter API Key (macOS Keychain)" font-size=14 font-weight=600
+            text "Stored in hardware-backed macOS Keychain under software.os.desktop — never written to plaintext files." font-size=12.5 color=dim
+            row gap=8
+              view flex=1
+                OsField value=orKey type="password" placeholder="sk-or-v1-…" code=true
+              Button (orKeySaved ? "Update Keychain" : "Save to Keychain") press=saveKeychainOrKey size="sm"
+          column gap=8 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+            row align-items=center justify-content=space-between
+              text `Live Scrub Guard Corpus (${scrubArmed} armed / ${scrubCandidates.length} discovered)` font-size=14 font-weight=600
+              Button "Rescan ~/.envrc & ~/.ssh" press=refreshScrub variant="outline" size="xs"
+            column max-height=320 overflow-y=auto border="1px solid" border-color=line border-radius=8 background=bg
+              for c in scrubCandidates key=c.id
+                row gap=8 align-items=center padding="7px 10px" border-bottom="1px solid" border-color=line
+                  text `${c.name}` font-family=mono() font-size=12 font-weight=600 flex=1
+                  Badge `${c.source}` variant="outline"
+                  text `${c.preview}` font-family=mono() font-size=11 color=dim
+                  Badge (c.blacklisted == true ? "Hard-locked" : (c.selected == true ? "Armed" : "Off")) variant=(c.blacklisted == true ? "destructive" : "secondary")

@@ -1,0 +1,16 @@
+[packages]
+ui = "../../packages/ui"
+crypto = "../../packages/crypto"
+openrouter = "../../packages/openrouter"
+optchat = "../../packages/optchat"
+
+[desktop]
+identifier = "software.os.desktop"
+version = "0.1.0"
+width = 1280
+height = 820
+min_width = 860
+min_height = 560
+titlebar = "unified"
+vibrancy = "under-window"
+scheme = "osapp"

@@ -325,6 +325,32 @@ fn dmDispatchRpc(homeDir: string, mem: json, req: json): json
 
   return {id: rid, ok: false, error: `Unknown frame type: ${t}`}
 
+// Watch `~/.envrc` / `~/.env` using Mote's native `fs.watch` so saving a secret file immediately
+// invalidates the Scrub Guard corpus for instant live re-discovery with zero restart.
+fn dmStartEnvWatch(homeDir: string, mem: json): string
+  let wid = fs.watch(homeDir, ev => {
+    let f = `${ev?.path ?? ""}`
+    if f == ".envrc" || f == ".env" || f.endsWith("/.envrc") || f.endsWith("/.env")
+      mem.corpus = none
+      mem.envWatchRev = Number(mem.envWatchRev ?? 0) + 1
+  }) else ""
+  mem.envWatchId = wid
+  return wid
+
+// Watch an arbitrary workspace folder using Mote `fs.watch` so CodeOS File Explorer sees live edits.
+fn dmWatchWorkspace(dirPath: string, mem: json): string
+  if mem.wsWatchId != none && `${mem.wsWatchId}` != ""
+    fs.unwatch(`${mem.wsWatchId}`)
+  let wid = fs.watch(dirPath, ev => {
+    let f = `${ev?.path ?? ""}`
+    if !f.includes(".git/") && !f.includes("node_modules/")
+      mem.wsWatchRev = Number(mem.wsWatchRev ?? 0) + 1
+      mem.wsLastChange = f
+  }) else ""
+  mem.wsWatchId = wid
+  mem.wsWatchPath = dirPath
+  return wid
+
 // Poll one relay once (used by the multi-relay runner loop).
 fn dmPollOneRelay(id: json, homeDir: string, mem: json, relayUrl: string): json
   let clean = relayUrl.endsWith("/") ? relayUrl.slice(0, relayUrl.length - 1) : relayUrl

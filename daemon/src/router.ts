@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, watch, type FSWatcher } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { checkBudget, evaluateGate, HashChainedLedger, isProtectedPath, nodesDueForReap, type ClimbSpec, type ComputeNode } from "./climb.ts";
 import { discoverEnvCorpus, type DiscoveredSecret } from "./env-corpus.ts";
@@ -116,6 +117,8 @@ export class DaemonRouter {
   private extraEnabledNames = new Set<string>();
   private lastCorpus: DiscoveredSecret[] = [];
   private lastScanFolders: Array<{ alias: string; path: string }> = [];
+  private envWatchers: FSWatcher[] = [];
+  private envWatchRev = 0;
 
   constructor(opts: {
     ledgerRoot: string;
@@ -132,7 +135,41 @@ export class DaemonRouter {
     this.homeDir = opts.homeDir;
     if (opts.autoArmLocalEnv !== false) {
       this.rebuildRedactor();
+      this.startEnvWatchers();
     }
+  }
+
+  private startEnvWatchers(): void {
+    const home = this.homeDir ?? homedir();
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        this.rebuildRedactor();
+        this.envWatchRev++;
+      }, 250);
+    };
+    for (const file of [join(home, ".envrc"), join(home, ".env")]) {
+      if (!existsSync(file)) continue;
+      try {
+        const w = watch(file, { persistent: false }, () => schedule());
+        w.on("error", () => {});
+        this.envWatchers.push(w);
+      } catch {
+        // ignore unwatched path
+      }
+    }
+  }
+
+  closeWatchers(): void {
+    for (const w of this.envWatchers) {
+      try {
+        w.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.envWatchers = [];
   }
 
   private rebuildRedactor(folders?: Array<{ alias: string; path: string }>): { armedNames: string[]; discoveredCount: number } {

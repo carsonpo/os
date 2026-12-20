@@ -1,4 +1,4 @@
-mote schema 4
+mote schema 5
 # Written by mote; keep it with the source. It is what the last build made of the models,
 # and every step a database takes to get there. Do not edit it: change the models.
 model GrantRelay key state
@@ -28,8 +28,36 @@ model Entry key key
 model SyncedKey key account
   field account s must
   field sealed y must
+model ChatPair key id
+  field id s must
+  field body s must
+  field until i must
+  index ChatPair_x_until plain until
+model ChatDaemon key id
+  field id s must
+  field account s must
+  field name s must
+  field signPk s must
+  field xPk s must
+  field record y must
+  field seen i must
+  index ChatDaemon_x_account plain account
+model ChatFrame key id
+  field id s must
+  field daemon s must
+  field account s must
+  field dir s must
+  field ct y must
+  field at i must
+  index ChatFrame_x_daemon_dir_at plain daemon dir at
 step 2 server CREATE TABLE IF NOT EXISTS "GrantRelay" ("state" TEXT PRIMARY KEY, "answer" TEXT, "until" REAL)
 step 2 server CREATE INDEX IF NOT EXISTS "GrantRelay_x_until" ON "GrantRelay"("until")
 step 3 server ALTER TABLE "Member" ADD COLUMN "keyring" BLOB
 step 4 server CREATE TABLE IF NOT EXISTS "AppChallenge" ("hash" TEXT PRIMARY KEY, "account" TEXT, "until" INTEGER, "used" INTEGER DEFAULT 0)
 step 4 server CREATE INDEX IF NOT EXISTS "AppChallenge_x_until" ON "AppChallenge"("until")
+step 5 server CREATE TABLE IF NOT EXISTS "ChatPair" ("id" TEXT PRIMARY KEY, "body" TEXT, "until" INTEGER)
+step 5 server CREATE INDEX IF NOT EXISTS "ChatPair_x_until" ON "ChatPair"("until")
+step 5 server CREATE TABLE IF NOT EXISTS "ChatDaemon" ("id" TEXT PRIMARY KEY, "account" TEXT, "name" TEXT, "signPk" TEXT, "xPk" TEXT, "record" BLOB, "seen" INTEGER)
+step 5 server CREATE INDEX IF NOT EXISTS "ChatDaemon_x_account" ON "ChatDaemon"("account")
+step 5 server CREATE TABLE IF NOT EXISTS "ChatFrame" ("id" TEXT PRIMARY KEY, "daemon" TEXT, "account" TEXT, "dir" TEXT, "ct" BLOB, "at" INTEGER)
+step 5 server CREATE INDEX IF NOT EXISTS "ChatFrame_x_daemon_dir_at" ON "ChatFrame"("daemon","dir","at")

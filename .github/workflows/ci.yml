@@ -48,7 +48,7 @@ jobs:
         env:
           MOTE: ${{ github.workspace }}/mote/compiler/target/release/mote
         run: |
-          for app in www id mail carrier vault store chat messenger code climb; do
+          for app in www id mail carrier vault store chat messenger code climb desktop; do
             echo "=== mote check $app ==="
             "$MOTE" check "apps/$app/app.mote"
           done

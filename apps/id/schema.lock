@@ -1,4 +1,4 @@
-mote schema 6
+mote schema 7
 # Written by mote; keep it with the source. It is what the last build made of the models,
 # and every step a database takes to get there. Do not edit it: change the models.
 model Account key id
@@ -56,6 +56,28 @@ model LogLine key n
 model AppKeyring key key
   field key s must
   field ct y must
+model IdPair key id
+  field id s must
+  field body s must
+  field until i must
+  index IdPair_x_until plain until
+model IdDaemon key id
+  field id s must
+  field account s must
+  field name s must
+  field signPk s must
+  field xPk s must
+  field record y must
+  field seen i must
+  index IdDaemon_x_account plain account
+model IdFrame key id
+  field id s must
+  field daemon s must
+  field account s must
+  field dir s must
+  field ct y must
+  field at i must
+  index IdFrame_x_daemon_dir_at plain daemon dir at
 model AccountSecrets key account
   field account s must
   field rev n must
@@ -101,3 +123,9 @@ step 6 server CREATE TABLE IF NOT EXISTS "AccountSecrets" ("account" TEXT PRIMAR
 step 6 server CREATE TABLE IF NOT EXISTS "AppSecrets" ("key" TEXT PRIMARY KEY, "account" TEXT, "app" TEXT, "rev" REAL DEFAULT 1, "ct" BLOB, "at" INTEGER)
 step 6 server CREATE INDEX IF NOT EXISTS "AppSecrets_x_account" ON "AppSecrets"("account")
 step 6 server CREATE TABLE IF NOT EXISTS "AaIndexCache" ("id" TEXT PRIMARY KEY, "body" TEXT, "at" INTEGER)
+step 7 server CREATE TABLE IF NOT EXISTS "IdPair" ("id" TEXT PRIMARY KEY, "body" TEXT, "until" INTEGER)
+step 7 server CREATE INDEX IF NOT EXISTS "IdPair_x_until" ON "IdPair"("until")
+step 7 server CREATE TABLE IF NOT EXISTS "IdDaemon" ("id" TEXT PRIMARY KEY, "account" TEXT, "name" TEXT, "signPk" TEXT, "xPk" TEXT, "record" BLOB, "seen" INTEGER)
+step 7 server CREATE INDEX IF NOT EXISTS "IdDaemon_x_account" ON "IdDaemon"("account")
+step 7 server CREATE TABLE IF NOT EXISTS "IdFrame" ("id" TEXT PRIMARY KEY, "daemon" TEXT, "account" TEXT, "dir" TEXT, "ct" BLOB, "at" INTEGER)
+step 7 server CREATE INDEX IF NOT EXISTS "IdFrame_x_daemon_dir_at" ON "IdFrame"("daemon","dir","at")
