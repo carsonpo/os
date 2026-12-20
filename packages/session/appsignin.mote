@@ -145,7 +145,7 @@ action appSignInWithOs
   let opened = screen.open(url)
   appWaiting = true
   if !opened
-    appSaid = "Popup was blocked by the browser. Click 'Open OS ID' below to approve sign-in."
+    appSaid = "Approve sign-in in your browser — this app will unlock automatically. (Or click 'Open OS ID' below.)"
   for i in Array.from({length: 300}, (_, k) => k)
     if appArrived != none || !appWaiting
       appWaiting = false

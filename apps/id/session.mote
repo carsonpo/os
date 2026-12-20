@@ -329,10 +329,17 @@ action signIn
   let salts: json = {}
   for c in start?.creds ?? []
     salts[c.id.base64url()] = siTrust ? {first: c.salt, second: devSalt} : {first: c.salt}
-  let got = passkey.get({rpId: rpId(), challenge: start?.challenge, allowCredentials: (start?.creds ?? []).map(c => ({id: c.id})), userVerification: "required", extensions: {prf: {evalByCredential: salts}}}) else err => none
+  let pkErr = ""
+  let got = passkey.get({rpId: rpId(), challenge: start?.challenge, allowCredentials: (start?.creds ?? []).map(c => ({id: c.id})), userVerification: "required", extensions: {prf: {evalByCredential: salts}}}) else err => {
+    pkErr = err.words
+    return none
+  }
   if got == none
     idBusy = ""
     siStep = 1
+    let low = pkErr.toLowerCase()
+    if low.includes("notallowed") || low.includes("security") || low.includes("notsupported") || low.includes("webauthn") || low.includes("passkey")
+      fail("Passkey prompt was cancelled or blocked in this embedded window. Open id.os.software in Safari/Chrome to sign in with Touch ID, or click 'Sign in with OS' inside MailOS/CodeOS/ClimbOS/ChatOS to approve in your browser.")?
     fail(signinFailed())?
   let msg = osidLoginMessage(start?.challenge ?? bytes.new(0), bytes.base64url(got?.authenticator ?? "")?, bytes.base64url(got?.clientData ?? "")?)?
   let sig = crypto.ed25519.sign(keys?.authSeed ?? bytes.new(32), msg)?
