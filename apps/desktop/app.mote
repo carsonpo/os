@@ -21,6 +21,7 @@ state glyphsNamed: string[] = glyphs()
 // Native local panels:    "overview" | "local" | "keys"
 state activeApp = "overview"
 state sidebarCollapsed = false
+state themeMode = "system" persist
 state statusLine = "Ready"
 state hostSt: json = none
 state pairInfo: json = none
@@ -89,7 +90,7 @@ fn activeTitle(id: string): string
   let a = findWebApp(id)
   if a != none return `${a.name}`
   if id == "local" return "Local Tools & Terminal"
-  if id == "keys" return "Keys & Scrub Guard"
+  if id == "keys" return "Settings & Keys"
   return "Overview & Daemon"
 
 fn activeMeta(): json = webMeta[activeApp] ?? none
@@ -182,10 +183,17 @@ action onWebViewEvent(ev: json)
     if app.desktop
       desktop.setTitle(`${ev.title} — OS`)
 
+action setThemeMode(mode: string)
+  themeMode = mode
+  if app.desktop
+    let _ = desktop.webView({appearance: mode}) else false
+  statusLine = `Appearance: ${mode}`
+
 action bootDesktop
   hostSt = osHostStatus() else none
   sshHosts = osSshHosts() else []
   if app.desktop
+    let _th = desktop.webView({appearance: themeMode}) else false
     desktop.on("tray", ev => onTray(ev))
     desktop.on("hotkey", ev => onHotkey(ev))
     desktop.on("drop", ev => onDrop(ev))
@@ -205,7 +213,7 @@ action bootDesktop
         {separator: true},
         {id: "overview", label: "Overview & Daemon"},
         {id: "local", label: "Local Files & Terminal"},
-        {id: "keys", label: "Keys & Scrub Guard"},
+        {id: "keys", label: "Settings & Keys"},
         {separator: true},
         {id: "pair", label: "Generate Pair Code"},
         {id: "open-folder", label: "Open Workspace Folder…"},
@@ -439,7 +447,7 @@ column height=100dvh min-height=0 background="transparent" color=fg
         text "THIS MAC" font-size=10.5 font-weight=600 color=dim letter-spacing="0.06em" padding="4px 10px"
       NavBtn id="overview" label="Overview" glyph="layout-grid" dotColor="" warm=false
       NavBtn id="local" label="Local Tools" glyph="laptop" dotColor="" warm=false
-      NavBtn id="keys" label="Keys & Scrub" glyph="shield" dotColor="" warm=false
+      NavBtn id="keys" label="Settings & Keys" glyph="shield" dotColor="" warm=false
 
       view flex=1
       if !sidebarCollapsed
@@ -651,7 +659,16 @@ column height=100dvh min-height=0 background="transparent" color=fg
 
       else
         column gap=14 max-width=820
-          text "macOS Keychain & E2EE Scrub Guard" font-size=18 font-weight=700
+          text "Settings, Keychain & Scrub Guard" font-size=18 font-weight=700
+          column gap=10 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+            row align-items=center justify-content=space-between flex-wrap=wrap gap=10
+              column gap=2
+                text "Appearance" font-size=14 font-weight=600
+                text "Controls OS.app Liquid Glass vibrancy and light/dark mode across every embedded OS app." font-size=12.5 color=dim
+              row gap=6
+                Button "System" press={setThemeMode("system")} variant=(themeMode == "system" ? "default" : "outline") size="sm"
+                Button "Light" press={setThemeMode("light")} variant=(themeMode == "light" ? "default" : "outline") size="sm"
+                Button "Dark" press={setThemeMode("dark")} variant=(themeMode == "dark" ? "default" : "outline") size="sm"
           column gap=10 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
             text "OpenRouter API Key (macOS Keychain)" font-size=14 font-weight=600
             text "Stored in hardware-backed macOS Keychain under software.os.desktop — never written to plaintext files." font-size=12.5 color=dim
