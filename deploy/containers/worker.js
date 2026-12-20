@@ -30,6 +30,7 @@ export class MoteApp extends DurableObject {
 
   async ready() {
     const c = this.ctx.container;
+    let exited = "";
     if (!c.running) {
       const env = { PORT: String(PORT) };
       for (const [k, v] of Object.entries(this.env)) {
@@ -50,32 +51,53 @@ export class MoteApp extends DurableObject {
           }
         } catch {}
       }
+      console.log("[mote-do] starting container", { url: env.MOTE_URL || "" });
       c.start({ env, enableInternet: true });
       this.ctx.waitUntil(
         c.monitor().then(
-          () => console.log("os container exited"),
-          (e) => console.error("os container failed", String(e)),
+          () => {
+            exited = "container exited cleanly";
+            console.log("[mote-do] os container exited");
+          },
+          (e) => {
+            exited = `container failed: ${String(e)}`;
+            console.error("[mote-do] os container failed", String(e));
+          },
         ),
       );
       await c.setInactivityTimeout(this.keepMs());
     }
-    for (let i = 0; i < 600; i++) {
-      try {
-        const r = await c.getTcpPort(PORT).fetch("http://container/readyz");
-        if (r.ok) return;
-      } catch {
-        // still booting
+    const deadline = Date.now() + 20000;
+    let lastErr = "";
+    let tries = 0;
+    while (Date.now() < deadline) {
+      tries += 1;
+      if (exited) {
+        throw new Error(exited);
       }
-      await new Promise((ok) => setTimeout(ok, 100));
+      try {
+        const r = await c.getTcpPort(PORT).fetch("http://container/readyz", {
+          signal: AbortSignal.timeout(2000),
+        });
+        if (r.ok) return;
+        lastErr = `readyz HTTP ${r.status}`;
+      } catch (e) {
+        lastErr = String(e);
+      }
+      if (tries === 1 || tries % 10 === 0) {
+        console.log("[mote-do] waiting for readyz", { tries, running: c.running, lastErr });
+      }
+      await new Promise((ok) => setTimeout(ok, 250));
     }
-    throw new Error("OS back end did not become ready within 60s");
+    throw new Error(`OS back end did not become ready within 20s (${exited || lastErr || "timeout"})`);
   }
 
   async fetch(request) {
     try {
       await this.ready();
-    } catch {
-      return new Response("Starting service; try again in a moment.", {
+    } catch (e) {
+      console.error("[mote-do] ready failed:", String(e));
+      return new Response(`Starting service; try again in a moment. (${String(e)})`, {
         status: 503,
         headers: { "retry-after": "5" },
       });

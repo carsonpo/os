@@ -103,7 +103,7 @@ fn dmLinkAll(stateDir: string, machineName: string, relaysIn: string[]): json
   let results: json[] = []
   for url in relays
     let clean = url.endsWith("/") ? url.slice(0, url.length - 1) : url
-    let r = net.send("POST", `${clean}/v1/daemon/pair`, {body: {id: pairId, body: bundleBody}, timeout: 10000}) else err => none
+    let r = net.send("POST", `${clean}/v1/daemon/pair`, {body: {id: pairId, body: bundleBody}, timeout: 4500}) else err => none
     if r != none && r.ok
       results.push({url: clean, status: "published"})
     else
