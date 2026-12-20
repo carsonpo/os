@@ -26,10 +26,10 @@ test "climb relay: daemons and opaque frames are strictly isolated per account"
 
 test "climb journal fold: Architect draft.put persists and draft.clear clears"
   let s0 = journalEmpty()
-  let e1: OsEntry = {n: 0, prev: "", at: 1000, device: "dev1", ops: [{op: "draft.put", data: {name: "Megaclimb", metricKey: "tok_s", msgs: [{id: "m1", role: "user", text: "hi"}]}}]}
+  let e1: OsEntry = {n: 0, prev: "", at: 1000, device: "dev1", ops: [{op: "draft.put", data: {name: "Kernel Climb", metricKey: "tok_s", msgs: [{id: "m1", role: "user", text: "hi"}]}}]}
   let s1 = journalFold(s0, e1)
   expect s1.draft != none
-  expect s1.draft.name == "Megaclimb"
+  expect s1.draft.name == "Kernel Climb"
   expect s1.draft.metricKey == "tok_s"
   let e2: OsEntry = {n: 1, prev: "", at: 2000, device: "dev1", ops: [{op: "draft.clear"}]}
   let s2 = journalFold(s1, e2)

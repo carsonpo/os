@@ -190,7 +190,7 @@ fn climbDaemonRpc(d: ClimbDaemonSeen, t: string, payload: json, timeoutMs: numbe
           let parsed: json = JSON.parse(plain.text()) else {}
           return parsed
     time.sleep(350)
-  return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Make sure \`bun run src/index.ts run --relay https://climb.os.software\` is running.`}
+  return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Check \`os-daemon service status\` on your Mac.`}
 
 action syncDaemonSecretsIfNeeded(d: ClimbDaemonSeen)
   if clSecretsSyncedDaemon == d.id return
@@ -205,6 +205,10 @@ action syncDaemonSecretsIfNeeded(d: ClimbDaemonSeen)
 
 // Hooks for shared E2EE ScrubGuardModal (`pkg:ui/scrub.mote`)
 fn scrubActiveDaemonName(): string = activeClimbDaemon()?.name ?? ""
+
+watch scrubLinkTick
+  if scrubLinkTick > 0
+    clLinkOpen = true
 
 fn scrubRpc(t: string, payload: json, timeoutMs: number): json
   let d = activeClimbDaemon()

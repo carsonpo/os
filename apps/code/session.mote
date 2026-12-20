@@ -168,10 +168,14 @@ fn codeDaemonRpc(d: DaemonSeen, t: string, payload: json, timeoutMs: number): js
           let parsed: json = JSON.parse(plain.text()) else {}
           return parsed
     time.sleep(350)
-  return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Make sure \`bun run src/index.ts run --relay https://code.os.software\` is running.`}
+  return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Check \`os-daemon service status\` on your Mac.`}
 
 // Hooks for shared E2EE ScrubGuardModal (`pkg:ui/scrub.mote`)
 fn scrubActiveDaemonName(): string = activeCodeDaemon()?.name ?? ""
+
+watch scrubLinkTick
+  if scrubLinkTick > 0
+    linkOpen = true
 
 fn scrubRpc(t: string, payload: json, timeoutMs: number): json
   let d = activeCodeDaemon()

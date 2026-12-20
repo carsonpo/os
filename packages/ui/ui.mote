@@ -228,14 +228,13 @@ component CmdCopyRow(label: string, cmd: string)
         text (uiCopiedCmd == cmd ? "Copied" : "Copy")
 
 component DaemonSetupSteps(relayUrl: string, machineExample: string)
-  let linkCmd = `bun run src/index.ts link --relay ${relayUrl} --name ${machineExample}`
-  let runCmd = `bun run src/index.ts run --relay ${relayUrl}`
+  let installCmd = "cd os/daemon && bun run src/index.ts service install"
+  let linkCmd = `os-daemon link --name ${machineExample}`
   column gap=10 padding=12 border="1px solid" border-color=line border-radius=9 background=bg
     row justify-content=space-between align-items=center
-      text "Quick Setup Guide" font-size=13.5 font-weight=600
+      text "All-in-One OS Daemon Setup" font-size=13.5 font-weight=600
       text "Outbound HTTPS only · E2EE" font-size=11.5 color=dim
-    CmdCopyRow label="1. Install Bun & daemon deps (once per machine)" cmd="curl -fsSL https://bun.sh/install | bash && cd os/daemon && bun install"
-    CmdCopyRow label="2. Generate a 16-character pairing code on your machine" cmd=linkCmd
-    text "3. Paste the pairing code below to cryptographically verify and link the machine to your OS account." font-size=12 color=dim line-height=1.45
-    CmdCopyRow label="4. Start the daemon (keep running or wrap with launchd / systemd)" cmd=runCmd
-    text "Full macOS launchd, Linux systemd, API key sync, and troubleshooting docs live in os/daemon/README.md." font-size=11.5 color=dim line-height=1.45
+    CmdCopyRow label="1. Install & start the macOS background service (once per Mac)" cmd=installCmd
+    CmdCopyRow label="2. Generate one 16-character Pair Code (works for Code, Climb, Mail & Chat)" cmd=linkCmd
+    text "3. Paste the Pair Code below to cryptographically verify and link your machine to this OS app." font-size=12 color=dim line-height=1.45
+    text `On Linux or custom relays, run \`bun run src/index.ts run --relay ${relayUrl}\`. Full docs live in os/daemon/README.md.` font-size=11.5 color=dim line-height=1.45

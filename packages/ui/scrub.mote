@@ -1,7 +1,7 @@
 // Shared Zero-Knowledge E2EE Secret Scrubbing Modal (`ScrubGuardModal`) for climb.os.software
-// and code.os.software. Exact parity with megaclimb/src/vault.mote and conmigo/llm/secrets.ts:
-//   - Auto-discovers `.env`, `.envrc`, `~/.conmigo/vault`, `~/megaclimb-data/vault`, workspace
-//     `.env*`, `~/.ssh`, `~/.nebius`, and secret-ish process env vars LIVE from the linked daemon.
+// and code.os.software:
+//   - Auto-discovers `.env`, `.envrc`, vault folders, attached workspace `.env*`, `~/.ssh`,
+//     `~/.nebius`, and secret-ish process env vars LIVE from the linked daemon.
 //   - Raw discovered values stay strictly inside daemon RAM (only names & masked fingerprints travel
 //     over the forward-secret X25519 + AES-256-GCM relay).
 //   - Custom user-entered scrub values are encrypted client-side in the app's OS journal (`AK_app`)
@@ -12,6 +12,7 @@ wants fn scrubRpc(t: string, payload: json, timeoutMs: number): json
 wants fn scrubAttachedFolders(): json[]
 
 state scrubOpen = false
+state scrubLinkTick = 0
 state scrubTab = "Env"
 state scrubFilter = "all"
 state scrubSearch = ""
@@ -98,6 +99,10 @@ action openScrubGuard
   if scrubActiveDaemonName() != ""
     scrubDiscoverFromDaemon()
 
+action scrubRequestLink
+  scrubOpen = false
+  scrubLinkTick += 1
+
 action toggleScrubCandidate(c: json)
   if c.blacklisted == true || c.tooShort == true return
   let name = `${c.name ?? ""}`
@@ -178,7 +183,7 @@ component ScrubGuardModal
   let selCount = scrubCandidates.filter(c => scrubIsSelected(c)).length
   let lockedCount = scrubCandidates.filter(c => c.blacklisted == true).length
   let dName = scrubActiveDaemonName()
-  Dialog open=scrubOpen title="Scrub Specific Values from Every LLM Request" description="Zero-knowledge, end-to-end encrypted secret redactor (Megaclimb & Conmigo parity)." width=780 max-width="96vw"
+  Dialog open=scrubOpen title="Scrub Specific Values from Every LLM Request" description="Zero-knowledge, end-to-end encrypted secret redactor for every LLM request." width=780 max-width="96vw"
     column gap=12 max-height="80vh" min-height=0
       // ── Explicit Zero-Knowledge E2EE Verification Banner ──
       column gap=6 padding="11px 14px" border="1px solid" border-color=ok border-radius=9 background=card
@@ -193,9 +198,15 @@ component ScrubGuardModal
         row gap=6 align-items=center
           if scrubTab == "Env"
             Button "Select all suggested" press=selectAllSuggestedScrub variant="ghost" size="xs"
-            Button (scrubLoading ? "Scanning…" : "Refresh from daemon") press=scrubDiscoverFromDaemon variant="outline" size="xs" disabled=scrubLoading
+            if dName == ""
+              Button "Link os-daemon" press=scrubRequestLink size="xs"
+            else
+              Button (scrubLoading ? "Scanning…" : "Refresh from daemon") press=scrubDiscoverFromDaemon variant="outline" size="xs" disabled=scrubLoading
       if scrubErr != ""
-        text scrubErr font-size=12.5 color=danger
+        row gap=8 align-items=center flex-wrap=wrap
+          text scrubErr font-size=12.5 color=danger flex=1
+          if dName == ""
+            Button "Link os-daemon →" press=scrubRequestLink variant="outline" size="xs"
       if scrubNote != ""
         row gap=6 align-items=center font-size=12 color=ok
           icon "check" size=13 color=ok
@@ -215,9 +226,11 @@ component ScrubGuardModal
             column padding=24 align-items=center gap=6
               text "Discovering .env, .envrc, ~/.ssh, and ~/.nebius entries over E2EE relay…" font-size=13 color=dim
           else if visible.length == 0
-            column padding=24 align-items=center gap=6 text-align=center
+            column padding=24 align-items=center gap=8 text-align=center
               text (scrubCandidates.length == 0 ? "No .env variables scanned yet." : "No variables match this filter.") font-size=13 font-weight=500
-              text (dName == "" ? "Link and run os-daemon to auto-suggest all .env and key values on your machine." : "Click 'Refresh from daemon' to scan ~/.envrc, ~/.env, vault folders, attached workspace .env files, ~/.ssh, and ~/.nebius.") font-size=12 color=dim max-width=440
+              text (dName == "" ? "Link your local os-daemon background service (run `os-daemon link` on your Mac) to auto-suggest all .env, .envrc, SSH, and Nebius values." : "Click 'Refresh from daemon' to scan ~/.envrc, ~/.env, vault folders, attached workspace .env files, ~/.ssh, and ~/.nebius.") font-size=12 color=dim max-width=440
+              if dName == ""
+                Button "Link os-daemon" press=scrubRequestLink size="sm"
           else
             for c in visible key=c.id
               let on = scrubIsSelected(c)

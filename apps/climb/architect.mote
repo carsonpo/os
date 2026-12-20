@@ -95,7 +95,7 @@ fn archTotalDiscoveredFiles(): number = archDiscoveredFolders.reduce((s, f) => s
 fn archInspectCliCmd(): string
   let paths = archFolders.map(f => `${f.path}`).filter(p => p.trim() != "")
   let args = paths.length > 0 ? paths.join(" ") : "/path/to/repo"
-  return `bun run src/index.ts inspect ${args}`
+  return `os-daemon inspect ${args}`
 
 // ---- E2EE Draft Persistence (survives refresh + syncs across devices via Climb journal) ----
 
@@ -311,7 +311,7 @@ action importDaemonManifest
   if raw == "" return
   let j: json = JSON.parse(raw) else none
   if j == none || !Array.isArray(j.folders)
-    archImportSaid = "Paste the JSON output from `bun run src/index.ts inspect <dir1> [dir2...]`."
+    archImportSaid = "Paste the JSON output from `os-daemon inspect <dir1> [dir2...]`."
     return
   let list: json[] = j.folders ?? []
   archDiscoveredFolders = list
