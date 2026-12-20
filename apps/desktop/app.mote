@@ -1,10 +1,11 @@
 // OS.app — Unified Single-Window Liquid Glass macOS Desktop App for the OS Suite.
-// Switches cleanly between Overview, CodeOS, ChatOS, MailOS, ClimbOS, and Keys & Scrub inside
-// ONE native macOS window (with optional pop-out windows via desktop.openWindow), native Menu
-// Bar Tray (`desktop.tray`), macOS Keychain (`desktop.secretGet`/`secretSet`), Finder folder
-// drag-and-drop (`desktop.on("drop")`), global hotkeys, and live `fs.watch`.
+// Runs every real OS app (MailOS, CodeOS, ClimbOS, ChatOS, VaultOS, MessengerOS, IdOS)
+// natively inside ONE macOS window via persistent child WKWebViews (keeping every app warm
+// across switches, sharing cookies/sessions, and supporting native IdOS approval popups),
+// alongside native local macOS panels for Daemon Control, Git File Explorer + fs.watch,
+// SSH + rsync Terminal, macOS Keychain, and Scrub Guard.
 
-app "OS" "Unified native desktop workspace for MailOS, CodeOS, ClimbOS, ChatOS & IdOS" accent=#111111 update=ask
+app "OS" "Unified native desktop workspace for MailOS, CodeOS, ClimbOS, ChatOS, VaultOS, MessengerOS & IdOS" accent=#111111 update=ask
 
 use "pkg:ui/ui.mote"
 use "pkg:openrouter/pricing.mote"
@@ -12,18 +13,25 @@ use "pkg:optchat/optchat.mote"
 use "pkg:optchat/panel.mote"
 use "./host.mote"
 
-fn glyphs(): string[] = [icon("layout-grid"), icon("terminal"), icon("mail"), icon("message-square"), icon("trending-up"), icon("shield"), icon("folder"), icon("file-code"), icon("refresh-cw"), icon("link"), icon("external-link"), icon("sparkles"), icon("check"), icon("x"), icon("key-round"), icon("laptop"), icon("plus"), icon("copy")]
+fn glyphs(): string[] = [icon("layout-grid"), icon("terminal"), icon("mail"), icon("message-square"), icon("trending-up"), icon("shield"), icon("folder"), icon("file-code"), icon("refresh-cw"), icon("link"), icon("external-link"), icon("sparkles"), icon("check"), icon("x"), icon("key-round"), icon("laptop"), icon("plus"), icon("copy"), icon("lock"), icon("message-circle"), icon("user"), icon("arrow-left"), icon("arrow-right"), icon("panel-left"), icon("globe")]
 state glyphsNamed: string[] = glyphs()
 
-// Single-window active module ("overview" | "code" | "chat" | "mail" | "climb" | "keys")
+// Active module:
+// Live embedded web apps: "mail" | "code" | "climb" | "chat" | "vault" | "messenger" | "id"
+// Native local panels:    "overview" | "local" | "keys"
 state activeApp = "overview"
+state sidebarCollapsed = false
 state statusLine = "Ready"
 state hostSt: json = none
 state pairInfo: json = none
 state pairBusy = false
 
-// CodeOS state (Git File Explorer + fs.watch + SSH + Terminal)
-state codeTab = "Files"
+// Embedded live WebView state
+state loadedApps: string[] = []
+state webMeta: json = {}
+
+// Local Tools state (Git File Explorer + fs.watch + SSH + Terminal + Local IMAPS + OptChat)
+state localTab = "Files"
 state fePath = "~"
 state feParent = ""
 state feIsGit = false
@@ -43,26 +51,15 @@ state termCmd = ""
 state termOut = "$ OS.app native loopback shell ready · pick local (Mac) or an SSH node\n"
 state termSecrets = ""
 
-// ChatOS state (Keychain OpenRouter key + zero-latency local Python/Bun/Shell)
+// Local Keychain IMAPS & OptChat state
 state orKey = ""
 state orKeySaved = false
-state chatModel = "anthropic/claude-sonnet-4.5"
-state chatPrompt = ""
-state chatMsgs: json[] = []
-state chatBusy = false
-state chatErr = ""
-state chatLocalCode = true
-
-// MailOS local IMAPS tester state (Keychain App Password)
 state imapHost = "imap.gmail.com"
 state imapPort = 993
 state imapEmail = ""
 state imapPass = ""
 state imapResult: json = none
 state imapErr = ""
-state dockBadge = ""
-
-// ClimbOS OptChat cost state
 state climbOptCfg: Oc3Config = oc3DefaultConfig()
 state orCatalog: json[] = []
 
@@ -70,22 +67,120 @@ state orCatalog: json[] = []
 state scrubCandidates: json[] = []
 state scrubArmed = 0
 
+// App catalog for live native embedded WKWebViews
+fn osWebApps(): json[] = [
+  {id: "mail", name: "MailOS", sub: "End-to-end encrypted email & Gmail sync", url: "https://mail.os.software", glyph: "mail", dot: "#2563eb"},
+  {id: "code", name: "CodeOS", sub: "Remote coding agents, Git repos & SSH", url: "https://code.os.software", glyph: "terminal", dot: "#0d9488"},
+  {id: "climb", name: "ClimbOS", sub: "Autonomous hill-climbing & benchmarks", url: "https://climb.os.software", glyph: "trending-up", dot: "#ea580c"},
+  {id: "chat", name: "ChatOS", sub: "Multi-model AI chat with local code tools", url: "https://chat.os.software", glyph: "message-square", dot: "#7c3aed"},
+  {id: "vault", name: "VaultOS", sub: "Zero-knowledge encrypted drive & notes", url: "https://vault.os.software", glyph: "lock", dot: "#475569"},
+  {id: "messenger", name: "MessengerOS", sub: "Encrypted real-time messaging", url: "https://messenger.os.software", glyph: "message-circle", dot: "#16a34a"},
+  {id: "id", name: "IdOS", sub: "Account, passkeys, OpenRouter & daemon status", url: "https://id.os.software", glyph: "user", dot: "#111111"}
+]
+
+fn findWebApp(id: string): json
+  for a in osWebApps()
+    if `${a.id}` == id return a
+  return none
+
+fn isWebApp(id: string): bool = findWebApp(id) != none
+
+fn activeTitle(id: string): string
+  let a = findWebApp(id)
+  if a != none return `${a.name}`
+  if id == "local" return "Local Tools & Terminal"
+  if id == "keys" return "Keys & Scrub Guard"
+  return "Overview & Daemon"
+
+fn activeMeta(): json = webMeta[activeApp] ?? none
+
+fn sidebarPx(): number = sidebarCollapsed ? 64 : 224
+
 // Liquid Glass material helpers (macOS NSVisualEffectView vibrancy)
-fn glassBar(): string = "linear-gradient(180deg, light-dark(rgba(255,255,255,0.72), rgba(20,22,28,0.62)), light-dark(rgba(255,255,255,0.48), rgba(14,16,22,0.48)))"
-fn glassSide(): string = "linear-gradient(160deg, light-dark(rgba(255,255,255,0.62), rgba(24,26,34,0.52)), light-dark(rgba(248,250,252,0.44), rgba(12,14,20,0.42)))"
-fn glassCard(): string = "linear-gradient(165deg, light-dark(rgba(255,255,255,0.82), rgba(255,255,255,0.08)), light-dark(rgba(255,255,255,0.56), rgba(255,255,255,0.03)))"
+fn glassBar(): string = "linear-gradient(180deg, light-dark(rgba(255,255,255,0.78), rgba(20,22,28,0.68)), light-dark(rgba(255,255,255,0.56), rgba(14,16,22,0.54)))"
+fn glassSide(): string = "linear-gradient(160deg, light-dark(rgba(255,255,255,0.66), rgba(24,26,34,0.56)), light-dark(rgba(248,250,252,0.48), rgba(12,14,20,0.46)))"
+fn glassCard(): string = "linear-gradient(165deg, light-dark(rgba(255,255,255,0.84), rgba(255,255,255,0.08)), light-dark(rgba(255,255,255,0.58), rgba(255,255,255,0.03)))"
+
+action syncWebViewFrame
+  if !app.desktop return
+  let a = findWebApp(activeApp)
+  if a == none
+    let _ = desktop.webView({hide: true}) else false
+    return
+  let _ = desktop.webView({id: activeApp, url: `${a.url}`, left: sidebarPx(), top: 46, right: 0, bottom: 0}) else false
+  if !loadedApps.includes(activeApp)
+    loadedApps = [...loadedApps, activeApp]
 
 action switchApp(target: string)
   activeApp = target
-  let titles: json = {overview: "OS — Overview & Daemon", code: "OS — CodeOS", chat: "OS — ChatOS", mail: "OS — MailOS", climb: "OS — ClimbOS", keys: "OS — Keys & Scrub Guard"}
+  let title = activeTitle(target)
   if app.desktop
-    desktop.setTitle(`${titles[target] ?? "OS"}`)
-  if target == "code" && feEntries.length == 0
+    desktop.setTitle(`OS — ${title}`)
+    syncWebViewFrame()
+  if target == "local" && feEntries.length == 0
     browseDir("~")
   if target == "keys" && scrubCandidates.length == 0
     refreshScrub()
-  if target == "climb" && orCatalog.length == 0
+  if target == "local" && localTab == "Cost" && orCatalog.length == 0
     loadOrCatalog()
+
+action toggleSidebar
+  sidebarCollapsed = !sidebarCollapsed
+  if app.desktop && isWebApp(activeApp)
+    syncWebViewFrame()
+
+action webBack
+  if app.desktop && isWebApp(activeApp)
+    let _ = desktop.webView({id: activeApp, back: true, left: sidebarPx(), top: 46, right: 0, bottom: 0}) else false
+
+action webForward
+  if app.desktop && isWebApp(activeApp)
+    let _ = desktop.webView({id: activeApp, forward: true, left: sidebarPx(), top: 46, right: 0, bottom: 0}) else false
+
+action webReload
+  if app.desktop && isWebApp(activeApp)
+    let _ = desktop.webView({id: activeApp, reload: true, left: sidebarPx(), top: 46, right: 0, bottom: 0}) else false
+
+action webCloseTab(id: string)
+  if app.desktop
+    let _ = desktop.webView({id, close: true}) else false
+  loadedApps = loadedApps.filter(x => x != id)
+  if activeApp == id
+    switchApp("overview")
+
+action popOutWindow
+  if !app.desktop return
+  let a = findWebApp(activeApp)
+  if a != none
+    let cur = activeMeta()
+    let u = `${cur?.url ?? ""}` != "" ? `${cur.url}` : `${a.url}`
+    let _ = desktop.openWindow({title: `${a.name}`, url: u, width: 1240, height: 820}) else false
+    statusLine = `Popped out ${a.name} into its own window`
+  else
+    let _ = desktop.openWindow({title: `OS — ${activeTitle(activeApp)}`, path: "/", width: 1120, height: 760}) else false
+
+action openCurrentInBrowser
+  let a = findWebApp(activeApp)
+  if a == none return
+  let cur = activeMeta()
+  let u = `${cur?.url ?? ""}` != "" ? `${cur.url}` : `${a.url}`
+  openWebUrl(u)
+
+action openWebUrl(url: string)
+  if app.desktop
+    desktop.openExternal(url)
+  else
+    screen.open(url)
+
+action onWebViewEvent(ev: json)
+  let id = `${ev?.id ?? ""}`
+  if id == "" return
+  let next: json = {...webMeta}
+  next[id] = ev
+  webMeta = next
+  if id == activeApp && `${ev?.title ?? ""}` != ""
+    if app.desktop
+      desktop.setTitle(`${ev.title} — OS`)
 
 action bootDesktop
   hostSt = osHostStatus() else none
@@ -95,19 +190,26 @@ action bootDesktop
     desktop.on("hotkey", ev => onHotkey(ev))
     desktop.on("drop", ev => onDrop(ev))
     desktop.on("deepLink", ev => onDeepLink(ev))
+    desktop.on("webView", ev => onWebViewEvent(ev))
     desktop.tray({
       title: "◎ OS",
       tooltip: "OS Suite & Local Daemon",
       items: [
+        {id: "mail", label: "MailOS"},
+        {id: "code", label: "CodeOS"},
+        {id: "climb", label: "ClimbOS"},
+        {id: "chat", label: "ChatOS"},
+        {id: "vault", label: "VaultOS"},
+        {id: "messenger", label: "MessengerOS"},
+        {id: "id", label: "IdOS"},
+        {separator: true},
         {id: "overview", label: "Overview & Daemon"},
-        {id: "code", label: "CodeOS (Files · Terminal · SSH)"},
-        {id: "chat", label: "ChatOS (Local Code AI)"},
-        {id: "mail", label: "MailOS (Local Gmail Sync)"},
-        {id: "climb", label: "ClimbOS (Studio)"},
+        {id: "local", label: "Local Files & Terminal"},
+        {id: "keys", label: "Keys & Scrub Guard"},
         {separator: true},
         {id: "pair", label: "Generate Pair Code"},
         {id: "open-folder", label: "Open Workspace Folder…"},
-        {id: "new-win", label: "Pop Out New Window"}
+        {id: "new-win", label: "Pop Out Current App"}
       ]
     })
     let _ = desktop.hotkey("quick-chat", "cmd+shift+space") else false
@@ -136,7 +238,7 @@ on fsChanged(ev: {kind: string, path: string})
 
 action onTray(ev: json)
   let id = `${ev?.id ?? ""}`
-  if id == "overview" || id == "code" || id == "chat" || id == "mail" || id == "climb" || id == "keys"
+  if isWebApp(id) || id == "overview" || id == "local" || id == "keys"
     switchApp(id)
   else if id == "pair"
     switchApp("overview")
@@ -154,28 +256,23 @@ action onHotkey(ev: json)
 action onDrop(ev: json)
   let paths: string[] = ev?.paths ?? []
   if paths.length > 0
-    switchApp("code")
+    localTab = "Files"
+    switchApp("local")
     browseDir(paths[0])
     statusLine = `Attached dropped Finder folder: ${paths[0]}`
 
 action onDeepLink(ev: json)
   let u = `${ev?.url ?? ""}`.toLowerCase()
-  if u.includes("code") switchApp("code")
-  else if u.includes("mail") switchApp("mail")
-  else if u.includes("chat") switchApp("chat")
+  if u.includes("mail") switchApp("mail")
+  else if u.includes("code") switchApp("code")
   else if u.includes("climb") switchApp("climb")
+  else if u.includes("chat") switchApp("chat")
+  else if u.includes("vault") switchApp("vault")
+  else if u.includes("messenger") switchApp("messenger")
+  else if u.includes("id") switchApp("id")
+  else if u.includes("local") || u.includes("terminal") switchApp("local")
   else if u.includes("key") || u.includes("scrub") switchApp("keys")
   else switchApp("overview")
-
-action popOutWindow
-  if app.desktop
-    let _ = desktop.openWindow({title: `OS — ${activeApp}`, path: "/", width: 1080, height: 740}) else false
-
-action openWebUrl(url: string)
-  if app.desktop
-    desktop.openExternal(url)
-  else
-    screen.open(url)
 
 action refreshHost
   hostSt = osHostStatus() else hostSt
@@ -199,7 +296,8 @@ action pickWorkspaceFolder
   if !app.desktop return
   let dir = desktop.openFolder({title: "Choose workspace folder"}) else none
   if dir != none && `${dir}` != ""
-    switchApp("code")
+    localTab = "Files"
+    switchApp("local")
     browseDir(`${dir}`)
 
 action browseDir(dir: string)
@@ -273,52 +371,6 @@ action testLocalImap
     desktop.setBadge(`${Number(res.inboxCount ?? 0)}`)
   statusLine = `Connected to ${imapHost} directly from OS.app (${Number(res.inboxCount ?? 0)} in Inbox)`
 
-action sendDesktopChat
-  let q = chatPrompt.trim()
-  if q == "" || chatBusy return
-  if orKey.trim() == ""
-    chatErr = "Save your OpenRouter API key in Keys & Scrub first (stored in macOS Keychain)."
-    return
-  chatErr = ""
-  chatBusy = true
-  chatPrompt = ""
-  chatMsgs = [...chatMsgs, {id: uid(), role: "user", text: q, tools: []}]
-  let wire: json[] = chatMsgs.map(m => ({role: `${m.role}`, content: `${m.text}`}))
-  if chatLocalCode
-    wire.unshift({role: "system", content: "You are ChatOS inside OS.app on macOS. You have direct local tools run_python, run_bun, and run_shell on this Mac (secrets scrubbed fail-closed)."})
-  let tools: json[] = chatLocalCode ? [
-    {type: "function", function: {name: "run_python", description: "Run Python 3 locally on this Mac", parameters: {type: "object", properties: {code: {type: "string"}}, required: ["code"]}}},
-    {type: "function", function: {name: "run_bun", description: "Run TypeScript/JS with Bun locally on this Mac", parameters: {type: "object", properties: {code: {type: "string"}}, required: ["code"]}}},
-    {type: "function", function: {name: "run_shell", description: "Run a shell command locally on this Mac", parameters: {type: "object", properties: {command: {type: "string"}}, required: ["command"]}}}
-  ] : []
-  let runs: json[] = []
-  let finalReply = ""
-  let round = 0
-  while round < 4
-    round += 1
-    let body: json = {model: chatModel, messages: wire}
-    if tools.length > 0 body.tools = tools
-    let r = net.send("POST", "https://openrouter.ai/api/v1/chat/completions", {headers: {authorization: `Bearer ${orKey.trim()}`, "x-openrouter-title": "OS.app"}, body, timeout: 60000}) else err => none
-    if r == none || !r.ok
-      chatErr = r == none ? "Could not reach OpenRouter." : `OpenRouter refused (${r.status}).`
-      break
-    let msg = (r.json?.choices ?? [])[0]?.message
-    finalReply = `${msg?.content ?? ""}`
-    let tcs: json[] = msg?.tool_calls ?? []
-    if tcs.length == 0 break
-    wire.push({role: "assistant", content: msg?.content ?? none, tool_calls: tcs})
-    for tc in tcs
-      let fnName = `${tc.function?.name ?? ""}`
-      let args: json = JSON.parse(`${tc.function?.arguments ?? "{}"}`) else {}
-      let rt = fnName == "run_python" ? "python" : (fnName == "run_bun" ? "bun" : "shell")
-      let code = fnName == "run_shell" ? `${args.command ?? ""}` : `${args.code ?? ""}`
-      let ex = osRunCommand("local", rt, code, fePath == "~" ? "" : fePath, false, []) else err => {ok: false, exitCode: -1, stdout: "", stderr: err.words}
-      runs.push({id: uid(), name: fnName, ok: ex.ok == true, exitCode: ex.exitCode, stdout: `${ex.stdout ?? ""}`, stderr: `${ex.stderr ?? ""}`})
-      wire.push({role: "tool", tool_call_id: `${tc.id ?? "tc"}`, content: JSON.stringify({ok: ex.ok, exitCode: ex.exitCode, stdout: ex.stdout, stderr: ex.stderr})})
-  chatBusy = false
-  if finalReply != "" || runs.length > 0
-    chatMsgs = [...chatMsgs, {id: uid(), role: "assistant", text: finalReply, tools: runs}]
-
 action loadOrCatalog
   let r: json = net.get("https://openrouter.ai/api/v1/models") else none
   if r != none
@@ -327,61 +379,126 @@ action loadOrCatalog
 task init
   bootDesktop()
 
-component NavBtn(id: string, label: string, glyph: string, dotColor: string)
+component NavBtn(id: string, label: string, glyph: string, dotColor: string, warm: bool)
   let on = activeApp == id
-  button type=button press={switchApp(id)} display=flex align-items=center gap=10 width=100% padding="9px 12px" border="1px solid" border-color=(on ? "line" : "transparent") border-radius=10 background=(on ? "card" : "transparent") color=(on ? "fg" : "dim") font=inherit font-size=13.5 font-weight=(on ? 600 : 500) cursor=pointer text-align=left
+  button type=button press={switchApp(id)} title=label display=flex align-items=center justify-content=(sidebarCollapsed ? "center" : "flex-start") gap=10 width=100% padding=(sidebarCollapsed ? "9px 0" : "8px 11px") border="1px solid" border-color=(on ? "line" : "transparent") border-radius=10 background=(on ? "card" : "transparent") color=(on ? "fg" : "dim") font=inherit font-size=13.5 font-weight=(on ? 600 : 500) cursor=pointer text-align=left
     hover background=card color=fg
     icon glyph size=15 color=(on ? "fg" : "dim")
-    text label flex=1
-    if dotColor != ""
-      view width=7 height=7 border-radius=50% background=dotColor
+    if !sidebarCollapsed
+      text label flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis
+      if warm
+        view width=6 height=6 border-radius=50% background=ok
+      else if dotColor != ""
+        view width=6 height=6 border-radius=50% background=dotColor opacity=0.65
 
 // ── Single-Window Liquid Glass Shell ──────────────────────────────────────────────────────
 
 column height=100dvh min-height=0 background="transparent" color=fg
   // Unified macOS Liquid Glass Titlebar (traffic-light inset = 84px on left; draggable via .mote-drag)
-  row class="mote-drag" flex-shrink=0 height=46 align-items=center gap=10 padding="0 14px 0 84px" background=glassBar() border-bottom="1px solid" border-color=line
+  row class="mote-drag" flex-shrink=0 height=46 align-items=center gap=8 padding="0 12px 0 84px" background=glassBar() border-bottom="1px solid" border-color=line
+    button type=button press=toggleSidebar title="Toggle sidebar" display=flex align-items=center justify-content=center width=28 height=28 border="1px solid" border-color=transparent border-radius=7 background=transparent color=dim cursor=pointer
+      hover background=card color=fg
+      icon "panel-left" size=15
     text "OS" font-weight=700 font-size=14 letter-spacing="-0.03em"
     text "·" color=dim
-    text (activeApp == "overview" ? "Overview & Daemon" : (activeApp == "code" ? "CodeOS" : (activeApp == "chat" ? "ChatOS" : (activeApp == "mail" ? "MailOS" : (activeApp == "climb" ? "ClimbOS" : "Keys & Scrub Guard"))))) font-size=13 font-weight=500 color=dim
-    view flex=1
-    text statusLine font-size=11.5 color=dim max-width=360 white-space=nowrap overflow=hidden text-overflow=ellipsis
-    if app.desktop
-      Button "Open Folder" press=pickWorkspaceFolder variant="ghost" size="xs"
+    text activeTitle(activeApp) font-size=13 font-weight=600 color=fg
+
+    if isWebApp(activeApp)
+      let cur = activeMeta()
+      row gap=4 align-items=center margin-left=8
+        button type=button press=webBack title="Back" disabled=(cur?.canGoBack != true) display=flex align-items=center justify-content=center width=26 height=26 border="1px solid" border-color=line border-radius=6 background=card color=fg cursor=pointer
+          icon "arrow-left" size=13
+        button type=button press=webForward title="Forward" disabled=(cur?.canGoForward != true) display=flex align-items=center justify-content=center width=26 height=26 border="1px solid" border-color=line border-radius=6 background=card color=fg cursor=pointer
+          icon "arrow-right" size=13
+        button type=button press=webReload title="Reload app" display=flex align-items=center justify-content=center width=26 height=26 border="1px solid" border-color=line border-radius=6 background=card color=fg cursor=pointer
+          icon "refresh-cw" size=13
+      text (cur?.loading == true ? "Loading…" : `${cur?.url ?? (findWebApp(activeApp)?.url ?? "")}`) font-size=11.5 font-family=mono() color=dim flex=1 white-space=nowrap overflow=hidden text-overflow=ellipsis margin-left=4
       Button "Pop Out" press=popOutWindow variant="outline" size="xs"
+      Button "Browser" press=openCurrentInBrowser variant="ghost" size="xs"
+      button type=button press={webCloseTab(activeApp)} title="Sleep / unload this app tab" display=flex align-items=center justify-content=center width=24 height=24 border=none border-radius=6 background=transparent color=dim cursor=pointer
+        hover background=card color=fg
+        icon "x" size=13
+    else
+      view flex=1
+      text statusLine font-size=11.5 color=dim max-width=360 white-space=nowrap overflow=hidden text-overflow=ellipsis
+      if app.desktop
+        Button "Open Folder" press=pickWorkspaceFolder variant="ghost" size="xs"
+        Button "Pop Out" press=popOutWindow variant="outline" size="xs"
 
   row flex=1 min-height=0
-    // Left Liquid Glass App Switcher Rail (switches in-place inside the same window!)
-    column width=224 flex-shrink=0 min-height=0 padding="12px 10px" gap=4 background=glassSide() border-right="1px solid" border-color=line
-      text "WORKSPACE" font-size=10.5 font-weight=600 color=dim letter-spacing="0.06em" padding="4px 10px"
-      NavBtn id="overview" label="Overview" glyph="layout-grid" dotColor=""
-      NavBtn id="code" label="CodeOS" glyph="terminal" dotColor="#0d9488"
-      NavBtn id="mail" label="MailOS" glyph="mail" dotColor="#2563eb"
-      NavBtn id="chat" label="ChatOS" glyph="message-square" dotColor="#7c3aed"
-      NavBtn id="climb" label="ClimbOS" glyph="trending-up" dotColor="#ea580c"
-      NavBtn id="keys" label="Keys & Scrub" glyph="shield" dotColor="#334155"
-      view flex=1
-      column gap=6 padding="10px 10px" border="1px solid" border-color=line border-radius=10 background=glassCard() font-size=11.5
-        row gap=6 align-items=center
-          if hostSt?.bgRunning == true
-            view width=7 height=7 border-radius=50% background=ok
-          else
-            view width=7 height=7 border-radius=50% background=dim
-          text (hostSt?.bgRunning == true ? "os-daemon online" : "Direct native host") font-weight=600
-        text `${hostSt?.host ?? "mac"} · ${Number(hostSt?.sshHostCount ?? 0)} SSH · ${scrubArmed} scrubbed` color=dim font-family=mono() font-size=10.5
+    // Left Liquid Glass App Switcher Rail (switches in-place inside ONE window!)
+    column width=sidebarPx() flex-shrink=0 min-height=0 padding=(sidebarCollapsed ? "12px 8px" : "12px 10px") gap=4 background=glassSide() border-right="1px solid" border-color=line overflow-y=auto
+      if !sidebarCollapsed
+        text "APPS" font-size=10.5 font-weight=600 color=dim letter-spacing="0.06em" padding="4px 10px"
+      for a in osWebApps() key=a.id
+        NavBtn id=`${a.id}` label=`${a.name}` glyph=`${a.glyph}` dotColor=`${a.dot}` warm=loadedApps.includes(`${a.id}`)
 
-    // Main Content Pane (in-place switching — zero new windows spun up)
-    column flex=1 min-width=0 min-height=0 overflow-y=auto padding="20px 24px" gap=18 background="light-dark(rgba(255,255,255,0.74), rgba(10,12,16,0.78))"
-      if activeApp == "overview"
-        column gap=18 max-width=860
+      view height=1 background=line margin="8px 4px"
+
+      if !sidebarCollapsed
+        text "THIS MAC" font-size=10.5 font-weight=600 color=dim letter-spacing="0.06em" padding="4px 10px"
+      NavBtn id="overview" label="Overview" glyph="layout-grid" dotColor="" warm=false
+      NavBtn id="local" label="Local Tools" glyph="laptop" dotColor="" warm=false
+      NavBtn id="keys" label="Keys & Scrub" glyph="shield" dotColor="" warm=false
+
+      view flex=1
+      if !sidebarCollapsed
+        column gap=5 padding="10px 10px" border="1px solid" border-color=line border-radius=10 background=glassCard() font-size=11.5
+          row gap=6 align-items=center
+            if hostSt?.bgRunning == true
+              view width=7 height=7 border-radius=50% background=ok
+            else
+              view width=7 height=7 border-radius=50% background=dim
+            text (hostSt?.bgRunning == true ? "os-daemon online" : "Direct native host") font-weight=600
+          text `${hostSt?.host ?? "mac"} · ${Number(hostSt?.sshHostCount ?? 0)} SSH · ${scrubArmed} scrubbed` color=dim font-family=mono() font-size=10.5
+
+    // Main Content Pane
+    // When a live web app is selected on macOS desktop, the native child WKWebView sits
+    // directly over this pane (inset by left=sidebarPx(), top=46) with full first-party
+    // cookies, WebSockets, and IdOS approval sheets.
+    column flex=1 min-width=0 min-height=0 overflow-y=auto padding="22px 26px" gap=18 background="light-dark(rgba(255,255,255,0.74), rgba(10,12,16,0.78))"
+      if isWebApp(activeApp)
+        let a = findWebApp(activeApp)
+        column flex=1 align-items=center justify-content=center gap=12
+          icon `${a?.glyph ?? "globe"}` size=28 color=dim
+          text (app.desktop ? `Loading ${a?.name ?? "App"}…` : `${a?.name ?? "App"} runs natively inside OS.app`) font-size=16 font-weight=600
+          text `${a?.url ?? ""}` font-family=mono() font-size=12 color=dim
+          if !app.desktop
+            Button "Open in Browser" press={openWebUrl(`${a?.url ?? ""}`)} size="sm"
+
+      else if activeApp == "overview"
+        column gap=20 max-width=920
           row align-items=center justify-content=space-between flex-wrap=wrap gap=10
             column gap=2
               text "OS Desktop" font-size=22 font-weight=700 letter-spacing="-0.025em"
-              text "One Liquid Glass window for CodeOS, MailOS, ChatOS, ClimbOS, and your native local daemon host." font-size=13.5 color=dim
+              text "Launch any OS app live inside this single window — tabs stay warm when you switch, and IdOS approvals open natively." font-size=13.5 color=dim
             row gap=8
               Button "Refresh" press=refreshHost variant="outline" size="sm"
               Button (pairBusy ? "Publishing…" : "Generate Pair Code") press=makePairCode size="sm" disabled=pairBusy
 
+          // App Launcher Grid (opens live inside this window; Pop Out button opens separate window)
+          column gap=10
+            text "OPEN AN APP" font-size=11 font-weight=600 color=dim letter-spacing="0.06em"
+            row gap=10 flex-wrap=wrap
+              for a in osWebApps() key=a.id
+                let warm = loadedApps.includes(`${a.id}`)
+                column width=210 gap=8 padding="14px 15px" border="1px solid" border-color=line border-radius=12 background=glassCard()
+                  hover border-color=fg
+                  column gap=6 cursor=pointer press={switchApp(`${a.id}`)}
+                    row align-items=center justify-content=space-between
+                      row gap=8 align-items=center
+                        view width=26 height=26 border-radius=7 background=`${a.dot}` display=flex align-items=center justify-content=center
+                          icon `${a.glyph}` size=14 color="#ffffff"
+                        text `${a.name}` font-size=14.5 font-weight=600
+                      if warm
+                        Badge "Open" variant="secondary"
+                    text `${a.sub}` font-size=12 color=dim line-height=1.4
+                  row gap=6 margin-top=2
+                    Button (warm ? "Switch to" : "Open") press={switchApp(`${a.id}`)} size="xs" variant=(warm ? "secondary" : "outline")
+                    if app.desktop
+                      Button "New Window" press={desktop.openWindow({title: `${a.name}`, url: `${a.url}`, width: 1240, height: 820}) else false} size="xs" variant="ghost"
+
+          // Local Machine & Daemon Cards
           row gap=12 flex-wrap=wrap
             column flex=1 min-width=220 gap=4 padding="14px 16px" border="1px solid" border-color=line border-radius=12 background=glassCard()
               text "THIS MACHINE" font-size=11 font-weight=600 color=dim letter-spacing="0.05em"
@@ -408,30 +525,21 @@ column height=100dvh min-height=0 background="transparent" color=fg
                 for r in (pairInfo.relays ?? []) key=r.url
                   Badge `${r.url} (${r.status})` variant="outline"
 
-          column gap=8
-            text "Web Apps (Cloudflare Containers)" font-size=13 font-weight=600 color=dim
-            row gap=8 flex-wrap=wrap
-              Button "MailOS Web" press={openWebUrl("https://mail.os.software")} variant="outline" size="sm"
-              Button "CodeOS Web" press={openWebUrl("https://code.os.software")} variant="outline" size="sm"
-              Button "ClimbOS Web" press={openWebUrl("https://climb.os.software")} variant="outline" size="sm"
-              Button "ChatOS Web" press={openWebUrl("https://chat.os.software")} variant="outline" size="sm"
-              Button "IdOS Account" press={openWebUrl("https://id.os.software")} variant="outline" size="sm"
-              Button "VaultOS" press={openWebUrl("https://vault.os.software")} variant="outline" size="sm"
-
-      else if activeApp == "code"
+      else if activeApp == "local"
         column gap=14 flex=1 min-height=0
           row align-items=center justify-content=space-between flex-wrap=wrap gap=8
             row gap=8 align-items=center
-              text "CodeOS" font-size=18 font-weight=700
+              text "Local Tools" font-size=18 font-weight=700
               if feIsGit
                 Badge `git · ${feBranch}${feDirty > 0 ? ` · ${feDirty} dirty` : ""}` variant="secondary"
               if feLastWatch != ""
                 text `watch: ${feLastWatch}` font-size=11.5 color=dim font-family=mono()
             row gap=6
-              Tabs value=codeTab options=["Files", "Terminal", "SSH"]
+              Tabs value=localTab options=["Files", "Terminal", "SSH", "IMAP", "Cost"]
               if app.desktop
                 Button "Choose Folder…" press=pickWorkspaceFolder variant="outline" size="xs"
-          if codeTab == "Files"
+
+          if localTab == "Files"
             row gap=14 flex=1 min-height=480
               column width=300 flex-shrink=0 gap=8 border="1px solid" border-color=line border-radius=10 padding=10 background=card
                 row gap=6 align-items=center
@@ -458,7 +566,8 @@ column height=100dvh min-height=0 background="transparent" color=fg
                   if app.desktop && filePreviewPath != ""
                     Button "Reveal in Finder" press={desktop.reveal(filePreviewPath)} variant="ghost" size="xs"
                 editor value=filePreviewText lang="ts" lines=true height=460
-          else if codeTab == "Terminal"
+
+          else if localTab == "Terminal"
             column gap=10 flex=1 min-height=0
               row gap=8 align-items=center flex-wrap=wrap
                 select value=termNode height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=card color=fg font=inherit font-size=12.5
@@ -483,7 +592,8 @@ column height=100dvh min-height=0 background="transparent" color=fg
               if pending(runTermCmd) && progress(runTermCmd) != none
                 text `${progress(runTermCmd)?.stage ?? ""}` font-size=12 color=dim
               terminal output=termOut height=440
-          else
+
+          else if localTab == "SSH"
             column gap=10
               row align-items=center justify-content=space-between
                 text `SSH Machines (${sshHosts.length} from ~/.ssh/config)` font-size=15 font-weight=600
@@ -503,78 +613,41 @@ column height=100dvh min-height=0 background="transparent" color=fg
                       text `${p.alias}` font-family=mono() font-weight=600 font-size=13.5
                       Badge (up ? `${p.liaison} · ${Number(p.latencyMs ?? 0)}ms` : "offline") variant=(up ? "secondary" : "outline")
                     text (up ? `${p.os}${p.gpu != "" ? ` · GPU: ${p.gpu}` : ""}` : `${p.error ?? "Unreachable"}`) font-size=12 color=dim font-family=mono()
-                  Button "Terminal" press={termNode = `${p.alias}`; codeTab = "Terminal"} variant="outline" size="xs"
+                  Button "Terminal" press={termNode = `${p.alias}`; localTab = "Terminal"} variant="outline" size="xs"
 
-      else if activeApp == "chat"
-        column gap=12 flex=1 min-height=0 max-width=820
-          row align-items=center justify-content=space-between flex-wrap=wrap gap=8
-            column gap=2
-              text "ChatOS (Local Native Tools)" font-size=18 font-weight=700
-              text "Direct OpenRouter + zero-latency local Python, Bun & Shell execution with fail-closed secret scrubbing." font-size=12.5 color=dim
-            row gap=8 align-items=center
-              Checkbox "Local code tools" checked=chatLocalCode
-              view width=220
-                OsField value=chatModel placeholder="anthropic/claude-sonnet-4.5" code=true
-          if chatErr != ""
-            text chatErr font-size=12.5 color=danger
-          column flex=1 min-height=360 overflow-y=auto gap=12 padding="12px 14px" border="1px solid" border-color=line border-radius=12 background=card
-            if chatMsgs.length == 0
-              text "Ask anything — models can call run_python, run_bun, or run_shell directly on your Mac with zero relay latency." font-size=13 color=dim
-            for m in chatMsgs key=m.id
-              column gap=6 padding="10px 12px" border-radius=10 background=(m.role == "user" ? "bg" : "transparent") border="1px solid" border-color=line
-                text (m.role == "user" ? "You" : chatModel) font-size=11.5 font-weight=600 color=dim
-                for r in (m.tools ?? []) key=r.id
-                  column gap=4 padding="8px 10px" border-radius=8 background=bg border="1px solid" border-color=line font-family=mono() font-size=11.5
-                    text `${r.name} · exit ${Number(r.exitCode ?? 0)}` color=(r.ok == true ? "ok" : "danger")
-                    if `${r.stdout ?? ""}` != ""
-                      text `${r.stdout}` white-space=pre-wrap
-                    if `${r.stderr ?? ""}` != ""
-                      text `${r.stderr}` color=danger white-space=pre-wrap
-                text `${m.text}` font-size=13.5 line-height=1.55 white-space=pre-wrap
-          row gap=8 align-items=center
-            view flex=1
-              OsField value=chatPrompt placeholder="Ask ChatOS (⌘⇧Space anywhere on macOS focuses here)…"
-            Button (chatBusy ? "Thinking…" : "Send") press=sendDesktopChat size="sm" disabled=(chatBusy || chatPrompt.trim() == "")
+          else if localTab == "IMAP"
+            column gap=10 max-width=740 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
+              text "Direct Local Mac IMAPS / Dock Unread Badge" font-size=15 font-weight=600
+              text "Tests direct TLS IMAP straight from this Mac using credentials stored in macOS Keychain." font-size=12.5 color=dim
+              row gap=10 flex-wrap=wrap
+                column flex=1 min-width=200 gap=4
+                  text "Gmail / IMAP Email" font-size=12 font-weight=500
+                  OsField value=imapEmail placeholder="you@gmail.com"
+                column flex=1 min-width=200 gap=4
+                  text "App Password (macOS Keychain)" font-size=12 font-weight=500
+                  OsField value=imapPass type="password" placeholder="xxxx xxxx xxxx xxxx" code=true
+              row gap=10 flex-wrap=wrap
+                column flex=1 min-width=160 gap=4
+                  text "IMAP Host" font-size=12 color=dim
+                  OsField value=imapHost placeholder="imap.gmail.com" code=true
+                column width=100 gap=4
+                  text "Port" font-size=12 color=dim
+                  input value=`${imapPort}` change={imapPort = Number(it) || 993} height=36 padding="0 10px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit
+              row gap=8 flex-wrap=wrap
+                Button "Save in Keychain" press=saveKeychainGmail variant="outline" size="sm"
+                Button (pending(testLocalImap) ? `${progress(testLocalImap)?.stage ?? "Testing…"}` : "Test IMAPS & Update Dock Badge") press=testLocalImap size="sm" disabled=pending(testLocalImap)
+              if imapErr != ""
+                text imapErr font-size=12.5 color=danger
+              if imapResult != none
+                column gap=6 padding="10px 12px" border="1px solid" border-color=ok border-radius=8 background=bg
+                  text `Connected directly from Mac · ${Number(imapResult.inboxCount ?? 0)} in Inbox · ${Number(imapResult.allMailCount ?? 0)} in All Mail · ${(imapResult.folders ?? []).length} folders/labels` font-size=13 color=ok font-weight=600
 
-      else if activeApp == "mail"
-        column gap=14 max-width=760
-          row align-items=center justify-content=space-between
-            column gap=2
-              text "MailOS (Local Mac IMAPS/SMTPS)" font-size=18 font-weight=700
-              text "Gmail App Passwords stay in your macOS Keychain and connect directly over TLS from OS.app." font-size=13 color=dim
-            Button "Open MailOS Web" press={openWebUrl("https://mail.os.software/accounts")} variant="outline" size="sm"
-          column gap=10 padding="16px 18px" border="1px solid" border-color=line border-radius=12 background=card
-            row gap=10 flex-wrap=wrap
-              column flex=1 min-width=200 gap=4
-                text "Gmail / IMAP Email" font-size=12 font-weight=500
-                OsField value=imapEmail placeholder="you@gmail.com"
-              column flex=1 min-width=200 gap=4
-                text "App Password (stored in macOS Keychain)" font-size=12 font-weight=500
-                OsField value=imapPass type="password" placeholder="xxxx xxxx xxxx xxxx" code=true
-            row gap=10 flex-wrap=wrap
-              column flex=1 min-width=160 gap=4
-                text "IMAP Host" font-size=12 color=dim
-                OsField value=imapHost placeholder="imap.gmail.com" code=true
-              column width=100 gap=4
-                text "Port" font-size=12 color=dim
-                input value=`${imapPort}` change={imapPort = Number(it) || 993} height=36 padding="0 10px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit
-            row gap=8 flex-wrap=wrap
-              Button "Save in Keychain" press=saveKeychainGmail variant="outline" size="sm"
-              Button (pending(testLocalImap) ? `${progress(testLocalImap)?.stage ?? "Testing…"}` : "Test Local IMAPS & Update Dock Badge") press=testLocalImap size="sm" disabled=pending(testLocalImap)
-            if imapErr != ""
-              text imapErr font-size=12.5 color=danger
-            if imapResult != none
-              column gap=6 padding="10px 12px" border="1px solid" border-color=ok border-radius=8 background=bg
-                text `Connected directly from Mac · ${Number(imapResult.inboxCount ?? 0)} in Inbox · ${Number(imapResult.allMailCount ?? 0)} in All Mail · ${(imapResult.folders ?? []).length} folders/labels` font-size=13 color=ok font-weight=600
-
-      else if activeApp == "climb"
-        column gap=14 max-width=820
-          row align-items=center justify-content=space-between
-            column gap=2
-              text "ClimbOS Studio" font-size=18 font-weight=700
-              text "OptChat v3 prefix-cache cost modeling & autonomous hill-climbing control." font-size=13 color=dim
-            Button "Open ClimbOS Web" press={openWebUrl("https://climb.os.software")} variant="outline" size="sm"
-          OptChatCostPanel cfg=climbOptCfg catalog=orCatalog change={climbOptCfg = it} pickRole={switchApp("climb")}
+          else
+            column gap=12 max-width=820
+              row align-items=center justify-content=space-between
+                text "OptChat v3 Prefix-Cache Cost Model" font-size=15 font-weight=600
+                Button "Load OpenRouter Pricing" press=loadOrCatalog variant="outline" size="xs"
+              OptChatCostPanel cfg=climbOptCfg catalog=orCatalog change={climbOptCfg = it} pickRole={switchApp("climb")}
 
       else
         column gap=14 max-width=820
