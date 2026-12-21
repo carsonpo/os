@@ -69,7 +69,8 @@ jobs:
           MOTE: ${{ github.workspace }}/mote/compiler/target/release/mote
         run: |
           "$MOTE" build daemon/mote/daemon.mote --lib --out daemon/dist
-          bun -e 'import * as dm from "./daemon/dist/lib.js"; const r = await dm.dmDispatchRpc("/tmp", {}, {id: "ci", t: "capabilities"}); if (!r.ok || r.data?.engine !== "mote") process.exit(1); console.log("[ci mote-daemon --lib ok]");'
+          bun -e 'import * as dm from "./daemon/dist/lib.js"; const r = await dm.dmDispatchRpc({}, "/tmp/.os-daemon-ci", "/tmp", {}, {id: "ci", t: "capabilities"}); if (!r.ok || r.data?.engine !== "mote" || !r.data?.capabilities?.includes("climb.engine")) process.exit(1); console.log("[ci mote-daemon --lib ok]");'
+          bun test daemon/mote/climb.test.mjs
 
       - name: Run os-daemon unit tests
         working-directory: os/daemon
