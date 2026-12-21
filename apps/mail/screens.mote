@@ -204,7 +204,7 @@ component Folders
 
   view flex=1
   column gap=6 padding="6px 8px 2px"
-    if mailDevice == none
+    if mailDevice == none && !mailDeviceLocal
       Button "Trust this device" press=trustMail variant="outline" size="xs" width=100%
     if !notifyOn && notify.allowed() != "denied"
       Button "Enable notifications" press=turnOnNotifications variant="ghost" size="xs" width=100%

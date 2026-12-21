@@ -27,7 +27,7 @@ fn keepLimit(): number
   return set == none ? keepDefault() : Number(set)
 
 // The apps whose sessions may be kept, for "never" to clear them all.
-fn keepApps(): string[] = ["id", "mail", "vault", "chat", "code", "messenger", "docs", "photos"]
+fn keepApps(): string[] = ["id", "mail", "vault", "chat", "code", "climb", "messenger", "docs", "photos"]
 
 action keepSetLimit(ms: number)
   db.set("kept-limit", ms)?
