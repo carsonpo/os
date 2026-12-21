@@ -47,29 +47,17 @@ component OptChatCostPanel(cfg: Oc3Config, catalog: json[], change: (next: Oc3Co
         row justify-content=space-between font-size=12
           text "OptChat View" color=dim
           text `${viewKb} KB (~${Math.round(est.viewTokens / 1000)}k tok)` font-weight=500
-        select value=`${viewKb}` change={change({...cfg, viewSoftBytes: Number(it) * 1024, viewHardBytes: Math.round(Number(it) * 1.35) * 1024})} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12.5
-          option "48 KB (~20k tok · Lean)" value="48"
-          option "96 KB (~40k tok · Standard)" value="96"
-          option "128 KB (~55k tok · Deep)" value="128"
-          option "192 KB (~82k tok · Max)" value="192"
+        OsSelect value=`${viewKb}` size="sm" width="100%" items=[{value: "48", label: "48 KB (~20k tok · Lean)"}, {value: "96", label: "96 KB (~40k tok · Standard)"}, {value: "128", label: "128 KB (~55k tok · Deep)"}, {value: "192", label: "192 KB (~82k tok · Max)"}] change={change({...cfg, viewSoftBytes: Number(it) * 1024, viewHardBytes: Math.round(Number(it) * 1.35) * 1024})}
       column gap=4 flex=1 min-width=140
         row justify-content=space-between font-size=12
           text "Fold Trigger" color=dim
           text `${workK}k working tok` font-weight=500
-        select value=`${workK}` change={change({...cfg, workingTailTokens: Number(it) * 1000})} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12.5
-          option "24k tokens (Tight)" value="24"
-          option "48k tokens (Balanced)" value="48"
-          option "64k tokens (Long turns)" value="64"
-          option "96k tokens (Deep)" value="96"
+        OsSelect value=`${workK}` size="sm" width="100%" items=[{value: "24", label: "24k tokens (Tight)"}, {value: "48", label: "48k tokens (Balanced)"}, {value: "64", label: "64k tokens (Long turns)"}, {value: "96", label: "96k tokens (Deep)"}] change={change({...cfg, workingTailTokens: Number(it) * 1000})}
       column gap=4 min-width=120
         row justify-content=space-between font-size=12
           text "Carry Window" color=dim
           text `${cfg.carryExchanges} steps` font-weight=500
-        select value=`${cfg.carryExchanges}` change={change({...cfg, carryExchanges: Number(it)})} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12.5
-          option "0 (Fresh fold)" value="0"
-          option "1 exchange" value="1"
-          option "2 exchanges (Rec.)" value="2"
-          option "3 exchanges" value="3"
+        OsSelect value=`${cfg.carryExchanges}` size="sm" width="100%" items=[{value: "0", label: "0 (Fresh fold)"}, {value: "1", label: "1 exchange"}, {value: "2", label: "2 exchanges (Rec.)"}, {value: "3", label: "3 exchanges"}] change={change({...cfg, carryExchanges: Number(it)})}
     // Cost breakdown strip
     row gap=10 flex-wrap=wrap padding="8px 10px" border-top="1px solid" border-color=line font-size=12 color=dim
       text `Cached step: ${orUsd(est.mainStep)}`

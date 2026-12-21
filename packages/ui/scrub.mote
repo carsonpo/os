@@ -277,7 +277,7 @@ component ScrubGuardModal
       else
         column gap=10 flex=1 min-height=180 max-height=340 overflow-y=auto
           text "Test your armed E2EE redactor on your daemon before starting a session. Paste sample text (logs, curl headers, stack traces) to verify every secret turns into «redacted:NAME»." font-size=12.5 color=dim line-height=1.5
-          textarea value=scrubTestInput rows=4 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font-family=mono() font-size=12 placeholder="Paste sample log or command containing a secret or pattern (e.g. sk-or-v1-...)…"
+          textarea value=scrubTestInput rows=4 autocorrect="off" spellcheck=false width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font-family=mono() font-size=12 placeholder="Paste sample log or command containing a secret or pattern (e.g. sk-or-v1-...)…"
           row justify-content=flex-end
             Button (scrubTesting ? "Testing…" : "Test E2EE Scrub on Daemon") press=runScrubLiveTest size="sm" disabled=(scrubTesting || scrubTestInput.trim() == "")
           if scrubTestOutput != ""

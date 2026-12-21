@@ -519,20 +519,12 @@ component RulesPage
               Button "Save guidelines" press=revSaveGuidelines variant="outline" size="xs"
             textarea value=revInstructions rows=4 placeholder="Describe how your mail should be triaged…" padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font=inherit font-size=13 line-height=1.5 resize=vertical outline=none
             row gap=10 align-items=center flex-wrap=wrap
-              row gap=4 align-items=center
+              row gap=6 align-items=center
                 text "Scope:" font-size=12.5 color=dim
-                select value=revScope height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
-                  option `Inbox (${inFolder(folded, "inbox").length})` value="inbox"
-                  option "Imported Gmail / IMAP" value="gmail"
-                  option "Unread mail" value="unread"
-                  option "All non-trash mail" value="all"
-              row gap=4 align-items=center
+                OsSelect value=revScope size="sm" items=[{value: "inbox", label: `Inbox (${inFolder(folded, "inbox").length})`}, {value: "gmail", label: "Imported Gmail / IMAP"}, {value: "unread", label: "Unread mail"}, {value: "all", label: "All non-trash mail"}] change={revScope = it}
+              row gap=6 align-items=center
                 text "Batch:" font-size=12.5 color=dim
-                select value=`${revLimit}` change={revLimit = Number(it)} height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
-                  option "25 messages" value="25"
-                  option "50 messages" value="50"
-                  option "100 messages" value="100"
-                  option `All (${cands.length})` value="0"
+                OsSelect value=`${revLimit}` size="sm" items=[{value: "25", label: "25 messages"}, {value: "50", label: "50 messages"}, {value: "100", label: "100 messages"}, {value: "0", label: `All (${cands.length})`}] change={revLimit = Number(it)}
               view flex=1
               if revRunning
                 Button "Stop" press={revStop = true} variant="outline" size="sm"
@@ -630,12 +622,8 @@ component RulesPage
                 summary "Add conditions or actions by hand" font-size=13 cursor=pointer color=dim
                 column gap=8 margin-top=10
                   row gap=6 flex-wrap=wrap align-items=center
-                    select value=hField font=inherit font-size=13 height=32
-                      for f in ruleFields().filter(f => f != "label" || ruleLabels().length > 0) key=f
-                        option f value=f
-                    select value=hMatch font=inherit font-size=13 height=32
-                      for m in matchesOf(hField) key=m
-                        option m value=m
+                    OsSelect value=hField size="sm" items=ruleFields().filter(f => f != "label" || ruleLabels().length > 0).map(f => ({value: f, label: f})) change={hField = it}
+                    OsSelect value=hMatch size="sm" items=matchesOf(hField).map(m => ({value: m, label: m})) change={hMatch = it}
                     if hField == "header"
                       view width=130
                         OsField value=hHeader placeholder="Header"
@@ -646,9 +634,7 @@ component RulesPage
                     Button "Or" press={addTest(true, false)} variant="outline" size="xs" disabled=(d.when.length == 0)
                     Button "And not" press={addTest(false, true)} variant="outline" size="xs"
                   row gap=6 flex-wrap=wrap align-items=center
-                    select value=hAction font=inherit font-size=13 height=32
-                      for a in ruleActions() key=a
-                        option a value=a
+                    OsSelect value=hAction size="sm" items=ruleActions().map(a => ({value: a, label: a})) change={hAction = it}
                     if hAction == "move" || hAction == "label"
                       view flex=1 min-width=140
                         OsField value=hActionValue placeholder=(hAction == "move" ? "Folder" : "Label")

@@ -178,7 +178,7 @@ component SignUp
         Head title="Choose your address" sub="You'll sign in with it, and people will reach you at it."
         column gap=8
           row align-items=center height=38 border="1px solid" border-color=line border-radius=7 padding="0 11px"
-            input value=suName aria-label="Name" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" spellcheck=false
+            input value=suName aria-label="Name" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" autocorrect="off" spellcheck=false
             text "@os.email" color=dim font-size=14
           if suName.trim().length < 3
             Note "At least 3 characters" glyph="info"

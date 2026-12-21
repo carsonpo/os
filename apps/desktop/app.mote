@@ -579,14 +579,8 @@ column height=100dvh min-height=0 background="transparent" color=fg
           else if localTab == "Terminal"
             column gap=10 flex=1 min-height=0
               row gap=8 align-items=center flex-wrap=wrap
-                select value=termNode height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=card color=fg font=inherit font-size=12.5
-                  option "local (this Mac)" value="local"
-                  for h in sshHosts key=h.alias
-                    option `${h.alias}` value=`${h.alias}`
-                select value=termRuntime height=32 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=card color=fg font=inherit font-size=12.5
-                  option "shell" value="shell"
-                  option "python" value="python"
-                  option "bun" value="bun"
+                OsSelect value=termNode size="sm" items=[{value: "local", label: "local (this Mac)"}, ...sshHosts.map(h => ({value: `${h.alias}`, label: `${h.alias}`}))] change={termNode = it}
+                OsSelect value=termRuntime size="sm" items=[{value: "shell", label: "shell"}, {value: "python", label: "python"}, {value: "bun", label: "bun"}] change={termRuntime = it}
                 if termNode != "local"
                   Checkbox "rsync workspace" checked=termSync
                 view width=200

@@ -237,9 +237,7 @@ component AccountView
               Button "Untrust" press=forgetDevice variant="ghost" size="sm"
           SetRow glyph="clock"
             Two title="Stay unlocked" sub="How long a reload keeps you in without a passkey"
-            select value=`${keptLimitShown}` change={setKeptLimit(Number(it))} font=inherit font-size=13 height=32 id="kept-limit"
-              for c in keptChoices() key=c.ms
-                option c.words value=`${c.ms}`
+            OsSelect value=`${keptLimitShown}` size="sm" fieldId="kept-limit" items=keptChoices().map(c => ({value: `${c.ms}`, label: `${c.words}`})) change={setKeptLimit(Number(it))}
         Section title="Password and phrase" note="Nobody can reset these for you. Changing them needs one passkey."
           column gap=10 padding="12px 0"
             OsField value=newPassword type="password" placeholder="New password"

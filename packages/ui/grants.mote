@@ -168,23 +168,14 @@ component GrantsNodesModal
             text "Pre-grant a secret to a node (optional)" font-size=13 font-weight=600
             text "Values stay in daemon RAM, are injected only into explicitly tagged commands on that node, and stay armed in Scrub Guard." font-size=12 color=dim
             row gap=8 flex-wrap=wrap align-items=center
-              select value=gnPreNode height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
-                option "local (this Mac)" value="local"
-                for h in gnHosts key=h.alias
-                  option `${h.alias}${h.hostName != none ? ` (${h.hostName})` : ""}` value=`${h.alias}`
+              OsSelect value=gnPreNode size="md" items=[{value: "local", label: "local (this Mac)"}, ...gnHosts.map(h => ({value: `${h.alias}`, label: `${h.alias}${h.hostName != none ? ` (${h.hostName})` : ""}`}))] change={gnPreNode = it}
               if gnGrantable.length > 0
-                select value=gnPreName height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5 flex=1 min-width=160
-                  option "Choose env var…" value=""
-                  for nm in gnGrantable key=nm
-                    option nm value=nm
+                view flex=1 min-width=180
+                  Combobox value=gnPreName options=gnGrantable placeholder="Choose env var…" searchPlaceholder="Filter env vars…" showClear=true
               else
                 view flex=1 min-width=160
                   OsField value=gnPreName placeholder="Env var (e.g. HF_TOKEN)" code=true
-              select value=`${gnPreTtl}` change={gnPreTtl = Number(it) || 12} height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
-                option "1h" value="1"
-                option "4h" value="4"
-                option "12h" value="12"
-                option "24h" value="24"
+              OsSelect value=`${gnPreTtl}` size="md" items=[{value: "1", label: "1h"}, {value: "4", label: "4h"}, {value: "12", label: "12h"}, {value: "24", label: "24h"}] change={gnPreTtl = Number(it) || 12}
               Button "Grant" press=preGrantSecret size="sm" disabled=(dName == "" || gnPreName.trim() == "")
 
       else

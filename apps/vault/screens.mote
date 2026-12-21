@@ -232,11 +232,11 @@ component ItemEditor
           input value=editing.name height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
         if editing?.type == "login"
           Labeled label="Website"
-            input value=editing.url height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
+            input value=editing.url autocorrect="off" spellcheck=false height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
           Labeled label="Username"
-            input value=editing.username height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
+            input value=editing.username autocorrect="off" spellcheck=false height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none
           Labeled label="Password"
-            input value=editing.password type="password" height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=14 outline=none
+            input value=editing.password type="password" autocorrect="off" spellcheck=false height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=14 outline=none
           Labeled label="Notes"
             textarea value=editing.notes rows=3 padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none resize=vertical
         if editing?.type == "totp"
@@ -245,13 +245,13 @@ component ItemEditor
               icon "scan-line" size=15
             text (failure(scanQr) ?? "") color=danger font-size=12.5
           Labeled label="Secret" hint="The setup key, or the otpauth:// address. On a phone, Scan opens the camera; on a computer, pick a screenshot of the code."
-            input value=editing.otpauth height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=13.5 outline=none
+            input value=editing.otpauth autocorrect="off" spellcheck=false height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=13.5 outline=none
         if editing?.type == "note"
           Labeled label="Note"
             textarea value=editing.body rows=6 padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font=inherit font-size=14 outline=none resize=vertical
         if editing?.type == "env"
           Labeled label="Variables" hint="One per line: NAME=value"
-            textarea value=envText rows=6 input={editing.vars = envParse(it)} padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=13 outline=none resize=vertical
+            textarea value=envText rows=6 input={editing.vars = envParse(it)} autocorrect="off" spellcheck=false padding="8px 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-family=mono() font-size=13 outline=none resize=vertical
         text (failure(saveItem) ?? "") color=danger font-size=13
         row gap=8 justify-content=flex-end
           Button "Cancel" press={editing = none} variant="ghost"

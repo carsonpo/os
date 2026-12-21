@@ -28,6 +28,12 @@ state wsFolders: json[] = [{alias: "os", path: "/Users/studio/os", host: "local"
 state addAlias = ""
 state addPath = ""
 state addRole = "companion"
+state wsSuggestDir = ""
+state wsSuggestParent = ""
+state wsSuggestEntries: json[] = []
+state wsSuggestLoading = false
+state wsSuggestErr = ""
+state wsSuggestLastBase = ""
 
 state newThreadOpen = false
 state ntWsId = ""
@@ -107,9 +113,93 @@ action addDraftFolder
   let p = addPath.trim()
   if p == "" return
   let al = addAlias.trim() == "" ? (p.split("/").filter(x => x != "").slice(-1)[0] ?? "folder") : addAlias.trim().toLowerCase()
+  if wsFolders.some(f => `${f.path}` == p)
+    addAlias = ""
+    addPath = ""
+    return
   wsFolders = [...wsFolders, {alias: al, path: p, host: "local", isGit: true, role: addRole}]
   addAlias = ""
   addPath = ""
+
+action openNewWsDialog
+  newWsOpen = true
+  wsSuggestErr = ""
+  if wsSuggestEntries.length == 0
+    loadWsSuggestions("~")
+
+action loadWsSuggestions(dir: string)
+  let d = activeCodeDaemon()
+  if d == none
+    wsSuggestErr = ""
+    return
+  let target = dir.trim() == "" ? "~" : dir.trim()
+  wsSuggestLastBase = target
+  wsSuggestLoading = true
+  wsSuggestErr = ""
+  let res = codeDaemonRpc(d, "workspace.tree", {path: target}, 12000)
+  wsSuggestLoading = false
+  if res.ok != true
+    wsSuggestErr = `${res.error ?? "Couldn't list folders."}`
+    return
+  let data: json = res.data ?? {}
+  wsSuggestDir = `${data.path ?? target}`
+  wsSuggestParent = `${data.parent ?? ""}`
+  wsSuggestEntries = (data.entries ?? []).filter(e => e.kind == "dir")
+
+action onWsPathInput(v: string)
+  addPath = v
+  let t = v.trim()
+  if t == ""
+    if wsSuggestEntries.length == 0 && !wsSuggestLoading
+      loadWsSuggestions("~")
+    return
+  if t.startsWith("/") || t.startsWith("~/")
+    let idx = t.lastIndexOf("/")
+    let base = idx <= 0 ? (t.startsWith("/") ? "/" : "~") : t.slice(0, idx)
+    if base != wsSuggestLastBase && base != wsSuggestDir && !wsSuggestLoading
+      loadWsSuggestions(base)
+
+action pickWsSuggestion(ent: json)
+  let p = `${ent.path ?? ""}`
+  let name = `${ent.name ?? ""}`
+  addPath = p
+  if addAlias.trim() == "" || wsSuggestEntries.some(e => `${e.name}`.toLowerCase() == addAlias.trim().toLowerCase())
+    addAlias = name.toLowerCase()
+
+action attachWsSuggestion(ent: json)
+  let p = `${ent.path ?? ""}`
+  let name = `${ent.name ?? ""}`
+  if p == "" return
+  let al = name == "" ? "folder" : name.toLowerCase()
+  if !wsFolders.some(f => `${f.path}` == p)
+    let uniq = wsFolders.some(f => `${f.alias}` == al) ? `${al}-${wsFolders.length + 1}` : al
+    wsFolders = [...wsFolders, {alias: uniq, path: p, host: "local", isGit: ent.isGit == true, role: addRole}]
+  addAlias = ""
+  addPath = ""
+
+fn filteredWsSuggestions(): json[]
+  let q = addPath.trim().toLowerCase()
+  if q == "" || q == "~" || q == `${wsSuggestDir.toLowerCase()}/` || q == wsSuggestDir.toLowerCase()
+    return wsSuggestEntries
+  let needle = q.includes("/") ? q.slice(q.lastIndexOf("/") + 1) : q
+  if needle == ""
+    return wsSuggestEntries
+  return wsSuggestEntries.filter(e => `${e.name ?? ""}`.toLowerCase().includes(needle) || `${e.path ?? ""}`.toLowerCase().includes(q))
+
+fn termNodeItems(): {value: string, label: string}[]
+  let out: {value: string, label: string}[] = [{value: "local", label: "local (Mac)"}]
+  let seen: string[] = ["local"]
+  for p in sshProbes
+    let al = `${p.alias ?? ""}`
+    if al != "" && !seen.includes(al)
+      seen.push(al)
+      out.push({value: al, label: `${al}${p.online == true ? " ●" : ""}`})
+  for h in gnHosts
+    let al = `${h.alias ?? ""}`
+    if al != "" && !seen.includes(al)
+      seen.push(al)
+      out.push({value: al, label: al})
+  return out
 
 action removeDraftFolder(alias: string)
   wsFolders = wsFolders.filter(f => f.alias != alias)
@@ -279,7 +369,7 @@ component CodeApp
         row flex-shrink=0 gap=6 align-items=center height=52 padding="0 10px 0 14px" border-bottom="1px solid" border-color=line
           text "Code" font-weight=600 font-size=14.5 flex=1
           IconBtn glyph="link" label="Link os-daemon" press={linkOpen = true}
-          IconBtn glyph="folder-plus" label="New multi-folder workspace" press={newWsOpen = true}
+          IconBtn glyph="folder-plus" label="New multi-folder workspace" press=openNewWsDialog
           IconBtn glyph="lock" label="Lock" press=lock
         if appSessionStatus == "expired"
           row gap=8 align-items=center padding="8px 12px" background=card border-bottom="1px solid" border-color=line font-size=12.5
@@ -301,7 +391,7 @@ component CodeApp
             column gap=10 padding="20px 14px"
               text "No workspaces yet." font-size=13.5 font-weight=500
               text "Create a workspace attaching one or more folders/repos (e.g. os + mote) on your machine or remote host." font-size=12.5 color=dim line-height=1.5
-              Button "New workspace" press={newWsOpen = true} size="sm"
+              Button "New workspace" press=openNewWsDialog size="sm"
           for w in wsList() key=w.id
             column gap=2
               row gap=6 align-items=center padding="4px 12px"
@@ -331,7 +421,7 @@ component CodeApp
             text "Select or start a coding thread" font-size=16 font-weight=600
             text "Attach multiple repos per workspace, configure OptChat v3 cache-optimal context budgets, and steer remote agents from desktop or phone." font-size=13.5 color=dim max-width=440 line-height=1.5
             row gap=8
-              Button "New workspace" press={newWsOpen = true} variant="outline" size="sm"
+              Button "New workspace" press=openNewWsDialog variant="outline" size="sm"
               if wsList().length > 0
                 Button "New coding thread" press={ntWsId = `${wsList()[0].id}`; newThreadOpen = true} size="sm"
         else
@@ -442,12 +532,7 @@ component CodeApp
               row gap=6 align-items=center justify-content=space-between flex-wrap=wrap
                 text "Interactive Terminal" font-size=13.5 font-weight=600
                 row gap=6 align-items=center
-                  select value=termNode height=28 padding="0 6px" border="1px solid" border-color=line border-radius=6 background=bg color=fg font=inherit font-size=12
-                    option "local (Mac)" value="local"
-                    for p in sshProbes key=p.alias
-                      option `${p.alias}${p.online == true ? " ●" : ""}` value=`${p.alias}`
-                    for h in gnHosts key=h.alias
-                      option `${h.alias}` value=`${h.alias}`
+                  OsSelect value=termNode items=termNodeItems() size="xs" change={termNode = it}
                   if termNode != "local"
                     Checkbox "rsync" checked=termSync
               row gap=6 align-items=center
@@ -530,7 +615,9 @@ component CodeApp
                   text d.name font-size=13 font-weight=500
                   text d.id font-family=mono() font-size=11 color=dim
                 Button "Unlink" press={unlinkMachine(d.id)} variant="ghost" size="xs"
-    Dialog open=newWsOpen title="New Multi-Folder Workspace" description="Attach one or more local/remote folders to share across coding threads." width=540
+    Dialog open=newWsOpen title="New Multi-Folder Workspace" description="Attach one or more local/remote folders to share across coding threads." width=560 max-width="95vw"
+      let wsSugg = filteredWsSuggestions()
+      let wsDaemonLive = activeCodeDaemon()
       column gap=12
         OsField value=wsName placeholder="Workspace name (e.g. OS + Mote)"
         column gap=6
@@ -542,15 +629,44 @@ component CodeApp
               Badge `${f.role}` variant="outline"
               Button "×" press={removeDraftFolder(`${f.alias}`)} variant="ghost" size="xs"
         row gap=6 flex-wrap=wrap align-items=center
-          view width=110
+          view width=108
             OsField value=addAlias placeholder="alias" code=true
           view flex=1 min-width=160
-            OsField value=addPath placeholder="/path/to/repo" code=true
-          select value=addRole height=38 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
-            option "Primary" value="primary"
-            option "Companion" value="companion"
-            option "Read-only" value="readonly"
+            input value=addPath input=onWsPathInput placeholder="/path/to/repo or type to filter…" autocapitalize="none" autocorrect="off" spellcheck=false width=100% min-width=0 box-sizing=border-box height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-size=13.5 font-family=mono() outline=none transition="border-color 120ms"
+              focus border-color=fg
+          OsSelect value=addRole size="lg" items=[{value: "primary", label: "Primary"}, {value: "companion", label: "Companion"}, {value: "readonly", label: "Read-only"}] change={addRole = it}
           Button "+ Add" press=addDraftFolder variant="outline" size="sm"
+        if wsDaemonLive != none
+          column gap=6 padding=8 border="1px solid" border-color=line border-radius=8 background=card
+            row gap=6 align-items=center justify-content=space-between
+              row gap=6 align-items=center min-width=0 flex=1
+                icon "folder" size=13 color=dim
+                text (wsSuggestDir == "" ? `Folders on ${wsDaemonLive.name}` : wsSuggestDir) font-family=mono() font-size=11.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+              row gap=4 align-items=center
+                if wsSuggestParent != ""
+                  Button "↑ Up" press={loadWsSuggestions(wsSuggestParent)} variant="ghost" size="xs"
+                Button "~" press={loadWsSuggestions("~")} variant="ghost" size="xs"
+                Button (wsSuggestLoading ? "Loading…" : "Refresh") press={loadWsSuggestions(wsSuggestDir == "" ? "~" : wsSuggestDir)} variant="ghost" size="xs" disabled=wsSuggestLoading
+            if wsSuggestErr != ""
+              text wsSuggestErr font-size=11.5 color=danger
+            else if wsSugg.length == 0
+              text (wsSuggestLoading ? "Scanning folders via os-daemon…" : "No matching subfolders in this directory.") font-size=12 color=dim padding="4px 2px"
+            else
+              column max-height=176 overflow-y=auto border="1px solid" border-color=line border-radius=7 background=bg
+                for ent in wsSugg.slice(0, 30) key=ent.path
+                  let already = wsFolders.some(f => `${f.path}` == `${ent.path}`)
+                  row gap=8 align-items=center padding="6px 9px" border-bottom="1px solid" border-color=line
+                    row gap=7 align-items=center flex=1 min-width=0 cursor=pointer press={pickWsSuggestion(ent)}
+                      icon "folder" size=13 color=dim
+                      text `${ent.name}` font-family=mono() font-size=12 font-weight=500 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                      if ent.isGit == true
+                        Badge "git" variant="secondary"
+                    Button "Open" press={loadWsSuggestions(`${ent.path}`)} variant="ghost" size="xs"
+                    Button (already ? "Added" : "+ Add") press={attachWsSuggestion(ent)} variant=(already ? "ghost" : "outline") size="xs" disabled=already
+        else
+          row gap=8 align-items=center justify-content=space-between padding="8px 10px" border="1px solid" border-color=line border-radius=8 background=card
+            text "Link os-daemon to get live folder suggestions & Git repo detection." font-size=12 color=dim
+            Button "Link daemon" press={newWsOpen = false; linkOpen = true} variant="outline" size="xs"
         row gap=8 justify-content=flex-end
           Button "Cancel" press={newWsOpen = false} variant="ghost" size="sm"
           Button "Create workspace" press=createWorkspace size="sm" disabled=(wsName.trim() == "" || wsFolders.length == 0)

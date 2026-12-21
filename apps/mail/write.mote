@@ -225,12 +225,10 @@ component Compose
         let extList = extAccountsIn(folded)
         if extList.length > 0
           ComposeLine label="From"
-            select value=cFromAccId flex=1 border=none background=transparent color=fg font=inherit font-size=13.5 outline=none
-              option `${mAddress} (OS E2EE)` value=""
-              for ea in extList key=ea.id
-                option `${ea.email} (${ea.label ?? "SMTP"})` value=`${ea.id}`
+            view flex=1 min-width=0
+              OsSelect value=cFromAccId size="sm" width="100%" items=[{value: "", label: `${mAddress} (OS E2EE)`}, ...extList.map(ea => ({value: `${ea.id}`, label: `${ea.email} (${ea.label ?? "SMTP"})`}))] change={cFromAccId = it}
         ComposeLine label="To"
-          input value=cTo aria-label="To" id="compose-to" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" spellcheck=false
+          input value=cTo aria-label="To" id="compose-to" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none autocapitalize="none" autocorrect="off" spellcheck=false
         ComposeLine label="Subject"
           input value=cSubject aria-label="Subject" border=none background=transparent color=fg font=inherit font-size=14 flex=1 min-width=0 outline=none
         view flex=1 min-height=0 overflow-y=auto

@@ -13,6 +13,12 @@ state archFolders: json[] = [{alias: "main", path: "/workspace/my-project", role
 state archAddAlias = ""
 state archAddPath = ""
 state archAddRole = "companion"
+state archSuggestDir = ""
+state archSuggestParent = ""
+state archSuggestEntries: json[] = []
+state archSuggestLoading = false
+state archSuggestErr = ""
+state archSuggestLastBase = ""
 state archMetricName = ""
 state archMetricKey = ""
 state archMetricUnit = ""
@@ -295,10 +301,71 @@ action addArchFolder
   let p = archAddPath.trim()
   if p == "" return
   let al = archAddAlias.trim() == "" ? (p.split("/").filter(x => x != "").slice(-1)[0] ?? "folder") : archAddAlias.trim().toLowerCase()
-  archFolders = [...archFolders, {alias: al, path: p, role: archAddRole}]
+  if !archFolders.some(f => `${f.path}` == p)
+    archFolders = [...archFolders, {alias: al, path: p, role: archAddRole}]
   archAddAlias = ""
   archAddPath = ""
   saveArchDraft()
+
+action loadArchSuggestions(dir: string)
+  let d = activeClimbDaemon()
+  if d == none
+    archSuggestErr = ""
+    return
+  let target = dir.trim() == "" ? "~" : dir.trim()
+  archSuggestLastBase = target
+  archSuggestLoading = true
+  archSuggestErr = ""
+  let res = climbDaemonRpc(d, "workspace.tree", {path: target}, 12000)
+  archSuggestLoading = false
+  if res.ok != true
+    archSuggestErr = `${res.error ?? "Couldn't list folders."}`
+    return
+  let data: json = res.data ?? {}
+  archSuggestDir = `${data.path ?? target}`
+  archSuggestParent = `${data.parent ?? ""}`
+  archSuggestEntries = (data.entries ?? []).filter(e => e.kind == "dir")
+
+action onArchPathInput(v: string)
+  archAddPath = v
+  let t = v.trim()
+  if t == ""
+    if archSuggestEntries.length == 0 && !archSuggestLoading
+      loadArchSuggestions("~")
+    return
+  if t.startsWith("/") || t.startsWith("~/")
+    let idx = t.lastIndexOf("/")
+    let base = idx <= 0 ? (t.startsWith("/") ? "/" : "~") : t.slice(0, idx)
+    if base != archSuggestLastBase && base != archSuggestDir && !archSuggestLoading
+      loadArchSuggestions(base)
+
+action pickArchSuggestion(ent: json)
+  let p = `${ent.path ?? ""}`
+  let name = `${ent.name ?? ""}`
+  archAddPath = p
+  if archAddAlias.trim() == "" || archSuggestEntries.some(e => `${e.name}`.toLowerCase() == archAddAlias.trim().toLowerCase())
+    archAddAlias = name.toLowerCase()
+
+action attachArchSuggestion(ent: json)
+  let p = `${ent.path ?? ""}`
+  let name = `${ent.name ?? ""}`
+  if p == "" return
+  let al = name == "" ? "folder" : name.toLowerCase()
+  if !archFolders.some(f => `${f.path}` == p)
+    let uniq = archFolders.some(f => `${f.alias}` == al) ? `${al}-${archFolders.length + 1}` : al
+    archFolders = [...archFolders, {alias: uniq, path: p, role: archAddRole}]
+    saveArchDraft()
+  archAddAlias = ""
+  archAddPath = ""
+
+fn filteredArchSuggestions(): json[]
+  let q = archAddPath.trim().toLowerCase()
+  if q == "" || q == "~" || q == `${archSuggestDir.toLowerCase()}/` || q == archSuggestDir.toLowerCase()
+    return archSuggestEntries
+  let needle = q.includes("/") ? q.slice(q.lastIndexOf("/") + 1) : q
+  if needle == ""
+    return archSuggestEntries
+  return archSuggestEntries.filter(e => `${e.name ?? ""}`.toLowerCase().includes(needle) || `${e.path ?? ""}`.toLowerCase().includes(q))
 
 action removeArchFolder(alias: string)
   archFolders = archFolders.filter(f => `${f.alias}` != alias)
@@ -911,12 +978,7 @@ component ArchitectPage
           Button "Sync to Blueprint" press={sendArchitectMsg("Call `propose_climb_patch` right now with the full concrete Climb Blueprint we have discussed (name, metricName, metricKey, metricUnit, direction, constraint, protectedPaths, lanes, l0Cmd, l1Cmd, l2Cmd, tools, mcpServers, connectors, budgets).")} variant="outline" size="xs" disabled=archWorking
         ScrubGuardButton
         if !screen.phone
-          select value=archTemplate change={applyTemplate(it)} height=30 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12
-            option "Templates…" value="custom"
-            option "GPU Kernels & Inference" value="gpu"
-            option "ML Training & Loss" value="ml"
-            option "Systems / Rust / DB" value="systems"
-            option "Agent / Prompt Eval" value="eval"
+          OsSelect value=archTemplate size="sm" items=[{value: "custom", label: "Templates…"}, {value: "gpu", label: "GPU Kernels & Inference"}, {value: "ml", label: "ML Training & Loss"}, {value: "systems", label: "Systems / Rust / DB"}, {value: "eval", label: "Agent / Prompt Eval"}] change={applyTemplate(it)}
         Button "Launch Climb" press=launchClimbFromArchitect size="xs"
       // Mobile Switcher (<640px)
       if screen.phone
@@ -1049,15 +1111,39 @@ component ArchitectPage
                           text `${f.path}` font-family=mono() font-size=11.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
                         Button "×" press={removeArchFolder(`${f.alias}`)} variant="ghost" size="xs"
                     row gap=6 flex-wrap=wrap align-items=center
-                      view width=96
+                      view width=92
                         OsField value=archAddAlias placeholder="alias" code=true
                       view flex=1 min-width=140
-                        OsField value=archAddPath placeholder="/path/to/folder" code=true
-                      select value=archAddRole height=38 padding="0 6px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12
-                        option "Primary" value="primary"
-                        option "Companion" value="companion"
-                        option "Read-only" value="readonly"
+                        input value=archAddPath input=onArchPathInput placeholder="/path/to/folder or type to filter…" autocapitalize="none" autocorrect="off" spellcheck=false width=100% min-width=0 box-sizing=border-box height=38 padding="0 11px" border="1px solid" border-color=line border-radius=7 background=transparent color=fg font-size=13 font-family=mono() outline=none transition="border-color 120ms"
+                          focus border-color=fg
+                      OsSelect value=archAddRole size="lg" items=[{value: "primary", label: "Primary"}, {value: "companion", label: "Companion"}, {value: "readonly", label: "Read-only"}] change={archAddRole = it}
                       Button "+ Add" press=addArchFolder variant="outline" size="sm"
+                    let liveArchD = activeClimbDaemon()
+                    let archSugg = filteredArchSuggestions()
+                    if liveArchD != none
+                      column gap=6 padding=8 border="1px solid" border-color=line border-radius=8 background=card
+                        row gap=6 align-items=center justify-content=space-between
+                          row gap=6 align-items=center min-width=0 flex=1
+                            icon "folder" size=13 color=dim
+                            text (archSuggestDir == "" ? `Browse folders on ${liveArchD.name}` : archSuggestDir) font-family=mono() font-size=11.5 color=dim white-space=nowrap overflow=hidden text-overflow=ellipsis
+                          row gap=4 align-items=center
+                            if archSuggestParent != ""
+                              Button "↑ Up" press={loadArchSuggestions(archSuggestParent)} variant="ghost" size="xs"
+                            Button (archSuggestEntries.length == 0 ? "Browse ~" : "~") press={loadArchSuggestions("~")} variant="ghost" size="xs" disabled=archSuggestLoading
+                        if archSuggestErr != ""
+                          text archSuggestErr font-size=11.5 color=danger
+                        else if archSugg.length > 0
+                          column max-height=164 overflow-y=auto border="1px solid" border-color=line border-radius=7 background=bg
+                            for ent in archSugg.slice(0, 30) key=ent.path
+                              let already = archFolders.some(f => `${f.path}` == `${ent.path}`)
+                              row gap=6 align-items=center padding="5px 8px" border-bottom="1px solid" border-color=line
+                                row gap=6 align-items=center flex=1 min-width=0 cursor=pointer press={pickArchSuggestion(ent)}
+                                  icon "folder" size=13 color=dim
+                                  text `${ent.name}` font-family=mono() font-size=12 font-weight=500 white-space=nowrap overflow=hidden text-overflow=ellipsis
+                                  if ent.isGit == true
+                                    Badge "git" variant="secondary"
+                                Button "Open" press={loadArchSuggestions(`${ent.path}`)} variant="ghost" size="xs"
+                                Button (already ? "Added" : "+ Add") press={attachArchSuggestion(ent)} variant=(already ? "ghost" : "outline") size="xs" disabled=already
                 Section title="Inspect Commands, Scripts & Host Tools" note="Scans live over your linked os-daemon E2EE relay (or import/pick locally if offline)."
                   column gap=10 padding="8px 0"
                     let liveD2 = activeClimbDaemon()
@@ -1095,9 +1181,8 @@ component ArchitectPage
                       view width=90
                         OsField value=archMetricUnit placeholder="Unit"
                     row gap=8 align-items=center
-                      select value=archDirection flex=1 height=38 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=12.5
-                        option "Maximize (↑ higher is better)" value="up"
-                        option "Minimize (↓ lower is better)" value="down"
+                      view flex=1 min-width=0
+                        OsSelect value=archDirection size="lg" width="100%" items=[{value: "up", label: "Maximize (↑ higher is better)"}, {value: "down", label: "Minimize (↓ lower is better)"}] change={archDirection = it}
                       text `Noise ±${archNoiseBand}%` font-size=12 color=dim
                     OsField value=archConstraint placeholder="Hard constraints (e.g. exact == 1 && p90_ttft_ms <= 400)" code=true
                     OsField value=archProtected placeholder="Protected read-only paths (harness, tests/goldens)" code=true
@@ -1177,7 +1262,7 @@ component ArchitectPage
     Dialog open=archImportOpen title="Import os-daemon Folder Discovery" description="Run this command on your machine to scan 1..N folders (redacted locally) and paste the JSON output below." width=620 max-width="95vw"
       column gap=12
         CmdCopyRow label="Run on your machine" cmd=archInspectCliCmd()
-        textarea value=archImportJson rows=8 width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font-family=mono() font-size=12 placeholder='{"scannedAt": ..., "hostTools": [...], "folders": [...]}'
+        textarea value=archImportJson rows=8 autocorrect="off" spellcheck=false width=100% box-sizing=border-box padding="10px 12px" border="1px solid" border-color=line border-radius=8 background=bg color=fg font-family=mono() font-size=12 placeholder='{"scannedAt": ..., "hostTools": [...], "folders": [...]}'
         if archImportSaid != ""
           text archImportSaid font-size=12.5 color=danger
         row gap=8 justify-content=flex-end

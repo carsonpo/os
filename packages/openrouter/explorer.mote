@@ -186,16 +186,8 @@ component OpenRouterExplorer(open: bool, apiBase: string, aaUrl: string?, value:
           row gap=8 flex-wrap=wrap align-items=center
             view flex=1 min-width=180
               Search value=q placeholder="Search OpenRouter models…"
-            select value=workloadId height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
-              for wk in orWorkloads() key=wk.id
-                option wk.name value=wk.id
-              option "Custom workload…" value="custom"
-            select value=sortBy height=34 padding="0 8px" border="1px solid" border-color=line border-radius=7 background=bg color=fg font=inherit font-size=13
-              option "Sort: Intelligence ↓" value="iq"
-              option "Sort: Value (IQ/$) ↓" value="value"
-              option "Sort: Workload Cost ↑" value="price"
-              option "Sort: Context ↓" value="ctx"
-              option "Sort: Name A–Z" value="name"
+            OsSelect value=workloadId size="md" items=[...orWorkloads().map(wk => ({value: wk.id, label: wk.name})), {value: "custom", label: "Custom workload…"}] change={workloadId = it}
+            OsSelect value=sortBy size="md" items=[{value: "iq", label: "Sort: Intelligence ↓"}, {value: "value", label: "Sort: Value (IQ/$) ↓"}, {value: "price", label: "Sort: Workload Cost ↑"}, {value: "ctx", label: "Sort: Context ↓"}, {value: "name", label: "Sort: Name A–Z"}] change={sortBy = it}
           row gap=6 flex-wrap=wrap align-items=center
             Button "★ Favorites" press={filterFav = !filterFav} variant=(filterFav ? "default" : "outline") size="xs"
             Button "Tools" press={filterTools = !filterTools} variant=(filterTools ? "default" : "outline") size="xs"
