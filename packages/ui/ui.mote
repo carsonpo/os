@@ -126,7 +126,7 @@ component OsRailLink(app: string, label: string, active: bool)
 
 component OsRail(active: string)
   if !screen.phone
-    column width=56 flex-shrink=0 align-items=center padding="10px 0 12px" gap=6 border-right="1px solid" border-color=line background=bg
+    column class="os-rail" width=56 flex-shrink=0 align-items=center padding="10px 0 12px" gap=6 border-right="1px solid" border-color=line background=bg
       a href=osAppUrl("id") title="OS" aria-label="OS" display=flex align-items=center justify-content=center width=36 height=36 font-weight=700 font-size=15 letter-spacing="-0.04em" color=fg text-decoration=none margin-bottom=4
         text "os"
       OsRailLink app="mail" label="Mail" active=(active == "mail")

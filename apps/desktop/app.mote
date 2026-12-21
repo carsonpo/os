@@ -193,6 +193,7 @@ action bootDesktop
   hostSt = osHostStatus() else none
   sshHosts = osSshHosts() else []
   if app.desktop
+    let _hs = desktop.webView({hideSelector: ".os-rail, div:has(> a[aria-label=\"OS\"][title=\"OS\"])"}) else false
     let _th = desktop.webView({appearance: themeMode}) else false
     desktop.on("tray", ev => onTray(ev))
     desktop.on("hotkey", ev => onHotkey(ev))
