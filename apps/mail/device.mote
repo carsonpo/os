@@ -141,7 +141,8 @@ action ensureSession
 state notifyOn = false
 
 action turnOnNotifications
-  if !(notify.enable()?) fail("Notifications are off for this site in the browser.")?
+  let ok = notify.enable() else err => false
+  if !ok fail("Browser notifications are off here. Allow them in your browser settings to receive push alerts.")?
   let here = notify.devices()?.find(d => d.here)
   if here == none fail("This device couldn't be signed up for notifications.")?
   let pair = crypto.x25519.keyPair()?

@@ -207,7 +207,8 @@ component Folders
     if mailDevice == none && !mailDeviceLocal
       Button "Trust this device" press=trustMail variant="outline" size="xs" width=100%
     if !notifyOn && notify.allowed() != "denied"
-      Button "Enable notifications" press=turnOnNotifications variant="ghost" size="xs" width=100%
+      view class="os-web-only" width=100%
+        Button "Enable notifications" press=turnOnNotifications variant="ghost" size="xs" width=100%
     if failure(trustMail) != none || failure(turnOnNotifications) != none
       text (failure(trustMail) ?? failure(turnOnNotifications) ?? "") color=danger font-size=11.5
     if mSaid != ""
