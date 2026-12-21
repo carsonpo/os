@@ -1,0 +1,667 @@
+// Pure-Mote 4-Role Autonomous Climb Engine (Master · Worker · Reviewer · Researcher)
+// + Human-Only Merge Center.
+// Runs headlessly inside `os-daemon`, syncing every card, ledger point, verdict, PNG artifact,
+// approval, and `ask_user` prompt directly into ClimbOS's E2EE journal.
+
+fn clSystemPrompt(role: string, spec: json): string
+  let obj: json = spec?.objective ?? {}
+  let header = [
+    `You are the ${role.toUpperCase()} agent of ClimbOS for "${spec?.name ?? "Autonomous Climb"}".`,
+    `North Star: ${obj.label ?? obj.metricKey} (${obj.direction == "down" ? "minimize" : "maximize"} ${obj.metricKey} in ${obj.unit ?? "units"}, noise band ±${obj.noiseBandPct ?? 1.5}%).`,
+    `Hard constraints: ${obj.constraintText ?? "none"}.`,
+    `Protected read-only paths (NEVER edit): ${(spec?.protectedPaths ?? []).join(", ") || "none"}.`,
+    `Measurement rungs: ${(spec?.rungs ?? []).map(r => `${r.id} (${r.role}): ${r.command}`).join(" | ")}.`
+  ].join("\n")
+
+  if role == "master"
+    return `${header}\n\nYour job: coordinate parallel hypothesis-driven experiments. Always search the verdict notebook (nb_search) before proposing so you never repeat dead ends. Every card requires a concrete mechanism and quantitative prediction. Dispatch workers on non-overlapping files (dispatch), schedule measurements (measure), verify repeated improvements with compare, invoke independent review before accepting, record causal verdicts citing #n ledger entries, manage cloud nodes safely within budget, and use ask_user whenever human direction or spend approval is needed.`
+  if role == "worker"
+    return `${header}\n\nYour job: implement one experiment cleanly inside your isolated worktree branch. Use read/edit/write/grep/glob/bash and run_checks. Never modify protected paths. Run cheap directional checks first (measure L0/L1), commit your changes on your branch, and end with report(outcome, text, friction) — always stating what tool friction wasted time.`
+  if role == "reviewer"
+    return `${header}\n\nYour job: strictly read-only audit of a candidate experiment before it enters climb/trunk. Inspect diff, read modified code, verify hard constraints and compare() ledger evidence (#n), ensure nothing was gamed or hardcoded, and end with decide(accept|fix|reject, text). Never approve without real evidence.`
+  return `${header}\n\nYour job: answer one focused technical research question using nb_search, docs_search/docs_read, and web_search/web_fetch, then end with answer(text) citing exact sources.`
+
+fn clToolDef(name: string, description: string, props: json, required: string[]): json
+  return {type: "function", function: {name, description, parameters: {type: "object", properties: props, required}}}
+
+fn clToolsForRole(role: string, spec: json): json[]
+  let tStr = d => ({type: "string", description: d})
+  let tNum = d => ({type: "number", description: d})
+  let tBool = d => ({type: "boolean", description: d})
+  let common: json[] = [
+    clToolDef("nb_search", "Search the verdict notebook (what worked, failed, and why) before proposing or retrying.", {query: tStr("Keywords to match")}, ["query"]),
+    clToolDef("web_search", "Search the public web for techniques, benchmarks, or docs.", {query: tStr("Search query"), limit: tNum("1 to 8")}, ["query"]),
+    clToolDef("web_fetch", "Read one public URL as Markdown.", {url: tStr("https://...")}, ["url"])
+  ]
+  if (spec?.docsPacks ?? []).length > 0
+    common.push(clToolDef("docs_search", "Search an attached offline technical docs pack.", {pack: tStr("Docs pack name"), query: tStr("Search words"), scope: tStr("Optional slug prefix")}, ["pack", "query"]))
+    common.push(clToolDef("docs_read", "Read one page or section of an attached offline docs pack.", {pack: tStr("Docs pack name"), slug: tStr("Page slug or title"), section: tStr("Optional heading")}, ["pack", "slug"]))
+
+  let measureTools: json[] = [
+    clToolDef("measure", "Enqueue an async measurement rung on an experiment tree or trunk.", {rung: tStr("Rung id, e.g. L0, L1, L2"), tree: tStr("Experiment id (E0001) or trunk"), node: tStr("Target node (optional)"), args: {type: "array", items: {type: "string"}, description: "Extra script args"}}, ["rung", "tree"]),
+    clToolDef("compare", "Run exact combinatorial permutation test comparing repeated trunk vs candidate numbers.", {base: {type: "array", items: {type: "number"}}, cand: {type: "array", items: {type: "number"}}}, ["base", "cand"]),
+    clToolDef("runs", "List queued, running, and recent measurement runs.", {}, []),
+    clToolDef("cancel_run", "Cancel a queued measurement run.", {id: tStr("Run id"), why: tStr("Reason")}, ["id", "why"])
+  ]
+
+  let fileReadTools: json[] = [
+    clToolDef("read", "Read a file inside the worktree with line numbers.", {path: tStr("Relative path from worktree root"), offset: tNum("1-based start line"), limit: tNum("Max lines (default 250)")}, ["path"]),
+    clToolDef("grep", "Search files in the worktree with ripgrep/grep.", {pattern: tStr("Regex pattern"), path: tStr("Subfolder (optional)")}, ["pattern"]),
+    clToolDef("glob", "List files matching a glob or name pattern inside the worktree.", {pattern: tStr("Filename glob, e.g. *.rs")}, ["pattern"])
+  ]
+
+  if role == "master"
+    return [
+      ...common,
+      ...measureTools,
+      ...clCustomToolDefs(spec, "master"),
+      clToolDef("verdict", "Record an experiment verdict in the evidence-gated notebook (must explain mechanism and cite #n ledger entries).", {exp: tStr("Experiment id"), verdict: tStr("worked | failed | neutral | blocked"), claim: tStr("What was tried (>=20 chars)"), why: tStr("Causal mechanism (>=40 chars)"), evidence: tStr("Ledger citations, e.g. #4 #7")}, ["exp", "verdict", "claim", "why", "evidence"]),
+      clToolDef("propose", "Create an experiment card with hypothesis, quantitative prediction, and touched files.", {title: tStr("Short title"), lane: tStr("Optimization lane"), hypothesis: tStr("Mechanism"), prediction: tStr("Expected numeric delta"), evidence: tStr("Motivating profile/verdict"), touches: tStr("Comma or newline separated file paths")}, ["title", "lane", "hypothesis", "prediction"]),
+      clToolDef("cards", "List experiment cards (optionally filtered by state).", {state: tStr("Optional state filter")}, []),
+      clToolDef("card", "Read one experiment card in full.", {exp: tStr("Experiment id")}, ["exp"]),
+      clToolDef("dispatch", "Start a Worker agent on a proposed/queued card in its own isolated multi-repo worktree.", {exp: tStr("Experiment id"), brief: tStr("Starting instructions for the worker")}, ["exp", "brief"]),
+      clToolDef("tell", "Send a message to a running Worker.", {exp: tStr("Experiment id"), text: tStr("Guidance or correction")}, ["exp", "text"]),
+      clToolDef("stop", "Stop a worker and close its card as abandoned or rejected.", {exp: tStr("Experiment id"), state: tStr("abandoned | rejected"), why: tStr("Reason")}, ["exp", "state", "why"]),
+      clToolDef("full_run", "Promote a candidate experiment to full-run for authoritative measurement.", {exp: tStr("Experiment id"), why: tStr("Directional evidence citing #n")}, ["exp", "why"]),
+      clToolDef("review", "Start an independent read-only Reviewer on a candidate/full-run experiment.", {exp: tStr("Experiment id"), notes: tStr("Focus areas for reviewer")}, ["exp", "notes"]),
+      clToolDef("fleet_capacity", "List available cloud/SSH compute offers and hourly pricing.", {gpu: tStr("h100 | b200 (optional)"), count: tNum("1 or 8")}, []),
+      clToolDef("fleet_list", "List active climb-* compute nodes, hourly rate, and deadline.", {}, []),
+      clToolDef("fleet_create", "Provision a climb-* GPU node with 3-layer runaway kill switch.", {connector: tStr("nebius | sfcompute | modal"), gpu: tStr("h100 | b200"), count: tNum("1 or 8"), hours: tNum("0.5 to 24"), exp: tStr("Experiment id")}, ["connector", "gpu", "count", "hours"]),
+      clToolDef("fleet_extend", "Extend a running climb-* node deadline.", {node: tStr("Node name"), hours: tNum("Additional hours")}, ["node", "hours"]),
+      clToolDef("fleet_delete", "Destroy a climb-* node immediately.", {node: tStr("Node name"), why: tStr("Reason")}, ["node", "why"]),
+      clToolDef("ask_user", "Ask the climb owner a question with optional choices (notifies mobile/desktop).", {question: tStr("Decision or question"), options: {type: "array", items: {type: "string"}, description: "Optional choices (recommended first)"}}, ["question"]),
+      clToolDef("research", "Spawn a focused Researcher subagent to investigate one question.", {question: tStr("Focused question")}, ["question"]),
+      clToolDef("friction", "Log a tool or workflow friction issue.", {minutes: tNum("Rough wasted minutes"), text: tStr("What happened and what would fix it")}, ["text"])
+    ]
+
+  if role == "worker"
+    return [
+      ...common,
+      ...fileReadTools,
+      ...measureTools,
+      ...clCustomToolDefs(spec, "worker"),
+      clToolDef("write", "Write a file inside the worktree (protected harness/golden paths are refused).", {path: tStr("Relative path"), content: tStr("Full file content")}, ["path", "content"]),
+      clToolDef("edit", "Replace exact text inside a worktree file (protected paths refused).", {path: tStr("Relative path"), old: tStr("Exact target text"), new: tStr("Replacement text"), all: tBool("Replace all occurrences")}, ["path", "old", "new"]),
+      clToolDef("bash", "Run a shell command in the worktree (runs >10s auto-promote to a background job).", {title: tStr("Short label"), cmd: tStr("Shell command"), background: tBool("Start immediately in background")}, ["title", "cmd"]),
+      clToolDef("logs", "Read output of a background job from byte offset.", {job: tStr("Job id"), offset: tNum("Byte offset")}, ["job"]),
+      clToolDef("jobs", "List background jobs on this node.", {}, []),
+      clToolDef("run_checks", "Run fast targeted L0/build/test checks and return compact structured diagnostics.", {}, []),
+      clToolDef("report", "Finish work on this experiment and report back to Master (ends worker turn).", {outcome: tStr("candidate | valley | no-change | rejected"), text: tStr("Summary of changes and measured results"), friction: tStr("What wasted time/money and what tool improvement would help most")}, ["outcome", "text", "friction"])
+    ]
+
+  if role == "reviewer"
+    return [
+      ...common,
+      ...fileReadTools,
+      clToolDef("diff", "View changed files and diff of this experiment against climb/trunk.", {repo: tStr("Repo alias (optional)"), path: tStr("Specific file path (optional)")}, []),
+      clToolDef("card", "Read the experiment card under review.", {exp: tStr("Experiment id")}, ["exp"]),
+      clToolDef("compare", "Run exact combinatorial permutation test on trunk vs candidate values.", {base: {type: "array", items: {type: "number"}}, cand: {type: "array", items: {type: "number"}}}, ["base", "cand"]),
+      clToolDef("decide", "Record final review decision (accept merges into climb/trunk; fix returns to worker; reject closes card).", {decision: tStr("accept | fix | reject"), text: tStr("Reasons citing files and #n ledger entries")}, ["decision", "text"])
+    ]
+
+  return [
+    ...common,
+    clToolDef("answer", "Return final research answer with sources and end.", {text: tStr("Concise evidence-backed answer")}, ["text"])
+  ]
+
+// Push a message into an agent's inbox.
+fn clInboxPush(st: json, slug: string, text: string)
+  if st.agents == none st.agents = {}
+  let ag = st.agents[slug]
+  if ag == none return
+  if ag.inbox == none ag.inbox = []
+  ag.inbox.push({at: now(), text})
+
+// Build standing orders block, truncating individual oversized orders cleanly instead of dropping all.
+fn clStandingOrdersBlock(st: json): string
+  let orders: json[] = st.orders ?? []
+  if orders.length == 0 return ""
+  let lines: string[] = []
+  let total = 0
+  let i = orders.length - 1
+  while i >= 0
+    let body = `${orders[i].text ?? ""}`.slice(0, 1200)
+    let ln = `- ${body}`
+    if total + ln.length > 6000 break
+    total += ln.length + 1
+    lines.unshift(ln)
+    i -= 1
+  return `<recent-orders>\n${lines.join("\n")}\n</recent-orders>`
+
+// Execute one role-scoped tool call for agent `ag`.
+fn clExecAgentTool(id: json, binding: json, stateDir: string, homeDir: string, st: json, ag: json, name: string, args: json, mem: json, secrets: json[]): {text: string, images: string[], ends: bool, journalOps: json[], alerts: string[]}
+  let jOps: json[] = []
+  let alerts: string[] = []
+  let role = `${ag.role ?? "worker"}`
+  let expId = `${ag.exp ?? ""}`
+  let root = clTreeRoot(stateDir, `${st.id}`, expId != "" ? expId : "trunk")
+
+  if name == "nb_search"
+    let hits = clNbSearch(st, `${args.query ?? ""}`, 20)
+    return {text: hits.length == 0 ? "No matching verdicts in notebook." : hits.join("\n"), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "web_search"
+    let r = dmWebSearch(`${mem.keys?.exa ?? ""}`, `${args.query ?? ""}`, Number(args.limit ?? 5), secrets)
+    if !r.ok return {text: r.error, images: [], ends: false, journalOps: jOps, alerts}
+    return {text: (r.results ?? []).map((h, i) => `${i + 1}. ${h.title}\n   ${h.url}\n   ${h.snippet}`).join("\n") || "No results.", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "web_fetch"
+    let r = dmWebFetch(`${mem.keys?.firecrawl ?? ""}`, `${args.url ?? ""}`, secrets)
+    return {text: r.ok ? r.text : r.error, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "docs_search"
+    return {text: clDocsSearch(stateDir, `${args.pack ?? ""}`, `${args.query ?? ""}`, `${args.scope ?? ""}`), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "docs_read"
+    return {text: clDocsRead(stateDir, `${args.pack ?? ""}`, `${args.slug ?? ""}`, `${args.section ?? ""}`), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "verdict" && role == "master"
+    let r = clNbAdd(stateDir, st, `${args.exp ?? ""}`, `${args.verdict ?? ""}`, `${args.claim ?? ""}`, `${args.why ?? ""}`, `${args.evidence ?? ""}`, `${ag.slug}`)
+    if !r.ok return {text: `verdict refused: ${r.error}`, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "verdict.put", climbId: st.id, ...r.entry})
+    return {text: `Recorded verdict: ${r.line}`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "propose" && role == "master"
+    let r = clProposeExp(stateDir, st, args, `${ag.slug}`)
+    if !r.ok return {text: `propose failed: ${r.error}`, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "exp.put", climbId: st.id, ...r.exp})
+    jOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "sys", text: `Proposed ${r.exp.id}: ${r.exp.title} (${r.exp.prediction})`, at: now()})
+    return {text: `Created card ${r.exp.id}: ${r.exp.title}`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "cards"
+    let want = `${args.state ?? ""}`.trim()
+    let list: json[] = Object.values(st.exps ?? {}).filter(e => e != none && (want == "" || `${e.state}` == want))
+    return {text: list.map(e => `${e.id} [${e.state}] (${e.lane}) ${e.title} — pred: ${e.prediction}`).join("\n") || "No cards.", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "card"
+    let c = (st.exps ?? {})[`${args.exp ?? expId}`]
+    return {text: c == none ? "Card not found." : JSON.stringify(c, none, 2), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "dispatch" && role == "master"
+    let eid = `${args.exp ?? ""}`.trim()
+    let card = (st.exps ?? {})[eid]
+    if card == none return {text: `Unknown experiment ${eid}`, images: [], ends: false, journalOps: jOps, alerts}
+    let running: json[] = Object.values(st.exps ?? {}).filter(e => e != none && `${e.state}` == "running")
+    let lock = clCheckTouchLock(running, clNormalizeTouches(card.touches), eid)
+    if !lock.ok
+      return {text: `Dispatch refused: file-touch lock held by ${lock.conflictExp} on [${lock.files.join(", ")}]`, images: [], ends: false, journalOps: jOps, alerts}
+    let mk = clTreeMake(stateDir, `${st.id}`, st.spec, eid, "local", mem, secrets)
+    if !mk.ok return {text: `Could not create worktree for ${eid}: ${mk.error}`, images: [], ends: false, journalOps: jOps, alerts}
+    let mv = clMoveExp(stateDir, st, eid, "running", "", `${ag.slug}`)
+    if !mv.ok return {text: mv.error, images: [], ends: false, journalOps: jOps, alerts}
+    let wSlug = `worker-${eid}`
+    st.agents[wSlug] = {slug: wSlug, role: "worker", exp: eid, state: "ready", spentUsd: 0, capUsd: Number(st.spec?.budget?.llmPerExpUsd ?? 15), history: [], inbox: [{at: now(), text: `Assigned ${eid}: ${card.title}\nHypothesis: ${card.hypothesis}\nPrediction: ${card.prediction}\nBrief: ${args.brief ?? ""}\nWorktree: ${mk.root}`}]}
+    jOps.push({op: "exp.put", climbId: st.id, id: eid, state: "running", at: now()})
+    jOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "sys", text: `Dispatched ${wSlug} in isolated worktree (${mk.heads.join(", ")})`, at: now()})
+    return {text: `Dispatched ${wSlug} on branch climb/${eid}. Heads: ${mk.heads.join(", ")}`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "tell" && role == "master"
+    let wSlug = `worker-${`${args.exp ?? ""}`.trim()}`
+    if st.agents[wSlug] == none return {text: `No active worker ${wSlug}`, images: [], ends: false, journalOps: jOps, alerts}
+    clInboxPush(st, wSlug, `[master] ${args.text ?? ""}`)
+    return {text: `Delivered message to ${wSlug}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "stop" && role == "master"
+    let eid = `${args.exp ?? ""}`.trim()
+    let targetState = `${args.state ?? "abandoned"}`
+    let wSlug = `worker-${eid}`
+    if st.agents[wSlug] != none st.agents[wSlug].state = "done"
+    let mv = clMoveExp(stateDir, st, eid, targetState, `${args.why ?? ""}`, `${ag.slug}`)
+    if !mv.ok return {text: mv.error, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "exp.put", climbId: st.id, id: eid, state: targetState, why: `${args.why ?? ""}`, at: now()})
+    return {text: `Stopped ${eid} -> ${targetState}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "full_run" && role == "master"
+    let eid = `${args.exp ?? ""}`.trim()
+    let mv = clMoveExp(stateDir, st, eid, "full-run", `${args.why ?? ""}`, `${ag.slug}`)
+    if !mv.ok return {text: mv.error, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "exp.put", climbId: st.id, id: eid, state: "full-run", why: `${args.why ?? ""}`, at: now()})
+    return {text: `Promoted ${eid} to full-run. Enqueue the authoritative rung via measure().`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "review" && role == "master"
+    let eid = `${args.exp ?? ""}`.trim()
+    let mv = clMoveExp(stateDir, st, eid, "review", `${args.notes ?? ""}`, `${ag.slug}`)
+    if !mv.ok return {text: mv.error, images: [], ends: false, journalOps: jOps, alerts}
+    let rSlug = `reviewer-${eid}`
+    st.agents[rSlug] = {slug: rSlug, role: "reviewer", exp: eid, state: "ready", spentUsd: 0, capUsd: 10, history: [], inbox: [{at: now(), text: `Review ${eid}. Master notes: ${args.notes ?? ""}`}]}
+    jOps.push({op: "exp.put", climbId: st.id, id: eid, state: "review", at: now()})
+    return {text: `Started independent read-only reviewer ${rSlug}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "decide" && role == "reviewer"
+    let dec = `${args.decision ?? ""}`.trim()
+    let reason = `${args.text ?? ""}`.trim()
+    if dec == "accept"
+      let mg = clTreeMergeToTrunk(stateDir, `${st.id}`, st.spec, expId, "local", mem, secrets)
+      if !mg.ok
+        return {text: `Accept blocked: ${mg.error}`, images: [], ends: false, journalOps: jOps, alerts}
+      clMoveExp(stateDir, st, expId, "accepted", reason, `${ag.slug}`)
+      clInboxPush(st, "master", `[reviewer ${expId}] ACCEPTED and merged into climb/trunk (${mg.commits.join(", ")}). ${reason}`)
+      jOps.push({op: "exp.put", climbId: st.id, id: expId, state: "accepted", why: reason, at: now()})
+      jOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "sys", text: `Reviewer ACCEPTED ${expId} -> merged to climb/trunk. ${reason.slice(0, 200)}`, at: now()})
+      alerts.push("exp_accepted")
+      return {text: `Accepted ${expId} and merged to climb/trunk.`, images: [], ends: true, journalOps: jOps, alerts}
+    else if dec == "fix"
+      clMoveExp(stateDir, st, expId, "review-fix", reason, `${ag.slug}`)
+      clInboxPush(st, "master", `[reviewer ${expId}] FIX REQUESTED: ${reason}`)
+      jOps.push({op: "exp.put", climbId: st.id, id: expId, state: "review-fix", why: reason, at: now()})
+      return {text: `Returned ${expId} for fixes.`, images: [], ends: true, journalOps: jOps, alerts}
+    else
+      clMoveExp(stateDir, st, expId, "rejected", reason, `${ag.slug}`)
+      clInboxPush(st, "master", `[reviewer ${expId}] REJECTED: ${reason}`)
+      jOps.push({op: "exp.put", climbId: st.id, id: expId, state: "rejected", why: reason, at: now()})
+      return {text: `Rejected ${expId}.`, images: [], ends: true, journalOps: jOps, alerts}
+
+  if name == "report" && role == "worker"
+    let outcome = `${args.outcome ?? "candidate"}`.trim()
+    let txt = `${args.text ?? ""}`.trim()
+    let fric = `${args.friction ?? ""}`.trim()
+    clMoveExp(stateDir, st, expId, outcome, txt.slice(0, 280), `${ag.slug}`)
+    clInboxPush(st, "master", `[worker ${expId}] REPORT (${outcome}): ${txt}${fric != "" ? `\n[friction] ${fric}` : ""}`)
+    jOps.push({op: "exp.put", climbId: st.id, id: expId, state: outcome, why: txt.slice(0, 280), at: now()})
+    if fric != ""
+      jOps.push({op: "friction.add", climbId: st.id, id: `fr_${b32(crypto.randomBytes(5))}`, expId, who: `${ag.slug}`, minutes: 0, text: fric, at: now()})
+    return {text: `Reported ${expId} as ${outcome}.`, images: [], ends: true, journalOps: jOps, alerts}
+
+  if name == "friction"
+    jOps.push({op: "friction.add", climbId: st.id, id: `fr_${b32(crypto.randomBytes(5))}`, expId, who: `${ag.slug}`, minutes: Number(args.minutes ?? 0), text: `${args.text ?? ""}`, at: now()})
+    return {text: "Friction logged.", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "ask_user" && role == "master"
+    let aid = `ask_${b32(crypto.randomBytes(5))}`
+    let opts: string[] = Array.isArray(args.options) ? args.options.map(x => `${x}`) : []
+    jOps.push({op: "ask.put", climbId: st.id, id: aid, question: `${args.question ?? ""}`, options: opts, answer: "", state: "pending", at: now()})
+    jOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "ask", text: `${args.question ?? ""}`, at: now()})
+    alerts.push("ask_user")
+    return {text: `Question ${aid} sent to owner. Continue other work until answered.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "research" && role == "master"
+    let rSlug = `research-${b32(crypto.randomBytes(3))}`
+    st.agents[rSlug] = {slug: rSlug, role: "researcher", exp: "", state: "ready", spentUsd: 0, capUsd: 5, history: [], inbox: [{at: now(), text: `Research question: ${args.question ?? ""}`}]}
+    return {text: `Started researcher ${rSlug}. Its answer will arrive in your inbox.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "answer" && role == "researcher"
+    clInboxPush(st, "master", `[${ag.slug}] RESEARCH ANSWER:\n${args.text ?? ""}`)
+    return {text: "Answer delivered to Master.", images: [], ends: true, journalOps: jOps, alerts}
+
+  if name == "measure"
+    let r = clMeasureEnqueue(stateDir, st, `${args.rung ?? ""}`, `${args.tree ?? expId}`, `${args.node ?? ""}`, args.args ?? [], `${ag.slug}`)
+    if !r.ok return {text: `measure failed: ${r.error}`, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "run.put", climbId: st.id, id: r.run.id, expId: r.run.tree, rung: r.run.rung, node: r.run.node, lane: -1, state: "queued", pointSeq: -1, summary: "Queued", at: now()})
+    return {text: `Queued measurement ${r.run.id} (${r.run.rung} on ${r.run.tree} @ ${r.run.node}). Result will arrive in your inbox.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "compare"
+    let baseArr: number[] = (args.base ?? []).map(x => Number(x)).filter(x => Number.isFinite(x))
+    let candArr: number[] = (args.cand ?? []).map(x => Number(x)).filter(x => Number.isFinite(x))
+    let cmp = clCompareSeries(baseArr, candArr, `${st.spec?.objective?.direction ?? "up"}` == "down")
+    return {text: `${cmp.verdict} (base median=${cmp.baseMed}, cand median=${cmp.candMed}, delta=${cmp.pct}%, p=${cmp.pValue})`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "runs"
+    let list = (st.runs ?? []).slice(-15).map(r => `${r.id} [${r.state}] ${r.rung} ${r.tree} @ ${r.node} ${r.summary}`)
+    return {text: list.join("\n") || "No measurement runs yet.", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "cancel_run"
+    let r = (st.runs ?? []).find(x => `${x.id}` == `${args.id ?? ""}`)
+    if r == none || `${r.state}` != "queued" return {text: "Only queued runs can be cancelled.", images: [], ends: false, journalOps: jOps, alerts}
+    r.state = "cancelled"
+    r.summary = `Cancelled: ${args.why ?? ""}`
+    jOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane: -1, state: "cancelled", pointSeq: -1, summary: r.summary, at: now()})
+    return {text: `Cancelled queued run ${r.id}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "fleet_capacity"
+    let offers = clFleetOffers(st.spec, `${args.gpu ?? ""}`, Number(args.count ?? 0), homeDir)
+    return {text: offers.map(o => `${o.connector}: ${o.shape ?? o.name} (${o.region}) $${Number(o.usdPerHr).toFixed(2)}/hr${o.preemptible ? " spot" : ""}`).join("\n") || "No connectors configured.", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "fleet_list"
+    let nodes = (st.nodes ?? []).filter(n => `${n.state}` != "destroyed")
+    return {text: nodes.map(n => `${n.id} [${n.state}] ${n.connector} ${n.shape} $${Number(n.usdPerHr).toFixed(2)}/hr exp=${n.exp}`).join("\n") || "No active cloud nodes ($0/hr).", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "fleet_create" && role == "master"
+    let r = clFleetCreate(stateDir, st, args, `${ag.slug}`, mem, secrets)
+    if !r.ok return {text: r.error, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "node.put", climbId: st.id, id: r.node.id, connector: r.node.connector, shape: r.node.shape, region: r.node.region, usdPerHr: r.node.usdPerHr, deadlineAt: r.node.deadlineAt, state: r.node.state})
+    return {text: `Created node ${r.node.id} (${r.node.shape}, $${Number(r.node.usdPerHr).toFixed(2)}/hr).`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "fleet_extend" && role == "master"
+    let r = clFleetExtend(stateDir, st, `${args.node ?? ""}`, Number(args.hours ?? 1), mem, secrets)
+    if !r.ok return {text: r.error, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "node.put", climbId: st.id, id: r.node.id, connector: r.node.connector, shape: r.node.shape, region: r.node.region, usdPerHr: r.node.usdPerHr, deadlineAt: r.node.deadlineAt, state: r.node.state})
+    return {text: `Extended ${r.node.id}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "fleet_delete" && role == "master"
+    let r = clFleetDestroy(stateDir, st, `${args.node ?? ""}`, `${args.why ?? "master"}`, mem, secrets)
+    if !r.ok return {text: r.error, images: [], ends: false, journalOps: jOps, alerts}
+    jOps.push({op: "node.put", climbId: st.id, id: `${args.node}`, state: "destroyed"})
+    return {text: `Destroyed ${args.node}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "diff"
+    let r = clTreeDiff(stateDir, `${st.id}`, st.spec, expId, `${args.repo ?? ""}`, `${args.path ?? ""}`, "local", mem, secrets)
+    return {text: r.ok ? r.diff : r.error, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "read"
+    let rel = `${args.path ?? ""}`.trim()
+    if rel == "" || rel.includes("..") return {text: "Invalid relative path.", images: [], ends: false, journalOps: jOps, alerts}
+    let wf = fs.folder(root) else none
+    let txt = wf == none ? "" : (wf.text(rel) else "")
+    if txt == "" return {text: `Could not read ${rel} in ${root}`, images: [], ends: false, journalOps: jOps, alerts}
+    let lines = txt.split("\n")
+    let off = Math.max(1, Number(args.offset ?? 1))
+    let lim = Math.min(500, Math.max(1, Number(args.limit ?? 250)))
+    let slice = lines.slice(off - 1, off - 1 + lim).map((l, i) => `${off + i}\t${l}`).join("\n")
+    return {text: dmScrubText(slice, secrets).text, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "write" && role == "worker"
+    let rel = `${args.path ?? ""}`.trim()
+    if rel == "" || rel.includes("..") return {text: "Invalid relative path.", images: [], ends: false, journalOps: jOps, alerts}
+    if clIsProtectedPath(st.spec, rel)
+      return {text: `REFUSED: "${rel}" is a protected harness/golden path.`, images: [], ends: false, journalOps: jOps, alerts}
+    let ok = fs.folder(root)?.write(rel, `${args.content ?? ""}`) else false
+    return {text: ok ? `Wrote ${rel}` : `Failed to write ${rel}`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "edit" && role == "worker"
+    let rel = `${args.path ?? ""}`.trim()
+    if rel == "" || rel.includes("..") return {text: "Invalid relative path.", images: [], ends: false, journalOps: jOps, alerts}
+    if clIsProtectedPath(st.spec, rel)
+      return {text: `REFUSED: "${rel}" is a protected harness/golden path.`, images: [], ends: false, journalOps: jOps, alerts}
+    let txt = fs.folder(root)?.text(rel) else ""
+    let oldStr = `${args.old ?? ""}`
+    let newStr = `${args.new ?? ""}`
+    if oldStr == "" || !txt.includes(oldStr) return {text: `Target text not found in ${rel}.`, images: [], ends: false, journalOps: jOps, alerts}
+    let updated = args.all == true ? txt.replaceAll(oldStr, newStr) : txt.replace(oldStr, newStr)
+    let ok = fs.folder(root)?.write(rel, updated) else false
+    return {text: ok ? `Edited ${rel}` : `Failed to save ${rel}`, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "grep"
+    let sub = `${args.path ?? ""}`.trim()
+    let targetDir = sub != "" && !sub.includes("..") ? `${root}/${sub}` : root
+    let r = liExec("local", `grep -rnE --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target ${dmShellQuote(`${args.pattern ?? ""}`)} . | head -n 120`, targetDir, 15000, {}, mem, secrets)
+    return {text: r.out.trim() == "" ? "No matches." : r.out.trim(), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "glob"
+    let r = liExec("local", `find . -maxdepth 5 -not -path '*/.git/*' -not -path '*/node_modules/*' -name ${dmShellQuote(`${args.pattern ?? "*"}`)} | head -n 200`, root, 10000, {}, mem, secrets)
+    return {text: r.out.trim() == "" ? "No matching files." : r.out.trim(), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "bash" && role == "worker"
+    if args.background == true
+      let bj = liJobStart("local", `${args.title ?? "bash"}`, `${args.cmd ?? ""}`, root, {}, mem, secrets)
+      return {text: bj.ok ? `Started background job ${bj.jobId}. Read output with logs(job="${bj.jobId}").` : `Failed: ${bj.error}`, images: [], ends: false, journalOps: jOps, alerts}
+    let r = liExec("local", `${args.cmd ?? ""}`, root, 15000, {}, mem, secrets)
+    if r.timedOut
+      let bj = liJobStart("local", `${args.title ?? "bash"}`, `${args.cmd ?? ""}`, root, {}, mem, secrets)
+      return {text: `Command exceeded foreground window; started as background job ${bj.jobId}. Use logs(job="${bj.jobId}").`, images: [], ends: false, journalOps: jOps, alerts}
+    return {text: `[exit ${r.code}]\n${r.out}${r.err != "" ? `\n[stderr]\n${r.err}` : ""}`.slice(0, 14000), images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "logs"
+    let lg = liJobLogs("local", `${args.job ?? ""}`, Number(args.offset ?? 0), 16000, mem, secrets)
+    return {text: lg.ok ? `[running=${lg.running} exit=${lg.exitCode} nextOffset=${lg.nextOffset}]\n${lg.text}` : lg.error, images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "jobs"
+    let list = liJobList("local", mem, secrets)
+    return {text: list.map(j => `${j.id} running=${j.running} exit=${j.exitCode} ${j.title}`).join("\n") || "No background jobs.", images: [], ends: false, journalOps: jOps, alerts}
+
+  if name == "run_checks"
+    let chk = clRunChecks(stateDir, st, expId, mem, secrets)
+    return {text: chk.summary, images: [], ends: false, journalOps: jOps, alerts}
+
+  // Custom declarative tools from ClimbSpec (supports multimodal PNG vision injection + E2EE gallery)
+  let custom = (st.spec?.tools ?? []).find(t => `${t.name}` == name)
+  if custom != none
+    let cr = clRunCustomTool(id, binding, stateDir, st, custom, args, expId, mem, secrets)
+    for art in (cr.artifacts ?? [])
+      jOps.push(art)
+    return {text: cr.text || (cr.ok ? "Tool succeeded." : `Tool exited ${cr.exitCode}`), images: cr.images ?? [], ends: false, journalOps: jOps, alerts}
+
+  return {text: `Unknown or unauthorized tool "${name}" for role ${role}.`, images: [], ends: false, journalOps: jOps, alerts}
+
+// Run one turn of an agent whose inbox is non-empty (up to 6 tool rounds per tick).
+fn clRunAgentTurn(id: json, binding: json, stateDir: string, homeDir: string, st: json, ag: json, mem: json, secrets: json[]): {journalOps: json[], alerts: string[]}
+  let journalOps: json[] = []
+  let alerts: string[] = []
+  let inbox: json[] = ag.inbox ?? []
+  if inbox.length == 0 || `${ag.state}` == "done" return {journalOps, alerts}
+
+  let apiKey = `${mem.keys?.openrouter ?? ""}`
+  if apiKey == "" return {journalOps, alerts}
+
+  let bud = clCheckBudget(st.spec?.budget ?? {}, st.spend ?? {})
+  if bud.status == "paused"
+    st.state = "paused"
+    journalOps.push({op: "climb.put", id: st.id, state: "paused"})
+    journalOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "sys", text: `Auto-paused: ${bud.reasons.join("; ")}`, at: now()})
+    alerts.push("budget_paused")
+    return {journalOps, alerts}
+
+  let fresh = inbox.map(m => `${m.text}`).join("\n\n")
+  ag.inbox = []
+
+  let ocCfg: json = st.spec?.optchat ?? oc3DefaultConfig()
+  let model = `${ag.role}` == "master" || `${ag.role}` == "reviewer" ? `${ocCfg.mainModel ?? "anthropic/claude-sonnet-4.5"}` : `${ocCfg.subagentModel ?? "anthropic/claude-sonnet-4.5"}`
+  let sys = `${clSystemPrompt(`${ag.role}`, st.spec)}\n\n${clNbPromptBlock(st)}\n\n${clStandingOrdersBlock(st)}`
+  let tools = clToolsForRole(`${ag.role}`, st.spec)
+
+  let msgs: json[] = [{role: "system", content: sys}]
+  for h in (ag.history ?? []).slice(-14)
+    msgs.push(h)
+  msgs.push({role: "user", content: fresh})
+
+  let round = 0
+  while round < 6
+    round += 1
+    let res = dmOpenRouterChat(apiKey, {model, messages: msgs, tools, maxTokens: 4096}, secrets)
+    if !res.ok
+      journalOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "sys", text: `[${ag.slug}] LLM error: ${res.error}`, at: now()})
+      break
+
+    let cost = Number(res.costUsd ?? 0)
+    if cost > 0
+      ag.spentUsd = Number(ag.spentUsd ?? 0) + cost
+      st.spend.llmDay = Number(st.spend.llmDay ?? 0) + cost
+      st.spend.llmTotal = Number(st.spend.llmTotal ?? 0) + cost
+      if `${ag.exp ?? ""}` != "" && (st.exps ?? {})[`${ag.exp}`] != none
+        st.exps[`${ag.exp}`].llmUsd = Number(st.exps[`${ag.exp}`].llmUsd ?? 0) + cost
+      clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "cost", {who: ag.slug, exp: ag.exp, llmUsd: cost})
+
+    if res.content != ""
+      if `${ag.role}` == "master"
+        journalOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "talk", text: res.content.slice(0, 4000), at: now()})
+      if ag.history == none ag.history = []
+      ag.history.push({role: "assistant", content: res.content.slice(0, 3000)})
+
+    let calls: json[] = res.toolCalls ?? []
+    if calls.length == 0 break
+    msgs.push(res.rawMessage)
+
+    let ended = false
+    for tc in calls
+      let out = clExecAgentTool(id, binding, stateDir, homeDir, st, ag, `${tc.name}`, tc.args ?? {}, mem, secrets) else err => {text: `tool error: ${err.words}`, images: [], ends: false, journalOps: [], alerts: []}
+      for op in out.journalOps
+        journalOps.push(op)
+      for al in out.alerts
+        alerts.push(al)
+      msgs.push({role: "tool", tool_call_id: `${tc.id}`, content: out.text.slice(0, 14000)})
+      if (out.images ?? []).length > 0
+        let parts: json[] = [{type: "text", text: `Visual artifacts captured from ${tc.name}:`}]
+        for imgUrl in out.images
+          parts.push({type: "image_url", image_url: {url: imgUrl}})
+        msgs.push({role: "user", content: parts})
+      if out.ends
+        ag.state = "done"
+        ended = true
+        break
+    if ended break
+
+  if ag.history == none ag.history = []
+  ag.history.push({role: "user", content: fresh.slice(0, 1500)})
+  if ag.history.length > 24 ag.history = ag.history.slice(-24)
+  clSaveState(stateDir, `${st.id}`, st)
+  return {journalOps, alerts}
+
+// Initialize or start a climb on the daemon from a ClimbOS blueprint spec.
+fn clStartClimb(stateDir: string, spec: json, mem: json, secrets: json[]): {ok: bool, climbId: string, error: string}
+  let cid = `${spec?.id ?? ""}`.trim()
+  if cid == "" return {ok: false, climbId: "", error: "Missing climb id"}
+  let existing = clLoadState(stateDir, cid)
+  if existing != none
+    existing.spec = spec
+    existing.state = "climbing"
+    clSaveState(stateDir, cid, existing)
+    return {ok: true, climbId: cid, error: ""}
+
+  let initRes = clTreeInit(stateDir, cid, spec, "local", mem, secrets)
+  if !initRes.ok
+    return {ok: false, climbId: cid, error: `Worktree init failed: ${initRes.error}`}
+
+  // Index any attached Docs Packs immediately
+  for dp in (spec.docsPacks ?? [])
+    if `${dp.name ?? ""}` != "" && `${dp.path ?? ""}` != ""
+      clDocsIndexPack(stateDir, `${dp.name}`, `${dp.path}`)
+
+  let st: json = {
+    id: cid,
+    spec,
+    state: "climbing",
+    expSeq: 0,
+    baselinePrimary: 0,
+    spend: {llmDay: 0, llmTotal: 0, computeDay: 0, computeTotal: 0},
+    exps: {},
+    verdicts: [],
+    runs: [],
+    nodes: [],
+    orders: [],
+    agents: {
+      master: {
+        slug: "master",
+        role: "master",
+        exp: "",
+        state: "ready",
+        spentUsd: 0,
+        history: [],
+        inbox: [{at: now(), text: `Climb "${spec.name}" initialized (${initRes.heads.join(", ")}). Start by establishing a trunk baseline if needed, searching the notebook, and proposing your first high-leverage experiment.`}]
+      }
+    }
+  }
+  clLedgerAppend(clClimbDir(stateDir, cid), "control", {event: "climb.start", name: spec.name, heads: initRes.heads})
+  clSaveState(stateDir, cid, st)
+  return {ok: true, climbId: cid, error: ""}
+
+// Human-only Merge Center: preview `climb/trunk` commits ahead of `baseBranch` + verify ledger.
+fn clMergePreview(stateDir: string, climbId: string, repoAlias: string, mem: json, secrets: json[]): json
+  let st = clLoadState(stateDir, climbId)
+  if st == none return {ok: false, error: `Unknown climb ${climbId}`}
+  let ver = clLedgerVerify(clLedgerLoad(clClimbDir(stateDir, climbId)))
+  let repos: json[] = st.spec?.repos ?? []
+  let target = repoAlias != "" ? repos.find(r => `${r.alias}` == repoAlias) : repos[0]
+  if target == none return {ok: false, error: `Unknown repo ${repoAlias}`}
+  let trunkDir = `${clTreeRoot(stateDir, climbId, "trunk")}/${target.alias}`
+  let baseBr = `${target.baseBranch ?? "main"}`
+  let r = liExec("local", `git -C ${dmShellQuote(trunkDir)} log --oneline ${dmShellQuote(baseBr)}..HEAD; echo "---"; git -C ${dmShellQuote(trunkDir)} diff --stat ${dmShellQuote(baseBr)}..HEAD`, "", 15000, {}, mem, secrets)
+  return {ok: r.ok && ver.ok, ledgerOk: ver.ok, ledgerCount: ver.count, ledgerError: ver.error, repo: target.alias, baseBranch: baseBr, preview: r.out.slice(0, 16000), error: r.ok ? "" : r.err}
+
+// Human-only Merge Center: verify ledger, push `climb/trunk` to a clean PR branch or open PR via `gh`.
+fn clMergeApply(stateDir: string, climbId: string, repoAlias: string, openPr: bool, mem: json, secrets: json[]): json
+  let st = clLoadState(stateDir, climbId)
+  if st == none return {ok: false, error: `Unknown climb ${climbId}`}
+  let ver = clLedgerVerify(clLedgerLoad(clClimbDir(stateDir, climbId)))
+  if !ver.ok return {ok: false, error: `Refused merge: ${ver.error}`}
+  let repos: json[] = st.spec?.repos ?? []
+  let target = repoAlias != "" ? repos.find(r => `${r.alias}` == repoAlias) : repos[0]
+  if target == none return {ok: false, error: `Unknown repo ${repoAlias}`}
+  let prBranch = `climb/${climbId.slice(0, 8)}-land`
+  let trunkDir = `${clTreeRoot(stateDir, climbId, "trunk")}/${target.alias}`
+  let srcPath = `${target.path}`
+  let cmd = `git -C ${dmShellQuote(trunkDir)} push ${dmShellQuote(srcPath)} HEAD:refs/heads/${dmShellQuote(prBranch)}`
+  if openPr
+    cmd = `git -C ${dmShellQuote(trunkDir)} push ${dmShellQuote(srcPath)} HEAD:refs/heads/${dmShellQuote(prBranch)} && git -C ${dmShellQuote(srcPath)} push -u origin ${dmShellQuote(prBranch)} && gh pr create --repo . --head ${dmShellQuote(prBranch)} --base ${dmShellQuote(`${target.baseBranch ?? "main"}`)} --title ${dmShellQuote(`ClimbOS: ${st.spec?.name ?? climbId}`)} --body ${dmShellQuote(`Verified ${ver.count} hash-chained ledger entries.`)}`
+  let r = liExec("local", cmd, srcPath, 45000, {}, mem, secrets)
+  if !r.ok return {ok: false, error: r.err || r.out, branch: prBranch, output: r.out}
+  clLedgerAppend(clClimbDir(stateDir, climbId), "control", {event: "merge.apply", repo: target.alias, branch: prBranch, openPr})
+  return {ok: true, error: "", branch: prBranch, output: r.out.trim()}
+
+// Master daemon tick (called every ~3s by `os-daemon` background loop):
+// pulls E2EE owner journal commands, ticks measurements & fleet reaper, runs ready agents,
+// and appends E2EE updates + opaque wakeup alerts back to ClimbOS.
+fn clEngineTick(id: json, stateDir: string, homeDir: string, mem: json): json
+  let secrets: json[] = [...(mem.corpus ?? []), ...(mem.customRules ?? [])]
+  let bindings = clListBindings(stateDir)
+  let totalOps = 0
+
+  for binding in bindings
+    let pulled = clJournalPull(id, stateDir, binding)
+    if pulled.ok
+      for ent in pulled.entries
+        if `${ent.device}` == `${id.daemonId}` continue
+        for op in ent.ops
+          let kind = `${op.op ?? ""}`
+          let cid = `${op.climbId ?? op.id ?? ""}`
+          if kind == "climb.put" && op.objective != none && `${op.state ?? "climbing"}` == "climbing"
+            let cur = clLoadState(stateDir, cid)
+            if cur == none
+              clStartClimb(stateDir, op, mem, secrets)
+            else
+              cur.state = `${op.state ?? cur.state}`
+              clSaveState(stateDir, cid, cur)
+          else if kind == "climb.put" && cid != "" && op.state != none
+            let cur = clLoadState(stateDir, cid)
+            if cur != none
+              cur.state = `${op.state}`
+              clSaveState(stateDir, cid, cur)
+          else if kind == "feed.add" && `${op.kind}` == "user" && cid != ""
+            let cur = clLoadState(stateDir, cid)
+            if cur != none
+              if cur.orders == none cur.orders = []
+              cur.orders.push({at: now(), text: `${op.text ?? ""}`})
+              clInboxPush(cur, "master", `[owner] ${op.text ?? ""}`)
+              clSaveState(stateDir, cid, cur)
+          else if kind == "ask.put" && `${op.state}` == "answered" && cid != ""
+            let cur = clLoadState(stateDir, cid)
+            if cur != none
+              clInboxPush(cur, "master", `[owner answered ${op.id}] ${op.answer ?? ""}`)
+              clSaveState(stateDir, cid, cur)
+          else if kind == "exp.put" && `${op.state}` == "queued" && cid != ""
+            let cur = clLoadState(stateDir, cid)
+            if cur != none && (cur.exps ?? {})[`${op.id}`] == none
+              cur.exps[`${op.id}`] = op
+              clInboxPush(cur, "master", `[owner queued experiment ${op.id}] ${op.title}: ${op.hypothesis}`)
+              clSaveState(stateDir, cid, cur)
+
+    // Tick every active climb
+    for cid in clListClimbs(stateDir)
+      let st = clLoadState(stateDir, cid)
+      if st == none continue
+      let outOps: json[] = []
+      let outAlerts: string[] = []
+
+      // Always tick fleet reaper even when paused!
+      let ft = clFleetTick(stateDir, st, mem, secrets)
+      for op in ft.journalOps
+        outOps.push(op)
+      for al in ft.alerts
+        outAlerts.push(al)
+      for im in ft.inboxMsgs
+        clInboxPush(st, `${im.to}`, `${im.text}`)
+
+      // Always tick in-flight measurements so running gates complete cleanly
+      let mt = clMeasureTick(stateDir, st, mem, secrets)
+      for op in mt.journalOps
+        outOps.push(op)
+      for im in mt.inboxMsgs
+        clInboxPush(st, `${im.to}`, `${im.text}`)
+
+      // Run one ready agent turn if climbing
+      if `${st.state}` == "climbing"
+        for slug in Object.keys(st.agents ?? {})
+          let ag = st.agents[slug]
+          if ag != none && `${ag.state}` == "ready" && (ag.inbox ?? []).length > 0
+            let tr = clRunAgentTurn(id, binding, stateDir, homeDir, st, ag, mem, secrets)
+            for op in tr.journalOps
+              outOps.push(op)
+            for al in tr.alerts
+              outAlerts.push(al)
+            break
+
+      if outOps.length > 0
+        let app = clJournalAppend(id, stateDir, binding, outOps)
+        if app.ok totalOps += outOps.length
+      for al in outAlerts
+        clSendAlert(id, binding, cid, al)
+
+  return {ok: true, bindings: bindings.length, opsSynced: totalOps}

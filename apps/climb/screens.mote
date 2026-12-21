@@ -2,7 +2,7 @@
 // Glance in 5s -> Diagnose in 30s -> Steer in 1 sentence -> Approve/Merge with total confidence.
 // Responsive across Desktop (3-pane), Foldable/Tablet (2-pane), and Mobile (5-tab bottom bar).
 
-fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("play"), icon("pause"), icon("sparkles"), icon("trending-up"), icon("layers"), icon("cpu"), icon("book-open"), icon("git-merge"), icon("shield-alert"), icon("sliders-horizontal"), icon("send"), icon("wrench"), icon("check"), icon("x"), icon("chevron-left"), icon("link"), icon("folder"), icon("folder-plus"), icon("globe"), icon("upload"), icon("terminal"), icon("rotate-ccw"), icon("shield")]
+fn glyphs(): string[] = [icon("plus"), icon("lock"), icon("play"), icon("pause"), icon("sparkles"), icon("trending-up"), icon("layers"), icon("cpu"), icon("book-open"), icon("git-merge"), icon("shield-alert"), icon("sliders-horizontal"), icon("send"), icon("wrench"), icon("check"), icon("x"), icon("chevron-left"), icon("link"), icon("folder"), icon("folder-plus"), icon("globe"), icon("upload"), icon("terminal"), icon("rotate-ccw"), icon("shield"), icon("search")]
 state glyphsNamed: string[] = glyphs()
 
 fn openClimbId(): string = route.path.startsWith("/c/") ? route.path.slice(3) : ""
@@ -14,6 +14,11 @@ fn pointsOf(cid: string): json[] = folded?.points == none ? [] : (folded.points[
 fn nodesOf(cid: string): json[] = folded?.nodes == none || folded.nodes[cid] == none ? [] : Object.values(folded.nodes[cid]).filter(n => n != none)
 fn approvalsOf(cid: string): json[] = folded?.approvals == none || folded.approvals[cid] == none ? [] : Object.values(folded.approvals[cid]).filter(a => a != none && a.state == "pending")
 fn feedOf(cid: string): json[] = folded?.feed == none ? [] : (folded.feed[cid] ?? [])
+fn artifactsOf(cid: string): json[] = folded?.artifacts == none ? [] : (folded.artifacts[cid] ?? [])
+fn verdictsOf(cid: string): json[] = folded?.verdicts == none || folded.verdicts[cid] == none ? [] : Object.values(folded.verdicts[cid]).filter(v => v != none).toSorted((a, b) => Number(b.at) - Number(a.at))
+fn runsOf(cid: string): json[] = folded?.runs == none || folded.runs[cid] == none ? [] : Object.values(folded.runs[cid]).filter(r => r != none).toSorted((a, b) => Number(b.at) - Number(a.at))
+fn frictionOf(cid: string): json[] = folded?.friction == none ? [] : (folded.friction[cid] ?? [])
+fn pendingAsksOf(cid: string): json[] = folded?.asks == none || folded.asks[cid] == none ? [] : Object.values(folded.asks[cid]).filter(a => a != none && a.state == "pending")
 
 fn totalSpendOf(cid: string): {llm: number, compute: number}
   let exps = expsOf(cid)
@@ -39,6 +44,15 @@ state clLinkOpen = false
 state clPairCode = ""
 state clPairName = ""
 state clLinkSaid = ""
+state expDiffText = ""
+state expDiffLoading = false
+state nbQuery = ""
+state askDraft = ""
+state mergePreviewText = ""
+state mergeStatus = ""
+state mergeBusy = false
+state zoomImgUrl = ""
+state zoomImgTitle = ""
 
 action linkClimbMachine
   let code = clPairCode.trim().toLowerCase().replaceAll("-", "")
@@ -133,6 +147,68 @@ action decideClimbApproval(cid: string, id: string, state: string)
     {op: "approval.put", climbId: cid, id, title: ap.title, detail: ap.detail, costUsd: ap.costUsd, state},
     {op: "feed.add", climbId: cid, id: b32(crypto.randomBytes(6)), kind: "sys", text: `Owner ${state} approval: ${ap.title}`, at: now()}
   ])
+
+action answerAsk(cid: string, ask: json, reply: string)
+  let ans = reply.trim()
+  if ans == "" return
+  askDraft = ""
+  journalWrite([
+    {op: "ask.put", climbId: cid, id: ask.id, question: ask.question, options: ask.options ?? [], answer: ans, state: "answered", at: now()},
+    {op: "feed.add", climbId: cid, id: b32(crypto.randomBytes(6)), kind: "user", text: `[answer] ${ans}`, at: now()}
+  ])
+
+action loadExpDiff(cid: string, expId: string)
+  let d = activeClimbDaemon()
+  if d == none
+    expDiffText = "Link os-daemon to inspect live experiment diffs."
+    return
+  expDiffLoading = true
+  expDiffText = "Loading diff from os-daemon…"
+  let r = climbDaemonRpc(d, "climb.diff", {climbId: cid, expId}, 15000)
+  expDiffLoading = false
+  expDiffText = r.ok == true ? `${r.data?.diff ?? "(no diff yet)"}` : `${r.error ?? "Diff failed."}`
+
+action cancelClimbRun(cid: string, runId: string)
+  let d = activeClimbDaemon()
+  if d == none return
+  climbDaemonRpc(d, "climb.cancel_run", {climbId: cid, runId}, 10000)
+
+action fleetAction(cid: string, nodeId: string, kind: string)
+  let d = activeClimbDaemon()
+  if d == none return
+  if kind == "extend"
+    climbDaemonRpc(d, "climb.fleet_extend", {climbId: cid, node: nodeId, hours: 1}, 15000)
+  else
+    climbDaemonRpc(d, "climb.fleet_destroy", {climbId: cid, node: nodeId}, 20000)
+
+action previewClimbMerge(cid: string, repoAlias: string)
+  let d = activeClimbDaemon()
+  if d == none
+    mergeStatus = "Link os-daemon to preview climb/trunk merge."
+    return
+  mergeBusy = true
+  mergeStatus = "Verifying hash-chained ledger and computing diff…"
+  let r = climbDaemonRpc(d, "climb.merge_preview", {climbId: cid, repo: repoAlias}, 20000)
+  mergeBusy = false
+  if r.ok != true
+    mergeStatus = `${r.error ?? "Preview failed."}`
+    return
+  mergeStatus = `Ledger verified (${Number(r.data?.ledgerCount ?? 0)} entries) · ${r.data?.repo ?? repoAlias} → ${r.data?.baseBranch ?? "main"}`
+  mergePreviewText = `${r.data?.preview ?? "(no commits ahead of base branch)"}`
+
+action applyClimbMerge(cid: string, repoAlias: string, openPr: bool)
+  let d = activeClimbDaemon()
+  if d == none
+    mergeStatus = "Link os-daemon first."
+    return
+  mergeBusy = true
+  mergeStatus = openPr ? "Verifying ledger, pushing PR branch, and opening PR…" : "Verifying ledger and pushing clean PR branch…"
+  let r = climbDaemonRpc(d, "climb.merge_apply", {climbId: cid, repo: repoAlias, openPr}, 45000)
+  mergeBusy = false
+  if r.ok != true
+    mergeStatus = `Merge refused/failed: ${r.error ?? "unknown error"}`
+    return
+  mergeStatus = `Done (${r.data?.branch ?? ""}): ${r.data?.output ?? "branch pushed"}`
 
 // ---- Door ----
 
@@ -236,6 +312,23 @@ component ClimbHome
             text `${ap.detail} · est. $${Number(ap.costUsd ?? 0).toFixed(2)}` font-size=12 color=dim
           Button "Approve" press={decideClimbApproval(cid, `${ap.id}`, "approved")} size="xs"
           Button "Deny" press={decideClimbApproval(cid, `${ap.id}`, "denied")} variant="outline" size="xs"
+      for ask in pendingAsksOf(cid) key=ask.id
+        column gap=8 padding="10px 14px" background=card border-bottom="1px solid" border-color=line
+          row gap=8 align-items=center
+            icon "sparkles" size=15 color=fg
+            text "Master needs your decision" font-size=12.5 font-weight=600
+          text `${ask.question}` font-size=13 line-height=1.45
+          row gap=6 flex-wrap=wrap align-items=center
+            for opt in (ask.options ?? []) key=opt
+              Button `${opt}` press={answerAsk(cid, ask, `${opt}`)} variant="outline" size="xs"
+            view flex=1 min-width=180
+              OsField value=askDraft placeholder="Or type custom guidance…"
+            Button "Reply" press={answerAsk(cid, ask, askDraft)} size="xs" disabled=(askDraft.trim() == "")
+      for al in climbAlerts.filter(a => `${a.climbId}` == cid).slice(0, 2) key=al.id
+        row gap=8 align-items=center padding="6px 14px" background=card border-bottom="1px solid" border-color=line font-size=12
+          Badge `${al.kind}` variant="outline"
+          text "New headless daemon event synced." color=dim flex=1
+          Button "Dismiss" press={climbAlertAck(`${al.id}`) else false} variant="ghost" size="xs"
       // ── Empty Onboarding State ──
       if climb == none
         column flex=1 align-items=center justify-content=center gap=14 padding=32 text-align=center
@@ -275,7 +368,7 @@ component ClimbHome
           if !screen.phone || mobileTab == "Climb" || mobileTab == "Fleet" || mobileTab == "More"
             column flex=1 min-width=0 min-height=0
               row flex-shrink=0 gap=4 align-items=center height=44 padding="0 12px" border-bottom="1px solid" border-color=line overflow-x=auto
-                Tabs value=centerTab options=["Chart", "Inspector", "Fleet & $", "Tools & MCP", "Models & OptChat", "Merge"]
+                Tabs value=centerTab options=["Chart", "Inspector", "Notebook", "Fleet & $", "Tools & MCP", "Models & OptChat", "Merge"]
               column flex=1 min-height=0 overflow-y=auto padding=18 gap=16
                 if centerTab == "Chart"
                   // Summary KPI strip
@@ -301,21 +394,71 @@ component ClimbHome
                     for r in climb.rungs ?? [] key=r.id
                       SetRow glyph="layers"
                         Two title=`${r.id} · ${r.name} (${r.role})` sub=`${r.command}`
+                  // Live Measurement Queue
+                  let climbRuns = runsOf(cid)
+                  if climbRuns.length > 0
+                    Section title="Measurement Queue & Recent Runs" note="Exclusive node locking, build pipelining, and CLIMB_CARD_FREE early release."
+                      for rn in climbRuns.slice(0, 10) key=rn.id
+                        row gap=8 align-items=center padding="8px 10px" border="1px solid" border-color=line border-radius=8
+                          Badge `${rn.state}` variant=(rn.state == "done" ? "secondary" : "outline")
+                          Two title=`${rn.rung} · ${rn.expId} @ ${rn.node}${Number(rn.lane ?? -1) >= 0 ? ` (lane ${rn.lane})` : ""}` sub=`${rn.summary}`
+                          if rn.state == "queued" || rn.state == "running"
+                            Button "Cancel" press={cancelClimbRun(cid, `${rn.id}`)} variant="ghost" size="xs"
                 else if centerTab == "Inspector"
                   if selExpObj == none
-                    OsEmpty words="Select an experiment card on the left to inspect its hypothesis, prediction, evidence, and worker feed."
+                    OsEmpty words="Select an experiment card on the left to inspect its hypothesis, prediction, PNG artifacts, and live diff."
                   else
+                    let expArts = artifactsOf(cid).filter(a => `${a.expId}` == `${selExpObj.id}` || `${a.expId}` == "trunk")
                     column gap=12
-                      row justify-content=space-between align-items=center
+                      row justify-content=space-between align-items=center flex-wrap=wrap gap=8
                         column gap=2
                           text `${selExpObj.id} · ${selExpObj.title}` font-size=17 font-weight=600
-                          text `Lane: ${selExpObj.lane} · State: ${selExpObj.state}` font-size=12.5 color=dim
-                        Badge `${selExpObj.state}` variant="secondary"
+                          text `Lane: ${selExpObj.lane} · State: ${selExpObj.state}${selExpObj.primaryMeasured != none ? ` · Measured: ${selExpObj.primaryMeasured}` : ""}` font-size=12.5 color=dim
+                        row gap=6 align-items=center
+                          Button (expDiffLoading ? "Loading…" : "Load Diff") press={loadExpDiff(cid, `${selExpObj.id}`)} variant="outline" size="xs" disabled=expDiffLoading
+                          Badge `${selExpObj.state}` variant="secondary"
                       column gap=6 padding=12 background=card border-radius=8
                         text "Hypothesis" font-size=12 font-weight=600 color=dim
                         text `${selExpObj.hypothesis}` font-size=13.5 line-height=1.5
                         text "Prediction" font-size=12 font-weight=600 color=dim margin-top=6
                         text `${selExpObj.prediction}` font-size=13.5
+                        if `${selExpObj.why ?? ""}` != ""
+                          text "Verdict / Notes" font-size=12 font-weight=600 color=dim margin-top=6
+                          text `${selExpObj.why}` font-size=13 line-height=1.45
+                      if expArts.length > 0
+                        Section title=`Visual Artifacts (${expArts.length})` note="Encrypted end-to-end with per-blob AES-256-GCM keys."
+                          row gap=10 flex-wrap=wrap padding="6px 0"
+                            for art in expArts key=art.id
+                              let url = `${clBlobUrls[`${art.blobId}`] ?? ""}`
+                              column gap=6 padding=8 border="1px solid" border-color=line border-radius=8 width=220 background=card
+                                text `${art.title}` font-size=12 font-weight=600
+                                if url != ""
+                                  img src=url alt=`${art.title}` width="100%" border-radius=6 cursor=pointer press={zoomImgUrl = url; zoomImgTitle = `${art.title}`}
+                                else
+                                  Button "Decrypt & View PNG" press={loadClimbBlobUrl(cid, `${art.blobId}`, `${art.blobKeyB64u}`, `${art.mime}`)} variant="outline" size="xs"
+                                if `${art.caption ?? ""}` != ""
+                                  text `${art.caption}` font-size=11 color=dim
+                      if expDiffText != ""
+                        column gap=6 padding=10 border="1px solid" border-color=line border-radius=8 background=bg
+                          text `Diff (${selExpObj.id} vs climb/trunk)` font-size=12 font-weight=600 color=dim
+                          text expDiffText font-family=mono() font-size=11.5 white-space=pre-wrap max-height=320 overflow-y=auto
+                else if centerTab == "Notebook"
+                  let allV = verdictsOf(cid)
+                  let filtV = nbQuery.trim() == "" ? allV : allV.filter(v => `${v.expId} ${v.verdict} ${v.lane} ${v.claim} ${v.why} ${v.evidence}`.toLowerCase().includes(nbQuery.trim().toLowerCase()))
+                  Section title=`Verdict Notebook (${allV.length})` note="Evidence-gated causal memory: every verdict cites real hash-chained ledger #seq entries."
+                    column gap=10 padding="8px 0"
+                      Search value=nbQuery placeholder="Filter verdicts by mechanism, lane, or #seq…"
+                      if filtV.length == 0
+                        OsEmpty words="No verdicts recorded yet. As Master completes experiments, causal verdicts appear here."
+                      for v in filtV key=v.id
+                        column gap=4 padding=12 border="1px solid" border-color=line border-radius=8 background=card
+                          row gap=8 align-items=center justify-content=space-between
+                            row gap=6 align-items=center
+                              Badge `${v.verdict}` variant=(v.verdict == "worked" ? "default" : "outline")
+                              text `${v.expId} · ${v.lane}` font-family=mono() font-size=12 font-weight=600
+                            text `${v.evidence}` font-family=mono() font-size=11.5 color=dim
+                          text `${v.claim}` font-size=13.5 font-weight=500
+                          text `${v.why}` font-size=12.5 color=dim line-height=1.45
                 else if centerTab == "Fleet & $"
                   Section title="Active Compute Connectors & Budget Caps" note=`Connectors enabled: ${(climb.connectors ?? []).join(", ")} · Idle reaper: ${climb.budget?.idleReapMin ?? 15} min · Max nodes: ${climb.budget?.maxNodes ?? 2}`
                     column gap=10 padding="12px 0"
@@ -332,28 +475,53 @@ component ClimbHome
                       if nodesOf(cid).length == 0
                         text "No ephemeral cloud nodes currently running ($0.00/hr compute burn)." font-size=13 color=dim padding="8px 0"
                       for n in nodesOf(cid) key=n.id
-                        SetRow glyph="cpu"
+                        row gap=8 align-items=center padding="10px 12px" border="1px solid" border-color=line border-radius=8
+                          icon "cpu" size=15 color=dim
                           Two title=`${n.id} (${n.connector} · ${n.shape})` sub=`$${Number(n.usdPerHr ?? 0).toFixed(2)}/hr · ${n.region} · ${n.state}`
+                          if n.state != "destroyed"
+                            Button "+1h" press={fleetAction(cid, `${n.id}`, "extend")} variant="outline" size="xs"
+                            Button "Destroy" press={fleetAction(cid, `${n.id}`, "destroy")} variant="ghost" size="xs"
                 else if centerTab == "Tools & MCP"
-                  Section title="Custom Worker Tools" note="Declarative CLI/profiler wrappers configured for this climb."
+                  Section title="Custom Worker Tools" note="Declarative typed CLI/profiler wrappers configured for this climb."
                     for t in climb.tools ?? [] key=t.name
                       SetRow glyph="wrench"
-                        Two title=`${t.name}` sub=`${t.command}`
+                        Two title=`${t.name}${t.returnsImages != none && `${t.returnsImages}` != "" ? ` (${t.returnsImages})` : ""}` sub=`${t.command}`
+                  Section title="Offline Docs Packs" note="Local indexed reference docs exposed via docs_search / docs_read."
+                    if (climb.docsPacks ?? []).length == 0
+                      text "No offline docs packs attached." font-size=13 color=dim padding="4px 0"
+                    for dp in climb.docsPacks ?? [] key=dp.name
+                      SetRow glyph="book-open"
+                        Two title=`${dp.name}` sub=`${dp.path}`
                   Section title="Attached MCP Servers" note="External MCP servers routed through the fail-closed redactor."
                     if (climb.mcp ?? []).length == 0
                       text "No external MCP servers attached yet. Re-open Climb Architect to add one." font-size=13 color=dim padding="8px 0"
                     for s in climb.mcp ?? [] key=s.url
                       SetRow glyph="layers"
                         Two title=`${s.name}` sub=`${s.url}`
+                  let frList = frictionOf(cid)
+                  if frList.length > 0
+                    Section title=`Worker Friction Log (${frList.length})` note="Reported bottlenecks & tool gaps from autonomous workers."
+                      for fr in frList.slice(-15) key=fr.id
+                        column gap=2 padding="8px 10px" background=card border-radius=7
+                          text `${fr.who}${fr.expId != "" ? ` · ${fr.expId}` : ""}${Number(fr.minutes ?? 0) > 0 ? ` · ~${fr.minutes}m` : ""}` font-family=mono() font-size=11 color=dim
+                          text `${fr.text}` font-size=12.5 line-height=1.45
                 else if centerTab == "Models & OptChat"
                   OptChatCostPanel cfg=cfg catalog=clCatalog change=updateClimbOptChat pickRole=openClimbExplorer
                 else
-                  Section title="Human-Only Merge Center" note="No agent can push to `main`. Accepted experiments accumulate on `climb/trunk` until you merge or open a PR with passkey confirmation."
+                  Section title="Human-Only Merge Center" note="No agent can push to `main`. Accepted experiments accumulate on `climb/trunk` until you verify the hash-chained ledger and push a PR branch."
                     column gap=10 padding="12px 0"
+                      if mergeStatus != ""
+                        text mergeStatus font-size=12.5 color=ok
                       for r in climb.repos ?? [] key=r.alias
-                        row gap=10 align-items=center padding=12 border="1px solid" border-color=line border-radius=8
+                        row gap=8 align-items=center padding=12 border="1px solid" border-color=line border-radius=8 flex-wrap=wrap
                           Two title=`${r.alias} (${r.trunkBranch} → ${r.baseBranch})` sub=`${r.path}`
-                          Button "Verify & Open PR" press={clSaid = `Queued rebase + gate verification for ${r.alias}`} variant="outline" size="sm"
+                          Button "Preview & Verify" press={previewClimbMerge(cid, `${r.alias}`)} variant="outline" size="xs" disabled=mergeBusy
+                          Button "Push PR Branch" press={applyClimbMerge(cid, `${r.alias}`, false)} variant="outline" size="xs" disabled=mergeBusy
+                          Button "Open GitHub PR" press={applyClimbMerge(cid, `${r.alias}`, true)} size="xs" disabled=mergeBusy
+                      if mergePreviewText != ""
+                        column gap=6 padding=10 border="1px solid" border-color=line border-radius=8 background=bg
+                          text "Verified Commits & Diff Stat" font-size=12 font-weight=600 color=dim
+                          text mergePreviewText font-family=mono() font-size=11.5 white-space=pre-wrap max-height=300 overflow-y=auto
           // Right Pane: Master Feed & Universal Steering Composer
           if !screen.phone || mobileTab == "Feed"
             column width=(screen.phone ? "100%" : "350px") flex-shrink=0 min-height=0 border-left=(screen.phone ? "none" : "1px solid") border-color=line
@@ -400,4 +568,9 @@ component ClimbHome
         row gap=8 justify-content=flex-end
           Button "Cancel" press={proposeOpen = false} variant="ghost" size="sm"
           Button "Queue experiment" press={addManualExperiment(cid)} size="sm" disabled=(propTitle.trim() == "")
+    Dialog open=(zoomImgUrl != "") title=zoomImgTitle width=880 max-width="95vw"
+      column gap=10
+        img src=zoomImgUrl alt=zoomImgTitle width="100%" border-radius=8
+        row justify-content=flex-end
+          Button "Close" press={zoomImgUrl = ""} variant="ghost" size="sm"
     OpenRouterExplorer open=climbOrOpen apiBase=apiBase() aaUrl=aaIndexUrl() value=activeModel config=sharedOrConfig title=`Choose ${climbOrRole} model & providers` select=pickClimbModel saveConfig={clSaid = "Save global provider rules in ID OS · AI & Keys"}

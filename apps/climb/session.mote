@@ -19,16 +19,21 @@ fn unlocked(): bool = clAk != none
 
 // ---- Encrypted Climb State Journal ----
 // Ops:
-//   climb.put    {id, name, state, objective, lanes, repos, protectedPaths, rungs, tools, mcp, connectors, budget, optchat, at}
-//   exp.put      {climbId, id, title, lane, hypothesis, prediction, state, deltaPct, llmUsd, computeUsd, why, dontRetry, at}
-//   point.add    {climbId, id, label, value, rung, accepted, at}
-//   node.put     {climbId, id, connector, shape, region, usdPerHr, deadlineAt, state}
+//   climb.put    {id, name, state, objective, lanes, repos, protectedPaths, rungs, tools, mcp, docsPacks, connectors, budget, optchat, at}
+//   exp.put      {climbId, id, title, lane, hypothesis, prediction, evidence, touches, state, deltaPct, llmUsd, computeUsd, why, dontRetry, baseSha, headSha, at}
+//   point.add    {climbId, id, seq, expId, label, value, rung, accepted, metrics, at}
+//   node.put     {climbId, id, connector, shape, region, usdPerHr, deadlineAt, lastJobAt, state}
 //   approval.put {climbId, id, title, detail, costUsd, state}
 //   feed.add     {climbId, id, kind, text, at}
+//   artifact.put {climbId, expId, id, kind, title, caption, mime, blobId, blobKeyB64u, at}
+//   verdict.put  {climbId, id, expId, verdict, lane, claim, why, evidence, at}
+//   run.put      {climbId, id, expId, rung, node, lane, state, pointSeq, summary, at}
+//   friction.add {climbId, id, expId, who, minutes, text, at}
+//   ask.put      {climbId, id, question, options, answer, state, at}
 //   draft.put    {data: {...}}   (E2EE Architect session & blueprint draft)
 //   draft.clear  {}
 
-fn journalEmpty(): json = {climbs: {}, exps: {}, points: {}, nodes: {}, approvals: {}, feed: {}, draft: none, scrub: none}
+fn journalEmpty(): json = {climbs: {}, exps: {}, points: {}, nodes: {}, approvals: {}, feed: {}, artifacts: {}, verdicts: {}, runs: {}, friction: {}, asks: {}, draft: none, scrub: none}
 
 fn journalFold(state: json, e: OsEntry): json
   let climbs: json = {...(state?.climbs ?? {})}
@@ -37,6 +42,11 @@ fn journalFold(state: json, e: OsEntry): json
   let nodes: json = {...(state?.nodes ?? {})}
   let approvals: json = {...(state?.approvals ?? {})}
   let feed: json = {...(state?.feed ?? {})}
+  let artifacts: json = {...(state?.artifacts ?? {})}
+  let verdicts: json = {...(state?.verdicts ?? {})}
+  let runs: json = {...(state?.runs ?? {})}
+  let friction: json = {...(state?.friction ?? {})}
+  let asks: json = {...(state?.asks ?? {})}
   let draft: json = state?.draft ?? none
   let scrub: json = state?.scrub ?? none
   for op in e.ops
@@ -52,7 +62,7 @@ fn journalFold(state: json, e: OsEntry): json
       exps[cid] = map
     else if op.op == "point.add"
       let list: json[] = [...(points[cid] ?? [])]
-      list.push({id, label: `${op.label ?? ""}`, value: Number(op.value ?? 0), rung: `${op.rung ?? "L2"}`, accepted: op.accepted == true, at: op.at ?? e.at})
+      list.push({id, seq: Number(op.seq ?? list.length + 1), expId: `${op.expId ?? ""}`, label: `${op.label ?? ""}`, value: Number(op.value ?? 0), rung: `${op.rung ?? "L2"}`, accepted: op.accepted == true, metrics: op.metrics ?? {}, at: op.at ?? e.at})
       points[cid] = list
     else if op.op == "node.put"
       let map: json = {...(nodes[cid] ?? {})}
@@ -66,13 +76,35 @@ fn journalFold(state: json, e: OsEntry): json
       let list: json[] = [...(feed[cid] ?? [])]
       list.push({id, kind: `${op.kind ?? "talk"}`, text: `${op.text ?? ""}`, at: op.at ?? e.at})
       feed[cid] = list
+    else if op.op == "artifact.put"
+      let list: json[] = [...(artifacts[cid] ?? [])].filter(a => `${a.id}` != id)
+      list.push({id, expId: `${op.expId ?? ""}`, kind: `${op.kind ?? "image"}`, title: `${op.title ?? ""}`, caption: `${op.caption ?? ""}`, mime: `${op.mime ?? "image/png"}`, blobId: `${op.blobId ?? ""}`, blobKeyB64u: `${op.blobKeyB64u ?? ""}`, at: op.at ?? e.at})
+      artifacts[cid] = list
+    else if op.op == "verdict.put"
+      let map: json = {...(verdicts[cid] ?? {})}
+      map[id] = {...op, id, at: op.at ?? e.at}
+      verdicts[cid] = map
+    else if op.op == "run.put"
+      let map: json = {...(runs[cid] ?? {})}
+      let prev = map[id] ?? {}
+      map[id] = {...prev, ...op, id, at: op.at ?? prev.at ?? e.at}
+      runs[cid] = map
+    else if op.op == "friction.add"
+      let list: json[] = [...(friction[cid] ?? [])]
+      list.push({id, expId: `${op.expId ?? ""}`, who: `${op.who ?? ""}`, minutes: Number(op.minutes ?? 0), text: `${op.text ?? ""}`, at: op.at ?? e.at})
+      friction[cid] = list
+    else if op.op == "ask.put"
+      let map: json = {...(asks[cid] ?? {})}
+      let prev = map[id] ?? {}
+      map[id] = {...prev, ...op, id, at: op.at ?? prev.at ?? e.at}
+      asks[cid] = map
     else if op.op == "draft.put"
       draft = op.data ?? none
     else if op.op == "draft.clear"
       draft = none
     else if op.op == "scrub.put"
       scrub = op.data ?? none
-  return {...state, climbs, exps, points, nodes, approvals, feed, draft, scrub}
+  return {...state, climbs, exps, points, nodes, approvals, feed, artifacts, verdicts, runs, friction, asks, draft, scrub}
 
 fn journalId(): bytes = osNamedJournalId("climb", unb32(clAccount)?, "climb")?
 fn journalSealKey(): bytes = osJournalKey(clAk ?? bytes.new(32), journalId()?)?
@@ -81,6 +113,10 @@ fn cachePath(): string = `climb/${clAccount}.climb`
 fn cacheKey(): bytes = osCacheKey(clAk ?? bytes.new(32), unb32(journalDeviceId()?)?)?
 
 live climbDaemons: ClimbDaemonSeen[] = myClimbDaemons() else []
+live climbAlerts: json[] = myClimbAlerts() else []
+
+state clBoundDaemonId = ""
+state clBlobUrls: json = {}
 
 watch journalHead
   if unlocked()
@@ -193,15 +229,41 @@ fn climbDaemonRpc(d: ClimbDaemonSeen, t: string, payload: json, timeoutMs: numbe
   return {ok: false, error: `Timed out waiting for daemon "${d.name}" (${d.id}). Check \`os-daemon service status\` on your Mac.`}
 
 action syncDaemonSecretsIfNeeded(d: ClimbDaemonSeen)
-  if clSecretsSyncedDaemon == d.id return
-  if sharedOpenRouterKey == "" && sharedFirecrawlKey == "" && sharedExaKey == "" return
-  let res = climbDaemonRpc(d, "secrets_sync", {
-    openrouter: sharedOpenRouterKey,
-    firecrawl: sharedFirecrawlKey,
-    exa: sharedExaKey
-  }, 8000)
-  if res.ok == true
-    clSecretsSyncedDaemon = d.id
+  if clSecretsSyncedDaemon != d.id && (sharedOpenRouterKey != "" || sharedFirecrawlKey != "" || sharedExaKey != "")
+    let res = climbDaemonRpc(d, "secrets_sync", {
+      openrouter: sharedOpenRouterKey,
+      firecrawl: sharedFirecrawlKey,
+      exa: sharedExaKey
+    }, 8000)
+    if res.ok == true
+      clSecretsSyncedDaemon = d.id
+  if clBoundDaemonId != d.id && unlocked() && clAccount != ""
+    let jid = journalId() else bytes.new(0)
+    let jkey = journalSealKey() else bytes.new(0)
+    if jid.length == 16 && jkey.length == 32
+      let bres = climbDaemonRpc(d, "climb.bind_journal", {
+        account: clAccount,
+        journalIdB32: b32(jid),
+        journalKeyB64u: crypto.reveal(jkey.base64url()),
+        relayUrl: local() ? "http://localhost:4879" : "https://climb.os.software"
+      }, 8000)
+      if bres.ok == true
+        clBoundDaemonId = d.id
+
+// Decrypt an opaque `ClimbBlob` PNG/image using the per-blob key from the E2EE journal.
+action loadClimbBlobUrl(climbId: string, blobId: string, blobKeyB64u: string, mime: string)
+  if blobId == "" || blobKeyB64u == "" || clBlobUrls[blobId] != none return
+  let packed = climbBlobGet(blobId) else none
+  if packed == none || (packed?.length ?? 0) < 28 return
+  let key = bytes.base64url(blobKeyB64u) else bytes.new(0)
+  if key.length != 32 return
+  let raw: bytes = packed ?? bytes.new(0)
+  let plain = crypto.aes.open(key, raw.slice(0, 12), raw.slice(12), {aad: bytes(`os/v1/climb-blob|${climbId}`)}) else none
+  if plain == none return
+  let b64 = (plain ?? bytes.new(0)).base64()
+  let next: json = {...clBlobUrls}
+  next[blobId] = `data:${mime == "" ? "image/png" : mime};base64,${b64}`
+  clBlobUrls = next
 
 // Hooks for shared E2EE ScrubGuardModal (`pkg:ui/scrub.mote`)
 fn scrubActiveDaemonName(): string = activeClimbDaemon()?.name ?? ""

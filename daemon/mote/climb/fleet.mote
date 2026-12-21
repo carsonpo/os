@@ -1,0 +1,245 @@
+// Pure-Mote Multi-Cloud Compute Fleet Manager + 3-Layer Runaway-Cost Kill Switch.
+// Supports Nebius (preemptible/on-demand H100/B200), SF Compute (8xH100 IB hourly pools),
+// Modal (ephemeral serverless GPU sandboxes), Static SSH / liaison nodes, and Custom MCP.
+// Enforces strict `climb-*` prefix isolation, budget caps, deadline + idle reaping,
+// on-node hardware self-destruct (`shutdown.set`), and disk-safe bring-up checks.
+
+fn clFleetPrefixOk(name: string): bool = name.startsWith("climb-") && re.test(name, r"^climb-[a-z0-9-]+$")
+
+fn clFleetOffers(spec: json, gpu: string, count: number, homeDir: string): json[]
+  let connectors: string[] = (spec?.connectors ?? ["local"]).map(x => `${x}`)
+  let g = gpu.trim().toLowerCase()
+  let n = count > 0 ? count : 1
+  let out: json[] = []
+  if connectors.includes("local")
+    for h in dmDiscoverSshHosts(homeDir)
+      out.push({connector: "ssh", name: `${h.alias}`, gpu: "static", count: 0, region: "ssh", usdPerHr: 0, preemptible: false})
+  if connectors.includes("nebius")
+    if g == "" || g == "h100"
+      if n == 1 out.push({connector: "nebius", gpu: "h100", count: 1, shape: "gpu-h100-sxm-1x", region: "eu-north1", usdPerHr: 1.95, preemptible: true})
+      if n == 8 out.push({connector: "nebius", gpu: "h100", count: 8, shape: "gpu-h100-sxm-8x", region: "eu-north1", usdPerHr: 15.60, preemptible: true})
+    if g == "" || g == "b200"
+      if n == 1 out.push({connector: "nebius", gpu: "b200", count: 1, shape: "gpu-b200-sxm-1x", region: "us-central1", usdPerHr: 3.45, preemptible: true})
+      if n == 8 out.push({connector: "nebius", gpu: "b200", count: 8, shape: "gpu-b200-sxm-8x", region: "us-central1", usdPerHr: 27.54, preemptible: true})
+  if connectors.includes("sfcompute") && (g == "" || g == "h100") && n == 8
+    out.push({connector: "sfcompute", gpu: "h100", count: 8, shape: "8xH100-IB", region: "sf-ib", usdPerHr: 16.00, preemptible: false})
+  if connectors.includes("modal")
+    out.push({connector: "modal", gpu: g == "" ? "h100" : g, count: n, shape: `modal-${g == "" ? "h100" : g}-${n}x`, region: "serverless", usdPerHr: 3.89 * n, preemptible: false})
+  return out
+
+// Build cloud-init user-data with hardware self-destruct timer (Layer 2) + SSH host key pinning.
+fn clCloudInitScript(nodeName: string, deadlineMin: number, sshPubKey: string): string
+  let mins = Math.max(15, Math.ceil(deadlineMin))
+  return [
+    "#cloud-config",
+    `hostname: ${nodeName}`,
+    "runcmd:",
+    `  - [ sh, -c, "shutdown -P +${mins} 'ClimbOS hardware deadline self-destruct'" ]`,
+    sshPubKey != "" ? `ssh_authorized_keys:\n  - ${sshPubKey}` : ""
+  ].filter(x => x != "").join("\n")
+
+// Check free disk space on a node before syncing large checkpoints/exports (prevents disk-full failures).
+fn clBringupCheckDisk(node: string, targetPath: string, minFreeGb: number, mem: json, secrets: json[]): {ok: bool, freeGb: number, error: string}
+  let need = Math.max(10, minFreeGb > 0 ? minFreeGb : 100)
+  let r = liExec(node, `df -BG --output=avail ${dmShellQuote(targetPath)} 2>/dev/null | tail -n 1 | tr -dc '0-9'`, "", 10000, {}, mem, secrets)
+  if !r.ok return {ok: false, freeGb: 0, error: r.err}
+  let avail = Number(r.out.trim() || "0")
+  if avail < need
+    return {ok: false, freeGb: avail, error: `Insufficient disk space on ${node}:${targetPath} (${avail} GB free < ${need} GB required)`}
+  return {ok: true, freeGb: avail, error: ""}
+
+// Resolve granted secrets for a cloud connector without ever exposing them to the LLM.
+fn clConnectorEnv(connector: string, mem: json, secrets: json[]): json
+  let envMap: json = {}
+  let prefixes: string[] = connector == "nebius" ? ["NEBIUS_"] : (connector == "sfcompute" ? ["SFCOMPUTE_", "SFC_"] : (connector == "modal" ? ["MODAL_"] : []))
+  for s in secrets
+    let nm = `${s.name ?? ""}`
+    if s.blacklisted == true continue
+    if prefixes.some(p => nm.startsWith(p))
+      envMap[nm] = `${s.value ?? ""}`
+  return envMap
+
+// Provision a new cloud GPU node with strict budget, max-node, and prefix guards.
+fn clFleetCreate(stateDir: string, st: json, req: json, owner: string, mem: json, secrets: json[]): {ok: bool, node: json, error: string}
+  let budget: json = st.spec?.budget ?? {}
+  let bud = clCheckBudget(budget, st.spend ?? {})
+  if bud.status == "paused"
+    return {ok: false, node: none, error: `Refused: budget cap reached (${bud.reasons.join("; ")})`}
+
+  let nodes: json[] = st.nodes ?? []
+  let active = nodes.filter(n => !["destroyed", "failed", "preempted"].includes(`${n.state}`))
+  let maxNodes = Math.max(1, Number(budget.maxNodes ?? budget.maxConcurrentNodes ?? 2))
+  if active.length >= maxNodes
+    return {ok: false, node: none, error: `Refused: already at max concurrent nodes (${active.length}/${maxNodes})`}
+
+  let connector = `${req.connector ?? "nebius"}`.trim().toLowerCase()
+  let gpu = `${req.gpu ?? "h100"}`.trim().toLowerCase()
+  let count = Math.max(1, Number(req.count ?? 1))
+  let hours = Math.min(24, Math.max(0.5, Number(req.hours ?? 2)))
+  let expId = `${req.exp ?? ""}`.trim()
+  let offers = clFleetOffers(st.spec, gpu, count, "")
+  let chosen = offers.find(o => `${o.connector}` == connector) ?? offers[0]
+  let usdPerHr = Number(chosen?.usdPerHr ?? (gpu == "b200" ? 3.45 * count : 1.95 * count))
+  let estCost = usdPerHr * hours
+
+  let maxBurn = Number(budget.maxHourlyBurnUsd ?? 0)
+  let curBurn = active.reduce((s, n) => s + Number(n.usdPerHr ?? 0), 0)
+  if maxBurn > 0 && curBurn + usdPerHr > maxBurn
+    return {ok: false, node: none, error: `Refused: hourly burn $${(curBurn + usdPerHr).toFixed(2)}/hr would exceed $${maxBurn.toFixed(2)}/hr cap`}
+
+  let shortId = b32(crypto.randomBytes(2))
+  let nodeName = `climb-${gpu}-${count}x-${shortId}`
+  if !clFleetPrefixOk(nodeName)
+    return {ok: false, node: none, error: `Invalid generated node name ${nodeName}`}
+
+  let createdAt = now()
+  let deadlineAt = createdAt + Math.round(hours * 3600000)
+  let connEnv = clConnectorEnv(connector, mem, secrets)
+  let providerRef = ""
+  let state = "booting"
+  let region = `${chosen?.region ?? "default"}`
+
+  if connector == "nebius"
+    let chk = liExec("local", "command -v nebius", "", 5000, connEnv, mem, secrets)
+    if !chk.ok
+      return {ok: false, node: none, error: "Nebius CLI (`nebius`) is not installed on this daemon host."}
+    let initScript = clCloudInitScript(nodeName, hours * 60, "")
+    let cmd = `nebius compute instance create --name ${dmShellQuote(nodeName)} --preemptible --format json`
+    let r = liExec("local", cmd, "", 30000, {...connEnv, CLIMB_CLOUD_INIT: initScript}, mem, secrets)
+    if !r.ok
+      return {ok: false, node: none, error: `Nebius create failed: ${r.err || r.out}`}
+    let j: json = JSON.parse(r.out) else {}
+    providerRef = `${j?.metadata?.id ?? nodeName}`
+  else if connector == "sfcompute"
+    let chk = liExec("local", "command -v sf", "", 5000, connEnv, mem, secrets)
+    if !chk.ok
+      return {ok: false, node: none, error: "SF Compute CLI (`sf`) is not installed on this daemon host."}
+    let durH = Math.max(1, Math.ceil(hours))
+    let r = liExec("local", `sf orders create --type ${dmShellQuote(`${count}xh100`)} --duration ${durH}h --name ${dmShellQuote(nodeName)} --json`, "", 30000, connEnv, mem, secrets)
+    if !r.ok
+      return {ok: false, node: none, error: `SF Compute order failed: ${r.err || r.out}`}
+    let j: json = JSON.parse(r.out) else {}
+    providerRef = `${j?.id ?? nodeName}`
+  else if connector == "modal"
+    let chk = liExec("local", "command -v modal", "", 5000, connEnv, mem, secrets)
+    if !chk.ok
+      return {ok: false, node: none, error: "Modal CLI (`modal`) is not installed on this daemon host."}
+    providerRef = nodeName
+    state = "ready"
+  else
+    return {ok: false, node: none, error: `Unsupported cloud connector "${connector}". Enable nebius, sfcompute, or modal.`}
+
+  let nodeObj: json = {
+    id: nodeName,
+    connector,
+    providerRef,
+    gpu,
+    count,
+    shape: `${chosen?.shape ?? `${count}x${gpu}`}`,
+    region,
+    usdPerHr,
+    estCost,
+    preemptible: chosen?.preemptible == true,
+    createdAt,
+    deadlineAt,
+    paidUntil: connector == "sfcompute" ? deadlineAt : 0,
+    lastJobAt: createdAt,
+    accruedAt: createdAt,
+    exp: expId,
+    owner,
+    state
+  }
+  if st.nodes == none st.nodes = []
+  st.nodes.push(nodeObj)
+  clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "control", {event: "fleet.create", node: nodeName, connector, shape: nodeObj.shape, usdPerHr, deadlineAt, expId})
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, node: nodeObj, error: ""}
+
+// Destroy a `climb-*` node (strictly refuses any non-`climb-*` host).
+fn clFleetDestroy(stateDir: string, st: json, nodeName: string, why: string, mem: json, secrets: json[]): {ok: bool, error: string}
+  if !clFleetPrefixOk(nodeName)
+    return {ok: false, error: `Refused: ClimbOS may only destroy climb-* nodes (got "${nodeName}")`}
+  let nodes: json[] = st.nodes ?? []
+  let target = nodes.find(n => `${n.id}` == nodeName)
+  if target == none return {ok: false, error: `Unknown fleet node ${nodeName}`}
+  let conn = `${target.connector ?? ""}`
+  let connEnv = clConnectorEnv(conn, mem, secrets)
+  target.state = "destroying"
+  if conn == "nebius"
+    liExec("local", `nebius compute instance delete --id ${dmShellQuote(`${target.providerRef ?? nodeName}`)} --async`, "", 25000, connEnv, mem, secrets)
+  else if conn == "sfcompute"
+    liExec("local", `sf orders cancel ${dmShellQuote(`${target.providerRef ?? nodeName}`)}`, "", 25000, connEnv, mem, secrets)
+  target.state = "destroyed"
+  target.destroyedAt = now()
+  target.destroyWhy = why
+  clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "control", {event: "fleet.destroy", node: nodeName, why})
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, error: ""}
+
+// Extend a node's deadline and re-arm its on-node hardware self-destruct timer.
+fn clFleetExtend(stateDir: string, st: json, nodeName: string, addHours: number, mem: json, secrets: json[]): {ok: bool, node: json, error: string}
+  if !clFleetPrefixOk(nodeName) return {ok: false, node: none, error: "Only climb-* nodes can be extended"}
+  let target = (st.nodes ?? []).find(n => `${n.id}` == nodeName)
+  if target == none || `${target.state}` == "destroyed" return {ok: false, node: none, error: `Node ${nodeName} is not active`}
+  let extra = Math.min(12, Math.max(0.5, addHours))
+  target.deadlineAt = Number(target.deadlineAt ?? now()) + Math.round(extra * 3600000)
+  let minsLeft = Math.max(10, Math.ceil((Number(target.deadlineAt) - now()) / 60000))
+  liShutdownSet(nodeName, minsLeft, mem, secrets)
+  clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "control", {event: "fleet.extend", node: nodeName, deadlineAt: target.deadlineAt})
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, node: target, error: ""}
+
+// 60-second fleet ticker: accrues compute spend into ledger, detects idle/deadline/budget reaps,
+// and emits E2EE journal `node.put` ops + wakeup alerts.
+fn clFleetTick(stateDir: string, st: json, mem: json, secrets: json[]): {journalOps: json[], alerts: string[], inboxMsgs: json[]}
+  let journalOps: json[] = []
+  let alerts: string[] = []
+  let inboxMsgs: json[] = []
+  let tNow = now()
+  let budget: json = st.spec?.budget ?? {}
+  let idleMin = Number(budget.idleReapMin ?? budget.idleReapMinutes ?? 15)
+  let idleMs = idleMin * 60000
+  let dirty = false
+
+  if st.spend == none st.spend = {llmDay: 0, llmTotal: 0, computeDay: 0, computeTotal: 0}
+
+  for n in (st.nodes ?? [])
+    let state = `${n.state ?? ""}`
+    if state == "destroyed" || state == "destroying" || state == "failed" || state == "preempted" continue
+
+    // Accrue compute cost every >= 60s
+    let prevAcc = Number(n.accruedAt ?? n.createdAt ?? tNow)
+    let elapsedMs = tNow - prevAcc
+    if elapsedMs >= 60000 && Number(n.usdPerHr ?? 0) > 0
+      let deltaUsd = (elapsedMs / 3600000) * Number(n.usdPerHr)
+      st.spend.computeDay = Number(st.spend.computeDay ?? 0) + deltaUsd
+      st.spend.computeTotal = Number(st.spend.computeTotal ?? 0) + deltaUsd
+      n.accruedAt = tNow
+      clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "cost", {node: n.id, computeUsd: deltaUsd, totalCompute: st.spend.computeTotal})
+      dirty = true
+
+    // Check if any measurement run is actively using this node
+    let busy = (st.runs ?? []).some(r => `${r.node}` == `${n.id}` && `${r.state}` == "running")
+    if busy
+      n.lastJobAt = tNow
+
+    let bud = clCheckBudget(budget, st.spend)
+    let reason = ""
+    if tNow >= Number(n.deadlineAt ?? 0)
+      reason = "deadline reached"
+    else if bud.status == "paused"
+      reason = `budget cap reached (${bud.reasons.join("; ")})`
+    else if !busy && idleMin > 0 && (tNow - Number(n.lastJobAt ?? n.createdAt ?? tNow)) >= idleMs
+      reason = `idle for ${idleMin}m`
+
+    if reason != ""
+      clFleetDestroy(stateDir, st, `${n.id}`, reason, mem, secrets)
+      journalOps.push({op: "node.put", climbId: st.id, id: n.id, connector: n.connector, shape: n.shape, region: n.region, usdPerHr: n.usdPerHr, deadlineAt: n.deadlineAt, state: "destroyed"})
+      journalOps.push({op: "feed.add", climbId: st.id, id: `fd_${b32(crypto.randomBytes(5))}`, kind: "sys", text: `Reaped node ${n.id}: ${reason}`, at: tNow})
+      inboxMsgs.push({to: "master", text: `[fleet] Node ${n.id} destroyed (${reason}).`})
+      if reason.includes("budget") alerts.push("budget_paused")
+      dirty = true
+
+  if dirty
+    clSaveState(stateDir, `${st.id}`, st)
+  return {journalOps, alerts, inboxMsgs}

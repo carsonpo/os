@@ -5,15 +5,16 @@
   "type": "module",
   "scripts": {
     "test": "bun test",
-    "link": "bun run src/index.ts link",
-    "start": "bun run src/index.ts run",
+    "build": "mote build mote/daemon.mote --lib --out dist",
+    "link": "bun bin/os-daemon.mjs link",
+    "start": "bun bin/os-daemon.mjs run",
     "build:mote": "mote build mote/daemon.mote --lib --out dist",
     "start:mote": "bun bin/os-daemon.mjs run",
     "link:mote": "bun bin/os-daemon.mjs link",
-    "service:install": "bun run src/index.ts service install",
-    "service:status": "bun run src/index.ts service status",
-    "service:logs": "bun run src/index.ts service logs",
-    "service:restart": "bun run src/index.ts service restart",
-    "service:uninstall": "bun run src/index.ts service uninstall"
+    "service:install": "bun bin/os-daemon.mjs service install",
+    "service:status": "bun bin/os-daemon.mjs service status",
+    "service:logs": "bun bin/os-daemon.mjs service logs",
+    "service:restart": "bun bin/os-daemon.mjs service restart",
+    "service:uninstall": "bun bin/os-daemon.mjs service uninstall"
   }
 }

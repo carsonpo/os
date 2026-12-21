@@ -1,0 +1,145 @@
+// Pure-Mote OpenRouter, Exa, and Firecrawl Gateway for os-daemon.
+// Every outbound payload and inbound response passes through fail-closed `dmScrubText()`.
+
+fn dmScrubMessages(msgs: json[], secrets: json[]): {messages: json[], hits: string[]}
+  let out: json[] = []
+  let hits: string[] = []
+  for m in msgs
+    let copy: json = {...m}
+    if Array.isArray(m.content)
+      let parts: json[] = []
+      for pt in m.content
+        if `${pt?.type ?? ""}` == "text"
+          let sc = dmScrubText(`${pt.text ?? ""}`, secrets)
+          parts.push({...pt, text: sc.text})
+          for h in sc.hits
+            if !hits.includes(h) hits.push(h)
+        else
+          parts.push(pt)
+      copy.content = parts
+    else if m.content != none
+      let sc = dmScrubText(`${m.content}`, secrets)
+      copy.content = sc.text
+      for h in sc.hits
+        if !hits.includes(h) hits.push(h)
+    out.push(copy)
+  return {messages: out, hits}
+
+// Call OpenRouter `/chat/completions` with tool calls, provider routing, reasoning, and multimodal images.
+fn dmOpenRouterChat(apiKey: string, req: json, secrets: json[]): json
+  if apiKey.trim() == ""
+    return {ok: false, error: "No OpenRouter API key synced. Open ClimbOS/IdOS with your daemon linked to sync keys.", content: "", reasoning: "", toolCalls: [], usage: {}, costUsd: 0, redactedHits: []}
+  let scrubbed = dmScrubMessages(req.messages ?? [], secrets)
+  let body: json = {
+    model: `${req.model ?? "anthropic/claude-sonnet-4.5"}`,
+    messages: scrubbed.messages,
+    max_completion_tokens: Number(req.maxTokens ?? 8192) || 8192
+  }
+  if Array.isArray(req.tools) && req.tools.length > 0
+    body.tools = req.tools
+  if req.provider != none
+    body.provider = req.provider
+  if req.reasoning != none
+    body.reasoning = req.reasoning
+  if req.temperature != none
+    body.temperature = Number(req.temperature)
+
+  let r = net.send("POST", "https://openrouter.ai/api/v1/chat/completions", {
+    headers: {
+      "Authorization": `Bearer ${apiKey.trim()}`,
+      "Content-Type": "application/json",
+      "HTTP-Referer": "https://climb.os.software",
+      "X-Title": "ClimbOS"
+    },
+    body,
+    timeout: Number(req.timeoutMs ?? 120000) || 120000
+  }) else err => none
+  if r == none
+    return {ok: false, error: "OpenRouter network timeout or unreachable.", content: "", reasoning: "", toolCalls: [], usage: {}, costUsd: 0, redactedHits: scrubbed.hits}
+  let j: json = r.json ?? {}
+  if !r.ok
+    let emsg = `${j?.error?.message ?? `OpenRouter HTTP ${r.status}`}`
+    return {ok: false, error: dmScrubText(emsg, secrets).text, content: "", reasoning: "", toolCalls: [], usage: {}, costUsd: 0, redactedHits: scrubbed.hits}
+
+  let choice: json = (j.choices ?? [])[0] ?? {}
+  let msg: json = choice.message ?? {}
+  let rawContent = `${msg.content ?? ""}`
+  let rawReason = `${msg.reasoning ?? msg.reasoning_content ?? ""}`
+  let cleanContent = dmScrubText(rawContent, secrets)
+  let cleanReason = dmScrubText(rawReason, secrets)
+  let allHits: string[] = [...scrubbed.hits]
+  for h in [...cleanContent.hits, ...cleanReason.hits]
+    if !allHits.includes(h) allHits.push(h)
+
+  let rawCalls: json[] = msg.tool_calls ?? []
+  let calls: json[] = []
+  for tc in rawCalls
+    let fnObj: json = tc.function ?? {}
+    let name = `${fnObj.name ?? ""}`
+    let argStr = `${fnObj.arguments ?? "{}"}`
+    let parsedArgs: json = JSON.parse(argStr) else {_raw: argStr}
+    calls.push({id: `${tc.id ?? `call_${calls.length}`}`, name, args: parsedArgs, rawArgs: argStr})
+
+  let usage: json = j.usage ?? {}
+  let costUsd = Number(usage.cost ?? 0)
+  if !(costUsd > 0)
+    let pTok = Number(usage.prompt_tokens ?? 0)
+    let cTok = Number(usage.completion_tokens ?? 0)
+    let cachedTok = Number(usage.prompt_tokens_details?.cached_tokens ?? 0)
+    let inRate = Number(req.inPerM ?? 3.0)
+    let outRate = Number(req.outPerM ?? 15.0)
+    let uncached = Math.max(0, pTok - cachedTok)
+    costUsd = ((uncached * inRate) + (cachedTok * inRate * 0.1) + (cTok * outRate)) / 1000000
+
+  return {
+    ok: true,
+    error: "",
+    content: cleanContent.text,
+    reasoning: cleanReason.text,
+    toolCalls: calls,
+    rawMessage: {role: "assistant", content: rawContent == "" ? none : cleanContent.text, tool_calls: rawCalls.length > 0 ? rawCalls : none},
+    usage,
+    costUsd,
+    redactedHits: allHits
+  }
+
+// Search the public web via Exa.ai (scrubbed query & results).
+fn dmWebSearch(exaKey: string, query: string, limit: number, secrets: json[]): json
+  if exaKey.trim() == ""
+    return {ok: false, error: "No Exa API key synced. Add one in IdOS · AI & Keys.", results: []}
+  let cleanQ = dmScrubText(query, secrets).text
+  let n = Math.min(8, Math.max(1, limit > 0 ? limit : 5))
+  let r = net.send("POST", "https://api.exa.ai/search", {
+    headers: {"x-api-key": exaKey.trim(), "Content-Type": "application/json"},
+    body: {query: cleanQ, numResults: n, contents: {highlights: {maxCharacters: 600}}},
+    timeout: 20000
+  }) else err => none
+  if r == none || !r.ok
+    return {ok: false, error: `Exa search failed (${r == none ? "network" : r.status}).`, results: []}
+  let items: json[] = (r.json?.results ?? []).map(x => ({
+    title: dmScrubText(`${x.title ?? ""}`, secrets).text,
+    url: `${x.url ?? ""}`,
+    snippet: dmScrubText(`${(x.highlights ?? []).join(" … ") || x.text || ""}`.slice(0, 500), secrets).text
+  }))
+  return {ok: true, error: "", results: items}
+
+// Scrape/read one public web page as Markdown via Firecrawl (with plain HTTP fallback).
+fn dmWebFetch(firecrawlKey: string, url: string, secrets: json[]): json
+  let target = url.trim()
+  if !target.startsWith("http://") && !target.startsWith("https://")
+    return {ok: false, error: "URL must start with http:// or https://", text: ""}
+  if firecrawlKey.trim() != ""
+    let r = net.send("POST", "https://api.firecrawl.dev/v1/scrape", {
+      headers: {"Authorization": `Bearer ${firecrawlKey.trim()}`, "Content-Type": "application/json"},
+      body: {url: target, formats: ["markdown"], onlyMainContent: true},
+      timeout: 30000
+    }) else err => none
+    if r != none && r.ok
+      let md = `${r.json?.data?.markdown ?? ""}`
+      return {ok: true, error: "", text: dmScrubText(md.slice(0, 16000), secrets).text}
+  let raw = net.send("GET", target, {timeout: 15000}) else err => none
+  if raw == none || !raw.ok
+    return {ok: false, error: `Could not fetch ${target} (${raw == none ? "network" : raw.status}).`, text: ""}
+  let stripped = re.replace(`${raw.text ?? ""}`, r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", " ")
+  let compact = re.replace(stripped, r"\s+", " ").trim()
+  return {ok: true, error: "", text: dmScrubText(compact.slice(0, 12000), secrets).text}

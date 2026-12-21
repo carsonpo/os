@@ -1,0 +1,85 @@
+// Pure-Mote Evidence-Gated Verdict Notebook.
+// Every verdict must explain the causal mechanism and cite real hash-chained ledger entries (#n).
+// real hash-chained ledger entries (#n), preventing agents from repeating dead ends.
+
+fn clNbKinds(): string[] = ["worked", "failed", "neutral", "blocked"]
+
+fn clNbCitedSeqs(evidence: string): number[]
+  let out: number[] = []
+  for tok in re.replace(evidence, r"[^#0-9]+", " ").split(" ")
+    if tok.startsWith("#") && tok.length > 1
+      let n = Number(tok.slice(1))
+      if Number.isFinite(n) && n >= 1 && !out.includes(n)
+        out.push(n)
+  return out
+
+fn clNbValidate(dir: string, verdict: string, claim: string, why: string, evidence: string): string
+  if !clNbKinds().includes(verdict)
+    return `verdict must be one of: ${clNbKinds().join(", ")}`
+  if claim.trim().length < 20
+    return "claim must describe what was tried (at least 20 characters)"
+  if why.trim().length < 40
+    return "why must explain the mechanism, not just the number (at least 40 characters)"
+  let seqs = clNbCitedSeqs(evidence)
+  if seqs.length == 0
+    return "evidence must cite at least one ledger entry, e.g. #4 #7"
+  for n in seqs
+    if !clLedgerHasSeq(dir, n)
+      return `ledger has no entry #${n}`
+  return ""
+
+fn clNbFormatLine(v: json): string
+  return `${v.expId} ${`${v.verdict ?? ""}`.toUpperCase()} [${v.lane ?? ""}] ${v.claim} — ${v.why} (${v.evidence})`
+
+fn clNbAdd(stateDir: string, st: json, expId: string, verdict: string, claim: string, why: string, evidence: string, by: string): {ok: bool, entry: json, line: string, error: string}
+  let dir = clClimbDir(stateDir, `${st.id}`)
+  let bad = clNbValidate(dir, verdict, claim, why, evidence)
+  if bad != "" return {ok: false, entry: none, line: "", error: bad}
+  let card = (st.exps ?? {})[expId]
+  let lane = `${card?.lane ?? ""}`
+  let item: json = {
+    id: `v_${b32(crypto.randomBytes(6))}`,
+    expId,
+    verdict,
+    lane,
+    claim: claim.trim(),
+    why: why.trim(),
+    evidence: evidence.trim(),
+    by,
+    at: now()
+  }
+  if st.verdicts == none st.verdicts = []
+  st.verdicts.push(item)
+  clLedgerAppend(dir, "verdict", {expId, verdict, lane, claim: item.claim, why: item.why, evidence: item.evidence, by})
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, entry: item, line: clNbFormatLine(item), error: ""}
+
+fn clNbSearch(st: json, query: string, limit: number): string[]
+  let words = query.trim().toLowerCase().split(" ").filter(w => w != "")
+  let list: json[] = st.verdicts ?? []
+  let out: string[] = []
+  let i = list.length - 1
+  while i >= 0
+    let line = clNbFormatLine(list[i])
+    let low = line.toLowerCase()
+    let hit = words.every(w => low.includes(w))
+    if hit
+      out.push(line)
+      if out.length >= (limit > 0 ? limit : 20) break
+    i -= 1
+  return out
+
+// Render the newest 6 KB of verdicts into a `<notebook>` prompt block for every agent turn.
+fn clNbPromptBlock(st: json): string
+  let list: json[] = st.verdicts ?? []
+  if list.length == 0 return "<notebook>\n(No verdicts recorded yet.)\n</notebook>"
+  let lines: string[] = []
+  let size = 0
+  let i = list.length - 1
+  while i >= 0
+    let ln = clNbFormatLine(list[i])
+    size += ln.length + 1
+    if size > 6000 break
+    lines.unshift(ln)
+    i -= 1
+  return `<notebook>\n${lines.join("\n")}\n</notebook>`

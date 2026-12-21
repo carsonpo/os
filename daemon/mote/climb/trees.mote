@@ -1,0 +1,160 @@
+// Pure-Mote Multi-Repo Bare-Mirror Worktrees, File-Touch Conflict Locking & Safe Trunk Merges.
+// Generalized bare-mirror git worktrees for 1..N attached repositories.
+// `main` / `baseBranch` is NEVER committed to or pushed by any autonomous agent.
+
+fn clTreeOk(name: string): bool = name == "trunk" || re.test(name, r"^E[0-9]{4}$")
+fn clTreeBranch(name: string): string = name == "trunk" ? "climb/trunk" : `climb/${name}`
+fn clTreeRoot(stateDir: string, climbId: string, treeName: string): string = `${clClimbDir(stateDir, climbId)}/trees/${treeName}`
+fn clMirrorDir(stateDir: string, climbId: string, alias: string): string = `${clClimbDir(stateDir, climbId)}/mirrors/${alias}.git`
+
+// Initialize bare mirrors for every attached Git repo and create the `trunk` worktree on `climb/trunk`.
+fn clTreeInit(stateDir: string, climbId: string, spec: json, node: string, mem: json, secrets: json[]): json
+  let baseDir = clClimbDir(stateDir, climbId)
+  let repos: json[] = spec?.repos ?? []
+  if repos.length == 0
+    return {ok: false, error: "No repositories configured in ClimbSpec.", heads: []}
+  let lines: string[] = [
+    "set -eu",
+    `BASE=${dmShellQuote(baseDir)}`,
+    `mkdir -p "$BASE/mirrors" "$BASE/trees/trunk" "$BASE/cache"`
+  ]
+  for r in repos
+    let alias = `${r.alias ?? "repo"}`.trim()
+    let srcPath = `${r.path ?? ""}`.trim()
+    let baseBr = `${r.baseBranch ?? "main"}`.trim()
+    if alias == "" || srcPath == "" continue
+    lines.push(`G="$BASE/mirrors/${alias}.git"`)
+    lines.push(`if [ ! -d "$G" ]; then git clone --bare ${dmShellQuote(srcPath)} "$G" >/dev/null 2>&1; fi`)
+    lines.push(`git -C "$G" fetch origin >/dev/null 2>&1 || true`)
+    lines.push(`if ! git -C "$G" show-ref --verify --quiet refs/heads/climb/trunk; then`)
+    lines.push(`  BASE_REF=${dmShellQuote(baseBr)}`)
+    lines.push(`  git -C "$G" show-ref --verify --quiet "refs/heads/$BASE_REF" || BASE_REF=$(git -C "$G" symbolic-ref --short HEAD 2>/dev/null || echo main)`)
+    lines.push(`  git -C "$G" branch climb/trunk "$BASE_REF"`)
+    lines.push(`fi`)
+    lines.push(`if [ ! -e "$BASE/trees/trunk/${alias}/.git" ]; then git -C "$G" worktree add "$BASE/trees/trunk/${alias}" climb/trunk >/dev/null 2>&1; fi`)
+    lines.push(`echo "${alias} $(git -C "$BASE/trees/trunk/${alias}" rev-parse --short=12 HEAD)"`)
+
+  let res = liExec(node == "" ? "local" : node, lines.join("\n"), "", 60000, {}, mem, secrets)
+  if !res.ok
+    return {ok: false, error: res.err != "" ? res.err : res.out, heads: []}
+  return {ok: true, error: "", heads: res.out.trim().split("\n").filter(x => x != "")}
+
+// Create isolated per-experiment worktrees across all attached repos on branch `climb/<expId>`.
+fn clTreeMake(stateDir: string, climbId: string, spec: json, expId: string, node: string, mem: json, secrets: json[]): json
+  if !clTreeOk(expId) return {ok: false, error: `Invalid tree name ${expId}`, root: "", heads: []}
+  let baseDir = clClimbDir(stateDir, climbId)
+  let branch = clTreeBranch(expId)
+  let repos: json[] = spec?.repos ?? []
+  let lines: string[] = [
+    "set -eu",
+    `BASE=${dmShellQuote(baseDir)}`,
+    `mkdir -p "$BASE/cache" "$BASE/trees/${expId}"`,
+    // Serialize git worktree creation against parallel dispatches
+    `if command -v flock >/dev/null 2>&1; then exec 9>"$BASE/cache/.git-turn"; flock -w 15 9; fi`
+  ]
+  for r in repos
+    let alias = `${r.alias ?? "repo"}`.trim()
+    if alias == "" continue
+    lines.push(`G="$BASE/mirrors/${alias}.git"`)
+    lines.push(`if [ ! -e "$BASE/trees/${expId}/${alias}/.git" ]; then`)
+    lines.push(`  if git -C "$G" show-ref --verify --quiet "refs/heads/${branch}"; then`)
+    lines.push(`    git -C "$G" worktree add "$BASE/trees/${expId}/${alias}" "${branch}" >/dev/null 2>&1`)
+    lines.push(`  else`)
+    lines.push(`    git -C "$G" worktree add -b "${branch}" "$BASE/trees/${expId}/${alias}" climb/trunk >/dev/null 2>&1`)
+    lines.push(`  fi`)
+    lines.push(`fi`)
+    lines.push(`echo "${alias} $(git -C "$BASE/trees/${expId}/${alias}" rev-parse --abbrev-ref HEAD) $(git -C "$BASE/trees/${expId}/${alias}" rev-parse --short=12 HEAD)"`)
+
+  let res = liExec(node == "" ? "local" : node, lines.join("\n"), "", 45000, {}, mem, secrets)
+  if !res.ok
+    return {ok: false, error: res.err != "" ? res.err : res.out, root: "", heads: []}
+  return {ok: true, error: "", root: clTreeRoot(stateDir, climbId, expId), heads: res.out.trim().split("\n").filter(x => x != "")}
+
+// Remove an experiment's worktree while keeping its `climb/<expId>` branch for audit history.
+fn clTreeDrop(stateDir: string, climbId: string, spec: json, expId: string, node: string, mem: json, secrets: json[]): bool
+  if !clTreeOk(expId) || expId == "trunk" return false
+  let baseDir = clClimbDir(stateDir, climbId)
+  let lines: string[] = ["set -eu", `BASE=${dmShellQuote(baseDir)}`]
+  for r in (spec?.repos ?? [])
+    let alias = `${r.alias ?? ""}`.trim()
+    if alias == "" continue
+    lines.push(`[ -e "$BASE/trees/${expId}/${alias}/.git" ] && git -C "$BASE/mirrors/${alias}.git" worktree remove --force "$BASE/trees/${expId}/${alias}" || true`)
+  lines.push(`rm -rf "$BASE/trees/${expId}" || true`)
+  return liExec(node == "" ? "local" : node, lines.join("\n"), "", 30000, {}, mem, secrets).ok
+
+// Verify that an experiment's worktree has NOT modified any protected harness/golden path.
+fn clTreeCheckProtected(stateDir: string, climbId: string, spec: json, expId: string, node: string, mem: json, secrets: json[]): {ok: bool, violations: string[]}
+  let root = clTreeRoot(stateDir, climbId, expId)
+  let violations: string[] = []
+  for r in (spec?.repos ?? [])
+    let alias = `${r.alias ?? ""}`.trim()
+    if alias == "" continue
+    let cmd = `cd ${dmShellQuote(`${root}/${alias}`)} && (git diff --name-only climb/trunk; git ls-files --others --exclude-standard) | sort -u`
+    let res = liExec(node == "" ? "local" : node, cmd, "", 15000, {}, mem, secrets)
+    if res.ok
+      for f in res.out.split("\n")
+        let p = f.trim()
+        if p == "" continue
+        if clIsProtectedPath(spec, p) || clIsProtectedPath(spec, `${alias}/${p}`)
+          violations.push(`${alias}/${p}`)
+  return {ok: violations.length == 0, violations}
+
+// Compute diff summary or single-file diff for an experiment against `climb/trunk`.
+fn clTreeDiff(stateDir: string, climbId: string, spec: json, expId: string, repoAlias: string, filePath: string, node: string, mem: json, secrets: json[]): json
+  let root = clTreeRoot(stateDir, climbId, expId)
+  let repos: json[] = spec?.repos ?? []
+  let target = repoAlias != "" ? repos.find(r => `${r.alias}` == repoAlias) : repos[0]
+  if target == none return {ok: false, error: `Unknown repo ${repoAlias}`, diff: "", stat: ""}
+  let alias = `${target.alias}`
+  let dir = `${root}/${alias}`
+  let cmd = `git -C ${dmShellQuote(dir)} log --oneline climb/trunk..HEAD; echo "---"; git -C ${dmShellQuote(dir)} diff --stat climb/trunk`
+  if filePath.trim() != ""
+    cmd = `git -C ${dmShellQuote(dir)} diff climb/trunk -- ${dmShellQuote(filePath.trim())}`
+  let res = liExec(node == "" ? "local" : node, cmd, "", 20000, {}, mem, secrets)
+  if !res.ok return {ok: false, error: res.err, diff: "", stat: ""}
+  return {ok: true, error: "", repo: alias, diff: res.out.slice(0, 40000), stat: res.out.slice(0, 8000)}
+
+// Merge an accepted experiment (`climb/<expId>`) into `climb/trunk` across every modified repo.
+fn clTreeMergeToTrunk(stateDir: string, climbId: string, spec: json, expId: string, node: string, mem: json, secrets: json[]): json
+  if !clTreeOk(expId) || expId == "trunk" return {ok: false, error: "Invalid experiment id", commits: []}
+  let check = clTreeCheckProtected(stateDir, climbId, spec, expId, node, mem, secrets)
+  if !check.ok
+    return {ok: false, error: `Refused merge: protected paths touched (${check.violations.join(", ")})`, commits: []}
+  let baseDir = clClimbDir(stateDir, climbId)
+  let branch = clTreeBranch(expId)
+  let lines: string[] = [
+    "set -eu",
+    `BASE=${dmShellQuote(baseDir)}`,
+    `if command -v flock >/dev/null 2>&1; then exec 9>"$BASE/cache/.git-turn"; flock -w 15 9; fi`
+  ]
+  for r in (spec?.repos ?? [])
+    let alias = `${r.alias ?? ""}`.trim()
+    if alias == "" continue
+    lines.push(`T="$BASE/trees/trunk/${alias}"`)
+    lines.push(`git -C "$T" merge --no-edit "${branch}" >/dev/null 2>&1`)
+    lines.push(`echo "${alias} $(git -C "$T" rev-parse --short=12 HEAD)"`)
+  let res = liExec(node == "" ? "local" : node, lines.join("\n"), "", 30000, {}, mem, secrets)
+  if !res.ok
+    return {ok: false, error: `Merge conflict or git error: ${res.err || res.out}`, commits: []}
+  return {ok: true, error: "", commits: res.out.trim().split("\n").filter(x => x != "")}
+
+// File-touch overlap check between two experiments (refuses parallel workers colliding on files).
+fn clNormalizeTouches(raw: json): string[]
+  if Array.isArray(raw)
+    return raw.map(x => `${x}`.trim()).filter(x => x != "")
+  return `${raw ?? ""}`.split("\n").flatMap(l => l.split(",")).map(x => x.trim()).filter(x => x != "")
+
+fn clCheckTouchLock(runningExps: json[], candidateTouches: string[], selfId: string): {ok: bool, conflictExp: string, files: string[]}
+  if candidateTouches.length == 0 return {ok: true, conflictExp: "", files: []}
+  for ex in runningExps
+    let eid = `${ex.id ?? ""}`
+    if eid == selfId continue
+    let held = clNormalizeTouches(ex.touches)
+    let hit: string[] = []
+    for t in candidateTouches
+      for h in held
+        if t == h || t.startsWith(`${h}/`) || h.startsWith(`${t}/`)
+          if !hit.includes(t) hit.push(t)
+    if hit.length > 0
+      return {ok: false, conflictExp: eid, files: hit}
+  return {ok: true, conflictExp: "", files: []}

@@ -1,0 +1,144 @@
+// Pure-Mote Hash-Chained Climb Ledger, Deterministic Code Gate, Protected Paths & Budget Guards.
+
+fn clClimbDir(stateDir: string, climbId: string): string = `${stateDir}/climbs/${climbId}`
+
+fn clLedgerHash(seq: number, stream: string, at: number, prevHash: string, data: json): string
+  let h = sha([bytes(`${seq}|${stream}|${at}|${prevHash}|${JSON.stringify(data)}`)]) else bytes.new(0)
+  return h.hex()
+
+fn clLedgerLoad(dir: string): json[]
+  let f = fs.folder(dir) else none
+  if f == none return []
+  let raw = f.text("ledger.jsonl") else ""
+  if raw.trim() == "" return []
+  let out: json[] = []
+  for ln in raw.split("\n")
+    if ln.trim() == "" continue
+    let e: json = JSON.parse(ln) else none
+    if e != none out.push(e)
+  return out
+
+fn clLedgerVerify(entries: json[]): {ok: bool, count: number, error: string}
+  let prev = "0000000000000000000000000000000000000000000000000000000000000000"
+  let i = 0
+  while i < entries.length
+    let e = entries[i]
+    let seq = Number(e.seq ?? 0)
+    if seq != i + 1 || `${e.prevHash ?? ""}` != prev
+      return {ok: false, count: i, error: `ledger_tampered at seq ${seq}: broken chain`}
+    let expected = clLedgerHash(seq, `${e.stream ?? ""}`, Number(e.at ?? 0), `${e.prevHash ?? ""}`, e.data ?? {})
+    if `${e.hash ?? ""}` != expected
+      return {ok: false, count: i, error: `ledger_tampered at seq ${seq}: hash mismatch`}
+    prev = `${e.hash}`
+    i += 1
+  return {ok: true, count: entries.length, error: ""}
+
+fn clLedgerAppend(dir: string, stream: string, data: json): json
+  clEnsureDir(dir)
+  let entries = clLedgerLoad(dir)
+  let seq = entries.length + 1
+  let prevHash = entries.length > 0 ? `${entries[entries.length - 1].hash}` : "0000000000000000000000000000000000000000000000000000000000000000"
+  let at = now()
+  let hash = clLedgerHash(seq, stream, at, prevHash, data)
+  let entry: json = {seq, stream, at, prevHash, hash, data}
+  let f = fs.folder(dir) else none
+  if f != none
+    let prevText = f.text("ledger.jsonl") else ""
+    f.write("ledger.jsonl", `${prevText}${JSON.stringify(entry)}\n`) else false
+  return entry
+
+fn clLedgerHasSeq(dir: string, seq: number): bool
+  let entries = clLedgerLoad(dir)
+  return seq >= 1 && seq <= entries.length
+
+// Guard against workers editing protected harness / golden / evaluator paths.
+fn clIsProtectedPath(spec: json, filePath: string): bool
+  let norm = filePath.replaceAll("\\", "/").trim()
+  while norm.startsWith("/")
+    norm = norm.slice(1)
+  if norm.startsWith("./")
+    norm = norm.slice(2)
+  let prot: string[] = (spec?.protectedPaths ?? []).map(x => `${x}`.trim()).filter(x => x != "")
+  for p in prot
+    let pref = p.replaceAll("\\", "/")
+    while pref.startsWith("/")
+      pref = pref.slice(1)
+    while pref.endsWith("/")
+      pref = pref.slice(0, pref.length - 1)
+    if pref == "" continue
+    if norm == pref || norm.startsWith(`${pref}/`) || norm.includes(`/${pref}/`) || norm.endsWith(`/${pref}`)
+      return true
+  return false
+
+// Parse simple constraint string like `exact == 1 && p90_ttft_ms <= 400` into structured constraints.
+fn clParseConstraintText(text: string): json[]
+  let out: json[] = []
+  for raw in text.split("&&")
+    let part = raw.trim()
+    if part == "" continue
+    for op in [">=", "<=", "==", ">", "<"]
+      let idx = part.indexOf(op)
+      if idx > 0
+        let key = part.slice(0, idx).trim()
+        let val = Number(part.slice(idx + op.length).trim())
+        if key != "" && Number.isFinite(val)
+          out.push({key, op, value: val, label: part})
+        break
+  return out
+
+// Deterministic code-only acceptance gate (no LLM can ever declare a benchmark win).
+fn clEvaluateGate(spec: json, baselinePrimary: number, metrics: json): {passed: bool, deltaPct: number, primary: number, reason: string}
+  let obj: json = spec?.objective ?? {}
+  let constraints: json[] = Array.isArray(obj.constraints) && obj.constraints.length > 0 ? obj.constraints : clParseConstraintText(`${obj.constraintText ?? ""}`)
+  for c in constraints
+    let k = `${c.key ?? ""}`
+    if metrics[k] == none || !Number.isFinite(Number(metrics[k]))
+      return {passed: false, deltaPct: 0, primary: 0, reason: `Missing required constraint metric "${k}"`}
+    let v = Number(metrics[k])
+    let target = Number(c.value ?? 0)
+    let op = `${c.op ?? "=="}`
+    let ok = op == ">=" ? v >= target : (op == "<=" ? v <= target : (op == "==" ? v == target : (op == ">" ? v > target : v < target)))
+    if !ok
+      return {passed: false, deltaPct: 0, primary: 0, reason: `Constraint failed: ${c.label ?? k} (${k}=${v}, need ${op} ${target})`}
+
+  let mKey = `${obj.metricKey ?? ""}`
+  if mKey == "" || metrics[mKey] == none || !Number.isFinite(Number(metrics[mKey]))
+    return {passed: false, deltaPct: 0, primary: 0, reason: `Missing primary metric "${mKey}"`}
+  let cand = Number(metrics[mKey])
+  let rawDelta = baselinePrimary == 0 ? 0 : ((cand - baselinePrimary) / Math.abs(baselinePrimary)) * 100
+  let dir = `${obj.direction ?? "up"}`
+  let gainPct = dir == "down" ? (0 - rawDelta) : rawDelta
+  let band = Number(obj.noiseBandPct ?? 1.5)
+  if baselinePrimary != 0 && gainPct <= band
+    return {passed: false, deltaPct: gainPct, primary: cand, reason: `Gain ${gainPct.toFixed(2)}% does not exceed noise band ±${band}%`}
+  return {passed: true, deltaPct: gainPct, primary: cand, reason: `Passed: ${gainPct >= 0 ? "+" : ""}${gainPct.toFixed(2)}% on ${obj.label ?? mKey} (${cand} ${obj.unit ?? ""})`}
+
+// Multi-tier budget guard (LLM + Compute, per-day / total / per-experiment, 80% warn / 100% pause).
+fn clCheckBudget(budget: json, spend: json): {status: string, reasons: string[]}
+  let reasons: string[] = []
+  let paused = false
+  let warn = false
+  let pairs: json[] = [
+    {label: "LLM daily cap", val: Number(spend?.llmDay ?? 0), cap: Number(budget?.llmDay ?? budget?.llmPerDayUsd ?? 50)},
+    {label: "LLM total cap", val: Number(spend?.llmTotal ?? 0), cap: Number(budget?.total ?? budget?.llmTotalUsd ?? 1000)},
+    {label: "Compute daily cap", val: Number(spend?.computeDay ?? 0), cap: Number(budget?.computeDay ?? budget?.computePerDayUsd ?? 150)},
+    {label: "Compute total cap", val: Number(spend?.computeTotal ?? 0), cap: Number(budget?.total ?? budget?.computeTotalUsd ?? 1000)}
+  ]
+  if spend?.expLlm != none && Number(budget?.llmPerExpUsd ?? 0) > 0
+    pairs.push({label: "Experiment LLM cap", val: Number(spend.expLlm), cap: Number(budget.llmPerExpUsd)})
+  if spend?.expCompute != none && Number(budget?.computePerExpUsd ?? 0) > 0
+    pairs.push({label: "Experiment compute cap", val: Number(spend.expCompute), cap: Number(budget.computePerExpUsd)})
+
+  for p in pairs
+    let cap = Number(p.cap)
+    let val = Number(p.val)
+    if cap <= 0 continue
+    let ratio = val / cap
+    if ratio >= 1
+      paused = true
+      reasons.push(`${p.label} reached $${val.toFixed(2)} / $${cap.toFixed(2)} (100%)`)
+    else if ratio >= 0.8
+      warn = true
+      reasons.push(`${p.label} at ${Math.round(ratio * 100)}% ($${val.toFixed(2)} / $${cap.toFixed(2)})`)
+
+  return {status: paused ? "paused" : (warn ? "warn" : "ok"), reasons}

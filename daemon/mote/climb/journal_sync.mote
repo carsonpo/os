@@ -1,0 +1,168 @@
+// Pure-Mote Headless E2EE ClimbOS Journal & Encrypted Blob Sync.
+// Directly reuses `pkg:crypto/journal.mote` (`osEntrySeal` / `osEntryOpen`) so every entry
+// written by the unattended daemon is byte-for-byte identical to browser-written ClimbOS entries.
+// The server never sees plaintext code, metrics, logs, captions, or PNG artifacts.
+
+fn clBindingPath(stateDir: string, account: string): string = `${stateDir}/climbs/binding_${account}.json`
+
+fn clEnsureDir(dir: string)
+  proc.run(["mkdir", "-p", dir], {timeout: 5000}) else {code: 1, out: "", err: "", cut: false}
+
+fn clSaveBinding(stateDir: string, binding: json): bool
+  clEnsureDir(`${stateDir}/climbs`)
+  let f = fs.folder(`${stateDir}/climbs`) else none
+  if f == none return false
+  let acc = `${binding.account ?? ""}`.trim()
+  if acc == "" return false
+  f.write(`binding_${acc}.json`, JSON.stringify(binding)) else false
+  // Lock file permissions to 0600 (scoped Climb journal key only).
+  proc.run(["chmod", "600", clBindingPath(stateDir, acc)], {timeout: 3000}) else {code: 1, out: "", err: "", cut: false}
+  return true
+
+fn clLoadBinding(stateDir: string, account: string): json
+  let f = fs.folder(`${stateDir}/climbs`) else none
+  if f == none return none
+  let raw = f.text(`binding_${account}.json`) else ""
+  if raw == "" return none
+  return JSON.parse(raw) else none
+
+fn clListBindings(stateDir: string): json[]
+  let f = fs.folder(`${stateDir}/climbs`) else none
+  if f == none return []
+  let out: json[] = []
+  let entries = f.entries() else []
+  for e in entries
+    if !e.folder && e.name.startsWith("binding_") && e.name.endsWith(".json")
+      let raw = f.text(e.name) else ""
+      let j: json = JSON.parse(raw) else none
+      if j != none && `${j.account ?? ""}` != "" && `${j.journalKeyB64u ?? ""}` != ""
+        out.push(j)
+  return out
+
+// Pull and verify all new encrypted journal entries from ClimbOS since `binding.lastN`.
+fn clJournalPull(id: json, stateDir: string, binding: json): {ok: bool, head: number, entries: OsEntry[], error: string}
+  let relay = `${binding.relayUrl ?? "https://climb.os.software"}`.trim()
+  let clean = relay.endsWith("/") ? relay.slice(0, relay.length - 1) : relay
+  let fromN = Number(binding.lastN ?? 0) + 1
+  let ts = now()
+  let sig = dmSignRelay(`${id.signSeedB64u}`, `os/v1/daemon-journal-since|${id.daemonId}|${ts}|${fromN}`) else ""
+  let r = net.send("POST", `${clean}/v1/daemon/journal/since`, {
+    body: {daemonId: id.daemonId, ts, from: fromN, sigB64u: sig},
+    timeout: 15000
+  }) else err => none
+  if r == none return {ok: false, head: Number(binding.lastN ?? 0), entries: [], error: "network error"}
+  if !r.ok return {ok: false, head: Number(binding.lastN ?? 0), entries: [], error: `HTTP ${r.status}`}
+
+  let jkey = bytes.base64url(`${binding.journalKeyB64u ?? ""}`) else bytes.new(0)
+  let jid = unb32(`${binding.journalIdB32 ?? ""}`) else bytes.new(0)
+  if jkey.length != 32 || jid.length != 16
+    return {ok: false, head: Number(binding.lastN ?? 0), entries: [], error: "Invalid journal binding key or id"}
+
+  let rawItems: json[] = r.json?.entries ?? []
+  let prevStored: bytes? = `${binding.lastStoredB64u ?? ""}` != "" ? (bytes.base64url(`${binding.lastStoredB64u}`) else none) : none
+  let opened: OsEntry[] = []
+  let curN = Number(binding.lastN ?? 0)
+
+  for item in rawItems
+    let n = Number(item.n ?? 0)
+    let stored = bytes.base64url(`${item.bodyB64u ?? ""}`) else bytes.new(0)
+    if n != curN + 1 || stored.length < 29
+      return {ok: false, head: curN, entries: opened, error: `Journal sequence mismatch at ${n} (expected ${curN + 1})`}
+    let ent = osEntryOpen(jkey, jid, n, stored, prevStored) else err => none
+    if ent == none
+      return {ok: false, head: curN, entries: opened, error: `Failed to verify/open journal entry ${n}`}
+    opened.push(ent)
+    prevStored = stored
+    curN = n
+
+  if opened.length > 0 && prevStored != none
+    binding.lastN = curN
+    binding.lastStoredB64u = crypto.reveal((prevStored ?? bytes.new(0)).base64url())
+    clSaveBinding(stateDir, binding)
+
+  return {ok: true, head: Number(r.json?.head ?? curN), entries: opened, error: ""}
+
+// Seal and append an atomic batch of ops into the owner's ClimbOS E2EE journal.
+// Retries once if another device appended concurrently (`409 taken`).
+fn clJournalAppend(id: json, stateDir: string, binding: json, ops: json[]): {ok: bool, n: number, error: string}
+  if ops.length == 0 return {ok: true, n: Number(binding.lastN ?? 0), error: ""}
+  let relay = `${binding.relayUrl ?? "https://climb.os.software"}`.trim()
+  let clean = relay.endsWith("/") ? relay.slice(0, relay.length - 1) : relay
+  let jkey = bytes.base64url(`${binding.journalKeyB64u ?? ""}`) else bytes.new(0)
+  let jid = unb32(`${binding.journalIdB32 ?? ""}`) else bytes.new(0)
+  if jkey.length != 32 || jid.length != 16
+    return {ok: false, n: 0, error: "Invalid journal binding key or id"}
+
+  let attempt = 0
+  while attempt < 3
+    attempt += 1
+    let curN = Number(binding.lastN ?? 0)
+    let nextN = curN + 1
+    let prevStored: bytes? = curN == 0 ? none : (bytes.base64url(`${binding.lastStoredB64u ?? ""}`) else none)
+    if curN > 0 && prevStored == none
+      let pulled = clJournalPull(id, stateDir, binding)
+      if !pulled.ok return {ok: false, n: 0, error: pulled.error}
+      continue
+    let sealed = osEntrySeal(jkey, jid, nextN, prevStored, now(), `${id.daemonId}`, ops, none) else bytes.new(0)
+    if sealed.length == 0
+      return {ok: false, n: 0, error: "Failed to seal journal entry"}
+    let bodyB64u = crypto.reveal(sealed.base64url())
+    let ts = now()
+    let sig = dmSignRelay(`${id.signSeedB64u}`, `os/v1/daemon-journal-append|${id.daemonId}|${ts}|${nextN}|${bodyB64u.slice(0, 64)}`) else ""
+    let r = net.send("POST", `${clean}/v1/daemon/journal/append`, {
+      body: {daemonId: id.daemonId, ts, n: nextN, bodyB64u, sigB64u: sig},
+      timeout: 15000
+    }) else err => none
+    if r == none return {ok: false, n: 0, error: "network error"}
+    if r.ok
+      binding.lastN = nextN
+      binding.lastStoredB64u = bodyB64u
+      clSaveBinding(stateDir, binding)
+      return {ok: true, n: nextN, error: ""}
+    if r.status == 409
+      // Another device wrote entry `nextN` first; pull and retry cleanly.
+      clJournalPull(id, stateDir, binding)
+      continue
+    return {ok: false, n: 0, error: `HTTP ${r.status}: ${`${r.json?.error ?? ""}`}`}
+  return {ok: false, n: 0, error: "Journal append contention after 3 retries"}
+
+// Encrypt a binary artifact (PNG timeline, flamegraph, trace) with a fresh 32-byte key and
+// upload opaque ciphertext to ClimbOS `ClimbBlob`. Returns `{ok, blobId, blobKeyB64u, size}`.
+fn clBlobUpload(id: json, binding: json, climbId: string, mime: string, rawBytes: bytes): json
+  if rawBytes.length == 0 return {ok: false, error: "Empty blob"}
+  if rawBytes.length > 3500000 return {ok: false, error: "Blob exceeds 3.5 MB limit"}
+  let relay = `${binding.relayUrl ?? "https://climb.os.software"}`.trim()
+  let clean = relay.endsWith("/") ? relay.slice(0, relay.length - 1) : relay
+  let key = crypto.randomBytes(32)
+  let nonce = crypto.randomBytes(12)
+  let ct = crypto.aes.seal(key, nonce, rawBytes, {aad: bytes(`os/v1/climb-blob|${climbId}`)}) else bytes.new(0)
+  if ct.length == 0 return {ok: false, error: "Blob encryption failed"}
+  let packed = crypto.reveal(bytes.join([nonce, ct]))
+  let ctB64u = packed.base64url()
+  let ts = now()
+  let sig = dmSignRelay(`${id.signSeedB64u}`, `os/v1/daemon-blob-put|${id.daemonId}|${ts}|${climbId}|${packed.length}`) else ""
+  let r = net.send("POST", `${clean}/v1/daemon/blob/put`, {
+    body: {daemonId: id.daemonId, ts, climbId, mime, ctB64u, sigB64u: sig},
+    timeout: 30000
+  }) else err => none
+  if r == none || !r.ok
+    return {ok: false, error: `Blob upload failed (${r == none ? "network" : r.status})`}
+  return {
+    ok: true,
+    blobId: `${r.json?.id ?? ""}`,
+    blobKeyB64u: crypto.reveal(key.base64url()),
+    size: rawBytes.length,
+    mime
+  }
+
+// Notify ClimbOS relay of a high-priority alert (opaque event tag only — zero plaintext).
+fn clSendAlert(id: json, binding: json, climbId: string, kind: string): bool
+  let relay = `${binding.relayUrl ?? "https://climb.os.software"}`.trim()
+  let clean = relay.endsWith("/") ? relay.slice(0, relay.length - 1) : relay
+  let ts = now()
+  let sig = dmSignRelay(`${id.signSeedB64u}`, `os/v1/daemon-alert|${id.daemonId}|${ts}|${climbId}|${kind}`) else ""
+  let r = net.send("POST", `${clean}/v1/daemon/alert`, {
+    body: {daemonId: id.daemonId, ts, climbId, kind, sigB64u: sig},
+    timeout: 10000
+  }) else err => none
+  return r != none && r.ok

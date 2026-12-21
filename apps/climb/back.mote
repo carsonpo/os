@@ -32,6 +32,33 @@ model ClimbFrame
   at: time = now
   index daemon, dir, at
 
+model ClimbBlob
+  id: string key
+  account: string
+  climbId: string
+  mime: string
+  size: number
+  ct: bytes
+  at: time = now
+  index account
+  index climbId
+
+model ClimbPushSub
+  id: string key
+  account: string
+  endpoint: string
+  body: string
+  at: time = now
+  index account
+
+model ClimbAlert
+  id: string key
+  account: string
+  climbId: string
+  kind: string
+  at: time = now
+  index account, at
+
 shape ClimbDaemonSeen
   id: string
   name: string
@@ -85,9 +112,44 @@ server fn climbFramePoll(daemonId: string, dir: string): bytes[] requires signed
     ClimbFrame.del(r.id) else 0
   return rows.map(r => r.ct)
 
+server fn climbBlobGet(id: string): bytes? requires signedIn limit 300 per minute
+  let m = me()?
+  let row = ClimbBlob.get(id)?
+  if row == none || row?.account != m.account return none
+  return row?.ct
+
+server fn climbPushSubscribe(id: string, endpoint: string, body: string): bool requires signedIn limit 60 per hour
+  let m = me()?
+  if id.length < 8 || endpoint.trim() == "" || body.length > 4096 fail("Invalid push subscription.", {kind: "invalid"})?
+  let ex = ClimbPushSub.get(id)?
+  if ex == none
+    ClimbPushSub.add({id, account: m.account, endpoint: endpoint.trim(), body, at: now()})?
+  else if ex?.account == m.account
+    ClimbPushSub.set(id, {endpoint: endpoint.trim(), body, at: now()})?
+  return true
+
+server fn climbPushUnsubscribe(id: string): bool requires signedIn limit 60 per hour
+  let m = me()?
+  let ex = ClimbPushSub.get(id)?
+  if ex != none && ex?.account == m.account
+    ClimbPushSub.del(id)?
+  return true
+
+server live fn myClimbAlerts(): json[] requires signedIn
+  let m = me()?
+  return ClimbAlert.find({account: m.account}, {order: "at desc", limit: 20})?.map(a => ({id: a.id, climbId: a.climbId, kind: a.kind, at: a.at}))
+
+server fn climbAlertAck(id: string): bool requires signedIn limit 300 per minute
+  let m = me()?
+  let row = ClimbAlert.get(id)?
+  if row != none && row?.account == m.account
+    ClimbAlert.del(id)?
+  return true
+
 server every 600000
   ClimbPair.del({until: before(now())})?
   ClimbFrame.del({at: before(now() - 3600000)})?
+  ClimbAlert.del({at: before(now() - 604800000)})?
 
 // ── Signed HTTP Relay Endpoints for `os-daemon` CLI ──────────────────────────────────────
 
@@ -141,3 +203,75 @@ server route POST "/v1/daemon/poll"(req) requires anyone limit 600 per minute by
     ClimbFrame.del(r.id) else 0
   ClimbDaemon.set(daemonId, {seen: now()}) else false
   return {status: 200, json: {frames: rows.map(r => r.ct.base64url())}}
+
+// ── Headless Daemon E2EE Journal Sync, Opaque Blobs & Wake Alerts ────────────────────────
+
+server route POST "/v1/daemon/journal/since"(req) requires anyone limit 600 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let fromN = Math.max(1, Number(j.from ?? 1))
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-journal-since|${daemonId}|${ts}|${fromN}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let jid = climbJournalOf(d?.account ?? "") else ""
+  if jid == "" return {status: 500, json: {error: "Journal id error."}}
+  let total = Entry.count({journal: jid}) else 0
+  let rows = Entry.find({journal: jid, n: after(fromN - 1)}, {order: "n", limit: 200}) else []
+  ClimbDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {journal: jid, head: total, entries: rows.map(r => ({n: r.n, bodyB64u: r.body.base64url()}))}}
+
+server route POST "/v1/daemon/journal/append"(req) requires anyone limit 600 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let n = Number(j.n ?? 0)
+  let bodyB64u = `${j.bodyB64u ?? ""}`
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-journal-append|${daemonId}|${ts}|${n}|${bodyB64u.slice(0, 64)}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let body = bytes.base64url(bodyB64u) else bytes.new(0)
+  if n < 1 || body.length < 29 || body.length > 13 + 65536 + 16
+    return {status: 400, json: {error: "Invalid journal entry size or number."}}
+  let jid = climbJournalOf(d?.account ?? "") else ""
+  if jid == "" return {status: 500, json: {error: "Journal id error."}}
+  let cur = Entry.count({journal: jid}) else 0
+  if cur != n - 1
+    return {status: 409, json: {error: `Entry ${n} is taken or out of order (head=${cur}).`, head: cur}}
+  let added = Entry.add({key: `${jid}/${n}`, journal: jid, n, body}) else none
+  if added == none return {status: 409, json: {error: "Entry contention."}}
+  changed("head", jid)
+  ClimbDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {ok: true, n}}
+
+server route POST "/v1/daemon/blob/put"(req) requires anyone limit 120 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let climbId = `${j.climbId ?? ""}`
+  let mime = `${j.mime ?? "application/octet-stream"}`.slice(0, 80)
+  let ctB64u = `${j.ctB64u ?? ""}`
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let ct = bytes.base64url(ctB64u) else bytes.new(0)
+  let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-blob-put|${daemonId}|${ts}|${climbId}|${ct.length}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  if ct.length < 28 || ct.length > 4200000
+    return {status: 400, json: {error: "Invalid blob size (max 4 MB)."}}
+  let bid = `cb_${b32(crypto.randomBytes(10))}`
+  let saved = ClimbBlob.add({id: bid, account: d?.account ?? "", climbId, mime, size: ct.length, ct, at: now()}) else none
+  if saved == none return {status: 500, json: {error: "Blob store error."}}
+  ClimbDaemon.set(daemonId, {seen: now()}) else false
+  return {status: 200, json: {ok: true, id: bid}}
+
+server route POST "/v1/daemon/alert"(req) requires anyone limit 120 per minute by ip
+  let j: json = req.json() else {}
+  let daemonId = `${j.daemonId ?? ""}`
+  let ts = Number(j.ts ?? 0)
+  let climbId = `${j.climbId ?? ""}`
+  let kind = `${j.kind ?? "climb.alert"}`.slice(0, 48)
+  let sigB64u = `${j.sigB64u ?? ""}`
+  let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-alert|${daemonId}|${ts}|${climbId}|${kind}`, ts, sigB64u)
+  if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
+  let aid = `al_${b32(crypto.randomBytes(8))}`
+  ClimbAlert.add({id: aid, account: d?.account ?? "", climbId, kind, at: now()}) else none
+  return {status: 200, json: {ok: true, id: aid}}

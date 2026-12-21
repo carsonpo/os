@@ -1,0 +1,101 @@
+// Pure-Mote Climb Experiment State Machine & Persistent Local Climb Store.
+// Strict experiment state transitions and crash-recoverable JSON climb state.
+
+fn clExpAllowedMoves(fromState: string): string[]
+  if fromState == "proposed" return ["queued", "running", "rejected", "abandoned"]
+  if fromState == "queued" return ["running", "abandoned", "rejected"]
+  if fromState == "running" return ["candidate", "valley", "no-change", "rejected", "abandoned"]
+  if fromState == "candidate" return ["full-run", "review", "abandoned", "rejected"]
+  if fromState == "valley" return ["full-run", "abandoned", "rejected"]
+  if fromState == "full-run" return ["review", "no-change", "rejected", "abandoned"]
+  if fromState == "review" return ["accepted", "review-fix", "rejected"]
+  if fromState == "review-fix" return ["running", "full-run", "review", "abandoned"]
+  if fromState == "accepted" return ["merged"]
+  return []
+
+fn clExpIsFinal(st: string): bool = ["merged", "rejected", "no-change", "abandoned"].includes(st)
+
+fn clLoadState(stateDir: string, climbId: string): json
+  let dir = clClimbDir(stateDir, climbId)
+  let f = fs.folder(dir) else none
+  if f == none return none
+  let raw = f.text("state.json") else ""
+  if raw == "" return none
+  return JSON.parse(raw) else none
+
+fn clSaveState(stateDir: string, climbId: string, st: json): bool
+  let dir = clClimbDir(stateDir, climbId)
+  clEnsureDir(dir)
+  let f = fs.folder(dir) else none
+  if f == none return false
+  f.write("state.json", JSON.stringify(st)) else false
+  return true
+
+fn clListClimbs(stateDir: string): string[]
+  let f = fs.folder(`${stateDir}/climbs`) else none
+  if f == none return []
+  let out: string[] = []
+  for e in (f.entries() else [])
+    if e.folder && !e.name.startsWith(".")
+      let sub = fs.folder(`${stateDir}/climbs/${e.name}`) else none
+      if sub != none && (sub.exists("state.json") else false)
+        out.push(e.name)
+  return out
+
+fn clNextExpId(st: json): string
+  let n = Number(st.expSeq ?? 0) + 1
+  st.expSeq = n
+  let s = `${n}`
+  let pad = s.length >= 4 ? s : `${"0000".slice(0, 4 - s.length)}${s}`
+  return `E${pad}`
+
+fn clProposeExp(stateDir: string, st: json, input: json, by: string): {ok: bool, exp: json, error: string}
+  let title = `${input.title ?? ""}`.trim()
+  let hyp = `${input.hypothesis ?? ""}`.trim()
+  let pred = `${input.prediction ?? ""}`.trim()
+  if title == "" || hyp == "" || pred == ""
+    return {ok: false, exp: none, error: "title, hypothesis, and quantitative prediction are all required."}
+  let id = clNextExpId(st)
+  let lane = `${input.lane ?? "general"}`.trim()
+  let touches = clNormalizeTouches(input.touches)
+  let card: json = {
+    id,
+    title: title.slice(0, 120),
+    lane: lane == "" ? "general" : lane,
+    hypothesis: hyp,
+    prediction: pred,
+    evidence: `${input.evidence ?? ""}`.trim(),
+    touches,
+    enables: `${input.enables ?? ""}`.trim(),
+    state: "proposed",
+    llmUsd: 0,
+    computeUsd: 0,
+    deltaPct: 0,
+    primaryMeasured: none,
+    result: "",
+    why: "",
+    by,
+    at: now(),
+    changed: now()
+  }
+  if st.exps == none st.exps = {}
+  st.exps[id] = card
+  clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "card", {action: "propose", id, title: card.title, lane: card.lane, prediction: card.prediction, touches})
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, exp: card, error: ""}
+
+fn clMoveExp(stateDir: string, st: json, expId: string, nextState: string, why: string, by: string): {ok: bool, exp: json, error: string}
+  let card = (st.exps ?? {})[expId]
+  if card == none return {ok: false, exp: none, error: `Unknown experiment ${expId}`}
+  let cur = `${card.state ?? "proposed"}`
+  if cur == nextState return {ok: true, exp: card, error: ""}
+  let allowed = clExpAllowedMoves(cur)
+  if !allowed.includes(nextState)
+    return {ok: false, exp: card, error: `Cannot move ${expId} from ${cur} to ${nextState} (allowed: ${allowed.join(", ") || "none"})`}
+  card.state = nextState
+  if why.trim() != "" card.why = why.trim()
+  card.changed = now()
+  st.exps[expId] = card
+  clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "card", {action: "move", id: expId, from: cur, to: nextState, why: why.trim(), by})
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, exp: card, error: ""}

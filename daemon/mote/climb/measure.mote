@@ -1,0 +1,232 @@
+// Pure-Mote Async Measurement Queue, Exclusive GPU Lane Scheduling, Build Pipelining,
+// `CLIMB_CARD_FREE=1` Early Release, and Exact Combinatorial Permutation Test (`compare`).
+// Async rung scheduling, build pipelining, early GPU release, and permutation testing.
+
+fn clMedian(xs: number[]): number
+  if xs.length == 0 return 0
+  let s = xs.toSorted((a, b) => a - b)
+  let m = Math.floor(s.length / 2)
+  return s.length % 2 == 1 ? s[m] : (s[m - 1] + s[m]) / 2
+
+fn clChoose(n: number, k: number): number
+  let r = 1
+  let i = 0
+  while i < k
+    r = r * (n - i) / (i + 1)
+    i += 1
+  return Math.round(r)
+
+// Exact non-parametric permutation test between repeated measurements of trunk vs candidate.
+// A difference is real only when the two ranges do not overlap AND 2 / C(n+m, n) <= 0.05.
+fn clCompareSeries(base: number[], cand: number[], lowerIsBetter: bool): {baseMed: number, candMed: number, pct: number, pValue: number, real: bool, improved: bool, verdict: string}
+  if base.length == 0 || cand.length == 0
+    return {baseMed: 0, candMed: 0, pct: 0, pValue: 1, real: false, improved: false, verdict: "need measurements on both sides"}
+  let b = clMedian(base)
+  let c = clMedian(cand)
+  let pct = b == 0 ? 0 : Math.round(((c - b) / Math.abs(b)) * 10000) / 100
+  let minC = Math.min(...cand)
+  let maxC = Math.max(...cand)
+  let minB = Math.min(...base)
+  let maxB = Math.max(...base)
+  let apart = minC > maxB || maxC < minB
+  let ways = Math.max(1, clChoose(base.length + cand.length, base.length))
+  let pValue = Math.min(1, 2 / ways)
+  let improved = lowerIsBetter ? c < b : c > b
+  if !apart
+    return {baseMed: b, candMed: c, pct, pValue, real: false, improved, verdict: `within noise: ranges overlap (base ${minB}..${maxB}, cand ${minC}..${maxC})`}
+  if pValue > 0.05
+    return {baseMed: b, candMed: c, pct, pValue, real: false, improved, verdict: `separated but underpowered (p=${pValue.toFixed(3)} > 0.05; add more repeats)`}
+  return {
+    baseMed: b,
+    candMed: c,
+    pct,
+    pValue,
+    real: true,
+    improved,
+    verdict: improved ? `REAL IMPROVEMENT (${pct >= 0 ? "+" : ""}${pct}%, p=${pValue.toFixed(4)})` : `REAL REGRESSION (${pct >= 0 ? "+" : ""}${pct}%, p=${pValue.toFixed(4)})`
+  }
+
+// Extract the last valid JSON object line emitted by a measurement script (`CLIMB_JSON:{...}` or `{...}`).
+fn clParseMetricJson(logText: string): json
+  let lines = logText.split("\n")
+  let i = lines.length - 1
+  while i >= 0
+    let ln = lines[i].trim()
+    if ln.startsWith("CLIMB_JSON:")
+      ln = ln.slice(11).trim()
+    if ln.startsWith("{") && ln.endsWith("}")
+      let parsed: json = JSON.parse(ln) else none
+      if parsed != none return parsed
+    i -= 1
+  return none
+
+fn clFindRung(spec: json, rungId: string): json
+  let rungs: json[] = spec?.rungs ?? []
+  return rungs.find(r => `${r.id}`.toUpperCase() == rungId.trim().toUpperCase())
+
+// Enqueue an async measurement run for `expId` (or `"trunk"`) on `node`.
+fn clMeasureEnqueue(stateDir: string, st: json, rungId: string, tree: string, node: string, args: string[], by: string): {ok: bool, run: json, error: string}
+  let rung = clFindRung(st.spec, rungId)
+  if rung == none return {ok: false, run: none, error: `Unknown measurement rung "${rungId}"`}
+  if !clTreeOk(tree) return {ok: false, run: none, error: `Invalid tree "${tree}" (use "trunk" or E0001)`}
+  let targetNode = node.trim() == "" ? (`${rung.runner ?? "local"}` == "hub" ? "local" : `${rung.runner ?? "local"}`) : node.trim()
+  let rid = `run_${b32(crypto.randomBytes(5))}`
+  let run: json = {
+    id: rid,
+    rung: `${rung.id}`,
+    role: `${rung.role ?? "directional"}`,
+    tree,
+    node: targetNode,
+    args: args ?? [],
+    exclusive: rung.exclusive != false,
+    lanesPerNode: Math.max(1, Number(rung.lanesPerNode ?? 1)),
+    lane: -1,
+    state: "queued",
+    buildJob: "",
+    job: "",
+    cardFree: 0,
+    pointSeq: -1,
+    metrics: none,
+    summary: "",
+    by,
+    at: now(),
+    began: 0,
+    ended: 0
+  }
+  if st.runs == none st.runs = []
+  st.runs.push(run)
+  clSaveState(stateDir, `${st.id}`, st)
+  return {ok: true, run, error: ""}
+
+// Find an available lane (`0..lanesPerNode-1`) on `node`, or -1 if busy.
+fn clFreeLaneOnNode(runs: json[], node: string, exclusive: bool, lanesPerNode: number): number
+  let active = runs.filter(r => `${r.node}` == node && `${r.state}` == "running" && Number(r.cardFree ?? 0) == 0)
+  if !exclusive return 0
+  if lanesPerNode <= 1
+    return active.length == 0 ? 0 : -1
+  let used: number[] = active.map(r => Number(r.lane ?? 0))
+  let l = 0
+  while l < lanesPerNode
+    if !used.includes(l) return l
+    l += 1
+  return -1
+
+// Poll running measurements & start queued ones whose node/lane is free.
+// Returns `{events: json[], journalOps: json[]}` for engine inbox delivery and E2EE journal sync.
+fn clMeasureTick(stateDir: string, st: json, mem: json, secrets: json[]): {inboxMsgs: json[], journalOps: json[]}
+  let inboxMsgs: json[] = []
+  let journalOps: json[] = []
+  let runs: json[] = st.runs ?? []
+  let dirty = false
+
+  // 1. Poll active building/running jobs
+  for r in runs
+    if `${r.state}` == "building" && `${r.buildJob ?? ""}` != ""
+      let lg = liJobLogs("local", `${r.buildJob}`, 0, 32768, mem, secrets)
+      if lg.ok && !lg.running
+        if lg.exitCode != 0
+          r.state = "failed"
+          r.ended = now()
+          r.summary = `Build failed (exit ${lg.exitCode}): ${lg.text.slice(-500)}`
+          inboxMsgs.push({to: `${r.by}`, text: `[measure ${r.id} ${r.rung} ${r.tree}] ${r.summary}`})
+          journalOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane: r.lane, state: "failed", pointSeq: -1, summary: r.summary, at: now()})
+        else
+          r.state = "queued"
+          r.buildJob = ""
+        dirty = true
+
+    else if `${r.state}` == "running" && `${r.job ?? ""}` != ""
+      let lg = liJobLogs(`${r.node}`, `${r.job}`, 0, 65536, mem, secrets)
+      if lg.ok && lg.text.includes("CLIMB_CARD_FREE=1") && Number(r.cardFree ?? 0) == 0
+        r.cardFree = now()
+        dirty = true
+      if lg.ok && !lg.running
+        r.ended = now()
+        let metrics = clParseMetricJson(lg.text)
+        let rung = clFindRung(st.spec, `${r.rung}`)
+        if lg.exitCode != 0 || metrics == none
+          r.state = "failed"
+          if lg.exitCode != 0
+            r.summary = `Rung ${r.rung} exited ${lg.exitCode}: ${lg.text.slice(-500)}`
+          else
+            r.summary = `Rung ${r.rung} succeeded but emitted no final JSON metrics line.`
+          inboxMsgs.push({to: `${r.by}`, text: `[measure ${r.id} ${r.rung} ${r.tree} on ${r.node}] FAILED — ${r.summary}`})
+          journalOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane: r.lane, state: "failed", pointSeq: -1, summary: r.summary, at: now()})
+        else
+          r.state = "done"
+          r.metrics = metrics
+          let mKey = `${st.spec?.objective?.metricKey ?? ""}`
+          let prim = Number(metrics[mKey] ?? 0)
+          let gate = clEvaluateGate(st.spec, Number(st.baselinePrimary ?? 0), metrics)
+          let entry = clLedgerAppend(clClimbDir(stateDir, `${st.id}`), "point", {runId: r.id, rung: r.rung, tree: r.tree, node: r.node, metrics, primary: prim, deltaPct: gate.deltaPct, passed: gate.passed})
+          r.pointSeq = entry.seq
+          r.summary = `#${entry.seq} ${r.rung} ${r.tree}: ${mKey}=${prim} (${gate.deltaPct >= 0 ? "+" : ""}${gate.deltaPct.toFixed(2)}%) — ${gate.reason}`
+          if `${r.tree}` == "trunk" && `${rung?.role ?? ""}` == "authoritative" && prim > 0
+            st.baselinePrimary = prim
+          let card = (st.exps ?? {})[`${r.tree}`]
+          if card != none
+            card.primaryMeasured = prim
+            card.deltaPct = gate.deltaPct
+            journalOps.push({op: "exp.put", climbId: st.id, id: card.id, primaryMeasured: prim, deltaPct: gate.deltaPct, at: now()})
+          inboxMsgs.push({to: `${r.by}`, text: `[measure ${r.id} ${r.rung} ${r.tree} on ${r.node}] DONE -> ${r.summary}`})
+          journalOps.push({op: "point.add", climbId: st.id, id: `pt_${entry.seq}`, seq: entry.seq, expId: r.tree, label: `${r.tree} (${r.rung})`, value: prim, rung: r.rung, accepted: gate.passed && `${rung?.role ?? ""}` == "authoritative", metrics, at: now()})
+          journalOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane: r.lane, state: "done", pointSeq: entry.seq, summary: r.summary, at: now()})
+        dirty = true
+
+  // 2. Start queued runs whose node/lane is available
+  for r in runs
+    if `${r.state}` != "queued" continue
+    let rung = clFindRung(st.spec, `${r.rung}`)
+    if rung == none continue
+    let root = clTreeRoot(stateDir, `${st.id}`, `${r.tree}`)
+    let primaryAlias = `${(st.spec?.repos ?? [])[0]?.alias ?? ""}`
+    let cwd = primaryAlias != "" ? `${root}/${primaryAlias}` : root
+
+    // Optional build-before-GPU pipeline step on hub/local
+    if `${rung.buildCommand ?? ""}`.trim() != "" && r.built != true
+      let bj = liJobStart("local", `build ${r.rung} ${r.tree}`, `${rung.buildCommand}`, cwd, {}, mem, secrets)
+      if bj.ok
+        r.state = "building"
+        r.buildJob = bj.jobId
+        r.built = true
+        dirty = true
+      continue
+
+    let lane = clFreeLaneOnNode(runs, `${r.node}`, r.exclusive == true, Number(r.lanesPerNode ?? 1))
+    if lane < 0 continue
+
+    // Verify protected paths weren't touched before measuring an experiment
+    if `${r.tree}` != "trunk"
+      let chk = clTreeCheckProtected(stateDir, `${st.id}`, st.spec, `${r.tree}`, "local", mem, secrets)
+      if !chk.ok
+        r.state = "failed"
+        r.ended = now()
+        r.summary = `Blocked: protected paths modified (${chk.violations.join(", ")})`
+        inboxMsgs.push({to: `${r.by}`, text: `[measure ${r.id}] ${r.summary}`})
+        journalOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane: -1, state: "failed", pointSeq: -1, summary: r.summary, at: now()})
+        dirty = true
+        continue
+
+    let envMap: json = {CLIMB_TREE: `${r.tree}`, CLIMB_RUNG: `${r.rung}`, CLIMB_LANE: `${lane}`}
+    if Number(r.lanesPerNode ?? 1) == 2
+      envMap.CUDA_VISIBLE_DEVICES = lane == 0 ? "0,1,2,3" : "4,5,6,7"
+    let extraArgs = (r.args ?? []).map(a => dmShellQuote(`${a}`)).join(" ")
+    let fullCmd = `${rung.command}${extraArgs != "" ? ` ${extraArgs}` : ""}`
+    let started = liJobStart(`${r.node}`, `${r.rung} ${r.tree}`, fullCmd, cwd, envMap, mem, secrets)
+    if started.ok
+      r.state = "running"
+      r.lane = lane
+      r.job = started.jobId
+      r.began = now()
+      journalOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane, state: "running", pointSeq: -1, summary: `Running on ${r.node}`, at: now()})
+      dirty = true
+    else
+      r.state = "failed"
+      r.ended = now()
+      r.summary = `Launch failed on ${r.node}: ${started.error}`
+      inboxMsgs.push({to: `${r.by}`, text: `[measure ${r.id}] ${r.summary}`})
+      dirty = true
+
+  if dirty
+    clSaveState(stateDir, `${st.id}`, st)
+  return {inboxMsgs, journalOps}

@@ -1,0 +1,224 @@
+// Pure-Mote Typed Custom Tool Runner, Vision PNG Artifact Pipeline,
+// Structured Build/Test Diagnostics (`checks`), and Offline Technical Docs Indexer.
+
+// ── 1. Typed Custom Tools + Vision PNG Pipeline ──────────────────────────────────────────
+
+// Convert declarative ClimbSpec custom tools into OpenRouter JSON-schema function definitions.
+fn clCustomToolDefs(spec: json, role: string): json[]
+  let out: json[] = []
+  for t in (spec?.tools ?? [])
+    let roles: string[] = Array.isArray(t.roles) && t.roles.length > 0 ? t.roles.map(x => `${x}`) : ["master", "worker"]
+    if !roles.includes(role) continue
+    let props: json = {}
+    let req: string[] = []
+    for prm in (t.params ?? [])
+      let nm = `${prm.name ?? ""}`.trim()
+      if nm == "" continue
+      let tp = `${prm.type ?? "string"}`
+      props[nm] = {type: tp == "number" ? "number" : (tp == "boolean" ? "boolean" : "string"), description: `${prm.description ?? nm}`}
+      if prm.required == true req.push(nm)
+    props.node = {type: "string", description: "Target node (default: configured runner or local)"}
+    out.push({
+      type: "function",
+      function: {
+        name: `${t.name}`,
+        description: `${t.desc ?? t.description ?? t.command}`,
+        parameters: {type: "object", properties: props, required: req}
+      }
+    })
+  return out
+
+// Execute one declarative custom tool with shell-safe `{{param}}` templating and `{{artifact_dir}}`
+// PNG capture. Returns `{ok, text, images: string[], artifacts: json[]}`.
+fn clRunCustomTool(id: json, binding: json, stateDir: string, st: json, toolSpec: json, args: json, expId: string, mem: json, secrets: json[]): json
+  let node = `${args.node ?? ""}`.trim()
+  if node == ""
+    let runner = `${toolSpec.runner ?? "local"}`
+    node = runner == "hub" || runner == "local" ? "local" : (runner.startsWith("fleet:") ? `${((st.nodes ?? []).find(n => `${n.state}` == "ready")?.id) ?? "local"}` : runner)
+
+  let artId = `art_${b32(crypto.randomBytes(5))}`
+  let artDir = node == "local" ? `${clClimbDir(stateDir, `${st.id}`)}/artifacts/${artId}` : `/tmp/climb-art-${artId}`
+  if node == "local" clEnsureDir(artDir)
+  else liExec(node, `mkdir -p ${dmShellQuote(artDir)}`, "", 10000, {}, mem, secrets)
+
+  let treeName = expId != "" && clTreeOk(expId) ? expId : "trunk"
+  let root = clTreeRoot(stateDir, `${st.id}`, treeName)
+  let primaryAlias = `${(st.spec?.repos ?? [])[0]?.alias ?? ""}`
+  let cwd = primaryAlias != "" ? `${root}/${primaryAlias}` : root
+
+  let cmd = `${toolSpec.command ?? ""}`
+  cmd = cmd.replaceAll("{{artifact_dir}}", dmShellQuote(artDir))
+  cmd = cmd.replaceAll("{{tree}}", dmShellQuote(root))
+  for prm in (toolSpec.params ?? [])
+    let nm = `${prm.name ?? ""}`.trim()
+    if nm == "" continue
+    let val = args[nm] == none ? "" : `${args[nm]}`
+    let rep = val == "" ? "" : dmShellQuote(val)
+    if cmd.includes(`{{${nm}}}`)
+      cmd = cmd.replaceAll(`{{${nm}}}`, rep)
+    else if val != "" && `${prm.flag ?? ""}` != ""
+      cmd = `${cmd} ${prm.flag} ${rep}`
+
+  let res = liExec(node, cmd, cwd, 90000, {}, mem, secrets)
+  let text = `${res.out}${res.err != "" ? `\n[stderr]\n${res.err}` : ""}`.trim()
+  if text.length > 16000
+    text = `${text.slice(0, 10000)}\n… [${text.length - 15000} chars cut] …\n${text.slice(text.length - 5000)}`
+
+  // Capture returned images (`returnsImages`, e.g. `*.png`) for BOTH vision LLM turns AND E2EE UI gallery!
+  let images: string[] = []
+  let artifacts: json[] = []
+  let imgPat = Array.isArray(toolSpec.returnsImages) ? toolSpec.returnsImages.join(" ") : `${toolSpec.returnsImages ?? ""}`.trim()
+  if imgPat != ""
+    let ls = liExec(node, `cd ${dmShellQuote(artDir)} && ls -1 ${imgPat} 2>/dev/null | head -n 4`, "", 10000, {}, mem, secrets)
+    if ls.ok
+      for fname in ls.out.split("\n")
+        let cleanName = fname.trim()
+        if cleanName == "" continue
+        let full = `${artDir}/${cleanName}`
+        let raw = liReadBytes(node, full, mem)
+        if raw != none && (raw?.length ?? 0) > 0 && (raw?.length ?? 0) <= 1800000
+          let mime = cleanName.toLowerCase().endsWith(".webp") ? "image/webp" : (cleanName.toLowerCase().endsWith(".jpg") || cleanName.toLowerCase().endsWith(".jpeg") ? "image/jpeg" : "image/png")
+          images.push(`data:${mime};base64,${(raw ?? bytes.new(0)).base64()}`)
+          if binding != none && id != none
+            let up = clBlobUpload(id, binding, `${st.id}`, mime, raw ?? bytes.new(0))
+            if up.ok
+              artifacts.push({
+                op: "artifact.put",
+                climbId: st.id,
+                expId: treeName,
+                id: `${artId}_${artifacts.length}`,
+                kind: "image",
+                title: `${toolSpec.name}: ${cleanName}`,
+                caption: `${toolSpec.desc ?? toolSpec.name} (${treeName} on ${node})`,
+                mime,
+                blobId: up.blobId,
+                blobKeyB64u: up.blobKeyB64u,
+                at: now()
+              })
+
+  return {ok: res.ok, exitCode: res.code, text, images, artifacts}
+
+// ── 2. Structured Build/Test Diagnostics (`checks`) ──────────────────────────────────────
+
+// Parse compiler/test output (Cargo/Rust, pytest, Bun/TypeScript, Mote) into compact diagnostics.
+fn clParseDiagnostics(output: string, maxItems: number): json[]
+  let out: json[] = []
+  let seen: json = {}
+  let lim = maxItems > 0 ? maxItems : 30
+  for raw in output.split("\n")
+    let ln = raw.trim()
+    if ln == "" continue
+    // Rust / Cargo: `error[E0308]: ...` or ` --> src/foo.rs:42:10`
+    if ln.startsWith("error") || ln.startsWith("FAILED ") || ln.includes("error TS") || ln.includes("AssertionError") || re.test(ln, r"^[A-Za-z0-9_./-]+\.(rs|ts|tsx|py|mote|cu|cpp|c|h):[0-9]+")
+      let key = ln.slice(0, 140)
+      if seen[key] != true
+        seen[key] = true
+        out.push({severity: ln.toLowerCase().includes("warn") ? "warning" : "error", line: ln.slice(0, 260)})
+        if out.length >= lim break
+  return out
+
+// Run fast targeted checks in an experiment worktree and return deduplicated diagnostics.
+fn clRunChecks(stateDir: string, st: json, expId: string, mem: json, secrets: json[]): json
+  let root = clTreeRoot(stateDir, `${st.id}`, expId != "" ? expId : "trunk")
+  let primaryAlias = `${(st.spec?.repos ?? [])[0]?.alias ?? ""}`
+  let cwd = primaryAlias != "" ? `${root}/${primaryAlias}` : root
+  let l0 = (st.spec?.rungs ?? []).find(r => `${r.id}`.toUpperCase() == "L0" || `${r.role}` == "sanity")
+  let cmd = `${l0?.command ?? ""}`.trim()
+  if cmd == ""
+    // Auto-detect project check command
+    let probe = liExec("local", `[ -f Cargo.toml ] && echo cargo || ([ -f pyproject.toml ] && echo pytest || ([ -f package.json ] && echo bun || echo none))`, cwd, 5000, {}, mem, secrets)
+    let kind = probe.out.trim()
+    cmd = kind == "cargo" ? "cargo check --message-format=short" : (kind == "pytest" ? "pytest -q --tb=short" : (kind == "bun" ? "bun test" : "git status -s"))
+  let res = liExec("local", cmd, cwd, 60000, {}, mem, secrets)
+  let diags = clParseDiagnostics(`${res.out}\n${res.err}`, 30)
+  return {
+    ok: res.ok,
+    command: cmd,
+    exitCode: res.code,
+    diagnostics: diags,
+    summary: res.ok ? `Checks passed (${cmd})` : `Checks failed (exit ${res.code}, ${diags.length} diagnostic lines): ${diags.slice(0, 8).map(d => d.line).join(" | ")}`
+  }
+
+// ── 3. Generic Offline Technical Docs Indexer (Docs Packs) ───────────────────────────────
+// Generalizes PTX ISA search/lookup/read to any local docs directory attached to a Climb.
+
+fn clDocsIndexPack(stateDir: string, packName: string, folderPath: string): {ok: bool, pages: number, error: string}
+  let f = fs.folder(folderPath) else none
+  if f == none return {ok: false, pages: 0, error: `Docs folder not found: ${folderPath}`}
+  let findRes = proc.run(["find", folderPath, "-maxdepth", "4", "-type", "f", "(", "-name", "*.md", "-o", "-name", "*.txt", "-o", "-name", "*.rst", ")"], {timeout: 15000, max: 2000000}) else {code: 1, out: "", err: "", cut: false}
+  if findRes.code != 0 return {ok: false, pages: 0, error: findRes.err}
+
+  let pages: json[] = []
+  for fullRaw in findRes.out.split("\n").slice(0, 500)
+    let full = fullRaw.trim()
+    if full == "" continue
+    let rel = full.startsWith(folderPath) ? full.slice(folderPath.length) : full
+    while rel.startsWith("/")
+      rel = rel.slice(1)
+    let txt = f.text(rel) else ""
+    if txt == "" continue
+    let headings: string[] = []
+    for ln in txt.split("\n")
+      if ln.startsWith("#")
+        let h = re.replace(ln, r"^#+\s*", "").trim()
+        if h != "" && headings.length < 40 headings.push(h)
+    let title = headings.length > 0 ? headings[0] : rel
+    pages.push({slug: rel, title, headings, excerpt: txt.slice(0, 600)})
+
+  let idxDir = `${stateDir}/docs`
+  clEnsureDir(idxDir)
+  let df = fs.folder(idxDir) else none
+  if df != none
+    df.write(`${packName}.json`, JSON.stringify({name: packName, root: folderPath, indexedAt: now(), pages})) else false
+  return {ok: true, pages: pages.length, error: ""}
+
+fn clDocsLoadIndex(stateDir: string, packName: string): json
+  let df = fs.folder(`${stateDir}/docs`) else none
+  if df == none return none
+  let raw = df.text(`${packName}.json`) else ""
+  if raw == "" return none
+  return JSON.parse(raw) else none
+
+fn clDocsSearch(stateDir: string, packName: string, query: string, scope: string): string
+  let idx = clDocsLoadIndex(stateDir, packName)
+  if idx == none return `Docs pack "${packName}" is not indexed yet.`
+  let words = query.trim().toLowerCase().split(" ").filter(w => w != "")
+  let hits: string[] = []
+  for p in (idx.pages ?? [])
+    let slug = `${p.slug ?? ""}`
+    if scope.trim() != "" && !slug.startsWith(scope.trim()) continue
+    let hay = `${slug} ${p.title ?? ""} ${(p.headings ?? []).join(" ")} ${p.excerpt ?? ""}`.toLowerCase()
+    if words.every(w => hay.includes(w))
+      hits.push(`${slug} — ${p.title} [${(p.headings ?? []).slice(0, 5).join(" · ")}]`)
+      if hits.length >= 20 break
+  return hits.length == 0 ? `No matches in "${packName}" for "${query}".` : hits.join("\n")
+
+fn clDocsRead(stateDir: string, packName: string, slug: string, section: string): string
+  let idx = clDocsLoadIndex(stateDir, packName)
+  if idx == none return `Docs pack "${packName}" is not indexed yet.`
+  let root = `${idx.root ?? ""}`
+  let f = fs.folder(root) else none
+  if f == none return `Docs root missing: ${root}`
+  let page = (idx.pages ?? []).find(p => `${p.slug}` == slug || `${p.slug}`.includes(slug) || `${p.title}`.toLowerCase().includes(slug.toLowerCase()))
+  let rel = page != none ? `${page.slug}` : slug
+  let txt = f.text(rel) else ""
+  if txt == "" return `Doc page "${slug}" not found in "${packName}".`
+  if section.trim() != ""
+    let lowSec = section.trim().toLowerCase()
+    let lines = txt.split("\n")
+    let start = -1
+    let i = 0
+    while i < lines.length
+      if lines[i].startsWith("#") && lines[i].toLowerCase().includes(lowSec)
+        start = i
+        break
+      i += 1
+    if start >= 0
+      let collected: string[] = []
+      let j = start
+      while j < lines.length && collected.length < 180
+        if j > start && lines[j].startsWith("# ") break
+        collected.push(lines[j])
+        j += 1
+      return collected.join("\n").slice(0, 12000)
+  return txt.slice(0, 12000)

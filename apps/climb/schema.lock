@@ -1,4 +1,4 @@
-mote schema 1
+mote schema 2
 # Written by mote; keep it with the source. It is what the last build made of the models,
 # and every step a database takes to get there. Do not edit it: change the models.
 model GrantRelay key state
@@ -47,3 +47,34 @@ model ClimbFrame key id
   field ct y must
   field at i must
   index ClimbFrame_x_daemon_dir_at plain daemon dir at
+model ClimbBlob key id
+  field id s must
+  field account s must
+  field climbId s must
+  field mime s must
+  field size n must
+  field ct y must
+  field at i must
+  index ClimbBlob_x_account plain account
+  index ClimbBlob_x_climbId plain climbId
+model ClimbPushSub key id
+  field id s must
+  field account s must
+  field endpoint s must
+  field body s must
+  field at i must
+  index ClimbPushSub_x_account plain account
+model ClimbAlert key id
+  field id s must
+  field account s must
+  field climbId s must
+  field kind s must
+  field at i must
+  index ClimbAlert_x_account_at plain account at
+step 2 server CREATE TABLE IF NOT EXISTS "ClimbBlob" ("id" TEXT PRIMARY KEY, "account" TEXT, "climbId" TEXT, "mime" TEXT, "size" REAL, "ct" BLOB, "at" INTEGER)
+step 2 server CREATE INDEX IF NOT EXISTS "ClimbBlob_x_account" ON "ClimbBlob"("account")
+step 2 server CREATE INDEX IF NOT EXISTS "ClimbBlob_x_climbId" ON "ClimbBlob"("climbId")
+step 2 server CREATE TABLE IF NOT EXISTS "ClimbPushSub" ("id" TEXT PRIMARY KEY, "account" TEXT, "endpoint" TEXT, "body" TEXT, "at" INTEGER)
+step 2 server CREATE INDEX IF NOT EXISTS "ClimbPushSub_x_account" ON "ClimbPushSub"("account")
+step 2 server CREATE TABLE IF NOT EXISTS "ClimbAlert" ("id" TEXT PRIMARY KEY, "account" TEXT, "climbId" TEXT, "kind" TEXT, "at" INTEGER)
+step 2 server CREATE INDEX IF NOT EXISTS "ClimbAlert_x_account_at" ON "ClimbAlert"("account","at")

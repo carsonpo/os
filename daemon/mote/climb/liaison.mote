@@ -1,0 +1,230 @@
+// Pure-Mote Remote & Local Node Execution Transport (`liaison` RPC + Detached SSH/Local Jobs).
+// Ports the structured JSON-framed liaison protocol with automatic fallback to detached
+// local / SSH jobs (`~/.os-daemon/jobs/<id>/`) so climbs work seamlessly on Macs, plain SSH
+// boxes, and full `liaison`-bootstrapped cloud GPU nodes.
+
+fn liBinPath(): string
+  let set = env("OS_LIAISON_BIN")
+  if set != "" return set
+  return "/usr/local/bin/liaison"
+
+fn liHasLocalClient(): bool
+  let p = liBinPath()
+  let r = proc.run(["test", "-x", p], {timeout: 2000}) else {code: 1, out: "", err: "", cut: false}
+  return r.code == 0
+
+fn liNodeOk(node: string): bool = node == "local" || node == "hub" || dmValidNode(node)
+
+// Parse newline-delimited liaison JSON frames (`event` frames + final `ok` or `err` frame).
+fn liParseFrames(out: string): json
+  let events: json[] = []
+  for raw in out.split("\n")
+    let t = raw.trim()
+    if !t.startsWith("{") continue
+    let f: json = JSON.parse(t) else none
+    if f == none continue
+    let k = `${f.kind ?? ""}`
+    if k == "event" events.push(f.data)
+    if k == "ok" return {ok: true, data: f.data, events, error: "", code: ""}
+    if k == "err" return {ok: false, data: none, events, error: `${f.error?.message ?? "remote node error"}`, code: `${f.error?.code ?? ""}`}
+  return {ok: false, data: none, events, error: "no answer from liaison", code: "local"}
+
+// Call a liaison RPC method on `node` via the local `liaison` one-shot CLI client.
+fn liCall(node: string, method: string, params: json, timeoutMs: number): json
+  if !liNodeOk(node) return {ok: false, data: none, events: [], error: `invalid node ${node}`, code: "local"}
+  if !liHasLocalClient() return {ok: false, data: none, events: [], error: "liaison client not installed", code: "no_client"}
+  let reqJson = JSON.stringify({method, params: params ?? {}})
+  let lim = Math.max(3000, timeoutMs > 0 ? timeoutMs : 30000)
+  let r = proc.run([liBinPath(), "call", node], {input: `${reqJson}\n`, timeout: lim, max: 12000000}) else err => {code: -1, out: "", err: err.words, cut: false}
+  if r.out.trim() != ""
+    return liParseFrames(r.out)
+  return {ok: false, data: none, events: [], error: r.err.trim() == "" ? `liaison exited ${r.code}` : r.err.trim(), code: "local"}
+
+// Check if `node` speaks liaison (cached in `mem.liaisonNodes`).
+fn liSupportsNode(node: string, mem: json): bool
+  if node == "local" || node == "hub" return false
+  if !liHasLocalClient() return false
+  if mem.liaisonNodes == none mem.liaisonNodes = {}
+  let cached = mem.liaisonNodes[node]
+  if cached != none return cached == true
+  let res = liCall(node, "sys.info", {}, 5000)
+  let ok = res.ok == true
+  mem.liaisonNodes[node] = ok
+  return ok
+
+// Execute a command with automatic 10s foreground-to-background promotion when `autoBg` is true.
+fn liExec(node: string, cmd: string, cwd: string, timeoutMs: number, envMap: json, mem: json, secrets: json[]): json
+  if !liNodeOk(node) return {ok: false, code: -1, out: "", err: `Invalid node: ${node}`, timedOut: false, ms: 0, bgJobId: ""}
+  let start = now()
+  if liSupportsNode(node, mem)
+    let p: json = {argv: ["/bin/bash", "-lc", cmd], timeout_ms: timeoutMs > 0 ? timeoutMs : 30000}
+    if cwd != "" p.cwd = cwd
+    if envMap != none && Object.keys(envMap).length > 0 p.env = envMap
+    let res = liCall(node, "exec.run", p, (timeoutMs > 0 ? timeoutMs : 30000) + 5000)
+    if res.ok
+      let d: json = res.data ?? {}
+      let outClean = dmScrubText(`${d.stdout ?? d.out ?? ""}`, secrets).text
+      let errClean = dmScrubText(`${d.stderr ?? d.err ?? ""}`, secrets).text
+      let code = Number(d.exit_code ?? d.code ?? 0)
+      return {ok: code == 0 && d.timed_out != true, code, out: outClean, err: errClean, timedOut: d.timed_out == true, ms: now() - start, bgJobId: ""}
+    return {ok: false, code: -1, out: "", err: dmScrubText(`${res.error}`, secrets).text, timedOut: false, ms: now() - start, bgJobId: ""}
+
+  if node == "local" || node == "hub"
+    let r = dmExecLocal("shell", cmd, cwd, timeoutMs, envMap, secrets)
+    return {ok: r.ok == true, code: Number(r.exitCode ?? -1), out: `${r.stdout ?? ""}`, err: `${r.stderr ?? ""}`, timedOut: r.timedOut == true, ms: Number(r.durationMs ?? 0), bgJobId: ""}
+
+  let r = dmExecRemote(node, "shell", cmd, cwd, "", false, timeoutMs, envMap, secrets) else err => {ok: false, exitCode: -1, stdout: "", stderr: err.words, timedOut: false, durationMs: now() - start}
+  return {ok: r.ok == true, code: Number(r.exitCode ?? -1), out: `${r.stdout ?? ""}`, err: `${r.stderr ?? ""}`, timedOut: r.timedOut == true, ms: Number(r.durationMs ?? 0), bgJobId: ""}
+
+// Start a detached background job on local, liaison, or plain SSH node. Returns `{ok, jobId, error}`.
+fn liJobStart(node: string, title: string, cmd: string, cwd: string, envMap: json, mem: json, secrets: json[]): json
+  if !liNodeOk(node) return {ok: false, jobId: "", error: `Invalid node: ${node}`}
+  if liSupportsNode(node, mem)
+    let p: json = {name: title, argv: ["/bin/bash", "-lc", cmd]}
+    if cwd != "" p.cwd = cwd
+    if envMap != none && Object.keys(envMap).length > 0 p.env = envMap
+    let res = liCall(node, "job.start", p, 15000)
+    if res.ok
+      return {ok: true, jobId: `${res.data?.id ?? res.data?.job ?? ""}`, error: ""}
+    return {ok: false, jobId: "", error: dmScrubText(`${res.error}`, secrets).text}
+
+  let jobId = `job_${b32(crypto.randomBytes(6))}`
+  let envExports: string[] = []
+  for k in Object.keys(envMap ?? {})
+    if re.test(k, r"^[A-Za-z_][A-Za-z0-9_]*$")
+      envExports.push(`export ${k}=${dmShellQuote(`${envMap[k]}`)}`)
+  let cdPart = cwd != "" ? `cd ${dmShellQuote(cwd)} && ` : ""
+  let inner = `${envExports.length > 0 ? `${envExports.join("; ")}; ` : ""}${cdPart}${cmd}`
+  let script = [
+    `JDIR="$HOME/.os-daemon/jobs/${jobId}"`,
+    `mkdir -p "$JDIR"`,
+    `printf '%s\n' ${dmShellQuote(title)} > "$JDIR/title"`,
+    `cat <<'__OS_JOB_EOF__' > "$JDIR/run.sh"`,
+    `#!/bin/bash`,
+    `set -o pipefail`,
+    inner,
+    `RC=$?`,
+    `echo "$RC" > "$JDIR/exit"`,
+    `exit "$RC"`,
+    `__OS_JOB_EOF__`,
+    `chmod +x "$JDIR/run.sh"`,
+    `nohup bash "$JDIR/run.sh" > "$JDIR/out.log" 2>&1 < /dev/null &`,
+    `echo $! > "$JDIR/pid"`,
+    `echo "${jobId}"`
+  ].join("\n")
+
+  let r = liExec(node, script, "", 15000, {}, mem, secrets)
+  if !r.ok
+    return {ok: false, jobId: "", error: r.err != "" ? r.err : "Failed to launch background job"}
+  return {ok: true, jobId, error: ""}
+
+// Read background job status + byte-offset log slice (`{ok, running, exitCode, text, nextOffset, size}`).
+fn liJobLogs(node: string, jobId: string, offset: number, maxBytes: number, mem: json, secrets: json[]): json
+  if !liNodeOk(node) || !re.test(jobId, r"^[A-Za-z0-9_.-]+$")
+    return {ok: false, running: false, exitCode: -1, text: "", nextOffset: offset, size: 0, error: "Invalid node or jobId"}
+  let lim = Math.min(65536, Math.max(1024, maxBytes > 0 ? maxBytes : 32768))
+  let off = Math.max(0, offset)
+
+  if liSupportsNode(node, mem)
+    let st = liCall(node, "job.status", {id: jobId}, 10000)
+    let lg = liCall(node, "job.logs", {id: jobId, offset: off, limit: lim}, 15000)
+    let raw = `${lg.data?.text ?? lg.data?.data ?? ""}`
+    let clean = dmScrubText(raw, secrets).text
+    let d: json = st.data ?? {}
+    let running = `${d.state ?? d.status ?? ""}` == "running"
+    let exitCode = d.exit_code != none ? Number(d.exit_code) : (running ? -1 : 0)
+    let nextOffset = Number(lg.data?.next_offset ?? (off + raw.length))
+    return {ok: st.ok || lg.ok, running, exitCode, text: clean, nextOffset, size: Number(lg.data?.size ?? nextOffset), error: ""}
+
+  let probe = [
+    `JDIR="$HOME/.os-daemon/jobs/${jobId}"`,
+    `if [ ! -d "$JDIR" ]; then echo "__MISSING__"; exit 0; fi`,
+    `RUN=0`,
+    `if [ -f "$JDIR/pid" ]; then PID=$(cat "$JDIR/pid" 2>/dev/null || true); if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then RUN=1; fi; fi`,
+    `EX=-1; if [ -f "$JDIR/exit" ]; then EX=$(cat "$JDIR/exit" 2>/dev/null || echo -1); fi`,
+    `SZ=$(wc -c < "$JDIR/out.log" 2>/dev/null | tr -d ' ' || echo 0)`,
+    `printf '__META__ %s %s %s\n' "$RUN" "$EX" "$SZ"`,
+    `if [ "$SZ" -gt "${off}" ]; then tail -c +$((${off} + 1)) "$JDIR/out.log" 2>/dev/null | head -c ${lim}; fi`
+  ].join("\n")
+  let r = liExec(node, probe, "", 15000, {}, mem, secrets)
+  if !r.ok
+    return {ok: false, running: false, exitCode: -1, text: "", nextOffset: off, size: 0, error: r.err}
+  let rawOut = r.out
+  if rawOut.startsWith("__MISSING__")
+    return {ok: false, running: false, exitCode: -1, text: "", nextOffset: off, size: 0, error: `Job ${jobId} not found`}
+  let nl = rawOut.indexOf("\n")
+  let metaLine = nl >= 0 ? rawOut.slice(0, nl) : rawOut
+  let body = nl >= 0 ? rawOut.slice(nl + 1) : ""
+  let parts = metaLine.trim().split(" ")
+  let running = `${parts[1] ?? "0"}` == "1"
+  let exitCode = Number(parts[2] ?? -1)
+  let size = Number(parts[3] ?? 0)
+  let nextOffset = Math.min(size, off + bytes(body).length)
+  return {ok: true, running, exitCode, text: dmScrubText(body, secrets).text, nextOffset, size, error: ""}
+
+// List detached jobs on a node.
+fn liJobList(node: string, mem: json, secrets: json[]): json[]
+  if !liNodeOk(node) return []
+  if liSupportsNode(node, mem)
+    let res = liCall(node, "job.list", {}, 10000)
+    return res.ok ? (res.data?.jobs ?? []) : []
+  let cmd = [
+    `BASE="$HOME/.os-daemon/jobs"`,
+    `[ -d "$BASE" ] || exit 0`,
+    `for d in "$BASE"/*; do`,
+    `  [ -d "$d" ] || continue`,
+    `  ID=$(basename "$d")`,
+    `  TITLE=$(cat "$d/title" 2>/dev/null | tr '\t\n' '  ' || echo "")`,
+    `  RUN=0; if [ -f "$d/pid" ] && kill -0 "$(cat "$d/pid" 2>/dev/null)" 2>/dev/null; then RUN=1; fi`,
+    `  EX=-1; [ -f "$d/exit" ] && EX=$(cat "$d/exit" 2>/dev/null || echo -1)`,
+    `  printf '%s\t%s\t%s\t%s\n' "$ID" "$RUN" "$EX" "$TITLE"`,
+    `done`
+  ].join("\n")
+  let r = liExec(node, cmd, "", 10000, {}, mem, secrets)
+  if !r.ok return []
+  let out: json[] = []
+  for ln in r.out.split("\n")
+    if ln.trim() == "" continue
+    let cols = ln.split("\t")
+    out.push({id: `${cols[0] ?? ""}`, running: `${cols[1] ?? "0"}` == "1", exitCode: Number(cols[2] ?? -1), title: `${cols[3] ?? ""}`})
+  return out
+
+// Kill a detached job on a node.
+fn liJobKill(node: string, jobId: string, mem: json, secrets: json[]): bool
+  if !liNodeOk(node) || !re.test(jobId, r"^[A-Za-z0-9_.-]+$") return false
+  if liSupportsNode(node, mem)
+    return liCall(node, "job.kill", {id: jobId}, 10000).ok == true
+  let cmd = `JDIR="$HOME/.os-daemon/jobs/${jobId}"; if [ -f "$JDIR/pid" ]; then PID=$(cat "$JDIR/pid"); kill -TERM -- -"$PID" "$PID" 2>/dev/null || kill -TERM "$PID" 2>/dev/null || true; fi`
+  return liExec(node, cmd, "", 10000, {}, mem, secrets).ok
+
+// Read binary file bytes from local, liaison, or plain SSH node (up to 3.5 MB — ideal for PNGs).
+fn liReadBytes(node: string, filePath: string, mem: json): bytes?
+  if !liNodeOk(node) || filePath.trim() == "" return none
+  if node == "local" || node == "hub"
+    let slash = filePath.lastIndexOf("/")
+    if slash < 0 return none
+    let dir = slash == 0 ? "/" : filePath.slice(0, slash)
+    let name = filePath.slice(slash + 1)
+    let f = fs.folder(dir) else none
+    if f == none return none
+    return f.bytes(name) else none
+
+  if liSupportsNode(node, mem)
+    let res = liCall(node, "fs.read", {path: filePath, offset: 0, limit: 3500000}, 20000)
+    if res.ok && `${res.data?.data ?? ""}` != ""
+      return bytes.base64(`${res.data.data}`) else none
+    return none
+
+  let r = proc.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", node, `base64 < ${dmShellQuote(filePath)} | tr -d '\n'`], {timeout: 25000, max: 5200000}) else {code: 1, out: "", err: "", cut: false}
+  if r.code != 0 || r.out.trim() == "" return none
+  return bytes.base64(r.out.trim()) else none
+
+// Arm on-node hardware self-destruct (Layer 2 of the 3-layer runaway-cost kill switch).
+fn liShutdownSet(node: string, minutesFromNow: number, mem: json, secrets: json[]): bool
+  if node == "local" || node == "hub" return true
+  let mins = Math.max(5, Math.ceil(minutesFromNow))
+  if liSupportsNode(node, mem)
+    let res = liCall(node, "shutdown.set", {minutes: mins}, 10000)
+    if res.ok return true
+  let cmd = `sudo shutdown -P +${mins} "ClimbOS deadline self-destruct" 2>/dev/null || shutdown -P +${mins} 2>/dev/null || true`
+  return liExec(node, cmd, "", 10000, {}, mem, secrets).ok

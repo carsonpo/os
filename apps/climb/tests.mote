@@ -34,3 +34,23 @@ test "climb journal fold: Architect draft.put persists and draft.clear clears"
   let e2: OsEntry = {n: 1, prev: "", at: 2000, device: "dev1", ops: [{op: "draft.clear"}]}
   let s2 = journalFold(s1, e2)
   expect s2.draft == none
+
+test "climb journal fold: artifacts, verdicts, runs, friction, and ask_user ops"
+  let s0 = journalEmpty()
+  let e1: OsEntry = {n: 1, prev: "", at: 1000, device: "daemon1", ops: [
+    {op: "artifact.put", climbId: "c1", expId: "E0001", id: "a1", kind: "image", title: "Timeline", caption: "CTA wait", mime: "image/png", blobId: "cb_1", blobKeyB64u: "key1"},
+    {op: "verdict.put", climbId: "c1", id: "v1", expId: "E0001", verdict: "worked", lane: "kernels", claim: "Fused RMSNorm into gather", why: "Eliminated one global memory roundtrip per token on B200", evidence: "#4 #7"},
+    {op: "run.put", climbId: "c1", id: "r1", expId: "E0001", rung: "L1", node: "local", lane: 0, state: "done", pointSeq: 4, summary: "+4.2%"},
+    {op: "friction.add", climbId: "c1", id: "f1", expId: "E0001", who: "worker-E0001", minutes: 6, text: "Rebuild took 6m"},
+    {op: "ask.put", climbId: "c1", id: "ask1", question: "Approve 8xB200 burst?", options: ["Approve 2h", "Stay on 1x"], answer: "", state: "pending"}
+  ]}
+  let s1 = journalFold(s0, e1)
+  expect (s1.artifacts["c1"] ?? []).length == 1
+  expect s1.verdicts["c1"]["v1"].verdict == "worked"
+  expect s1.runs["c1"]["r1"].pointSeq == 4
+  expect (s1.friction["c1"] ?? []).length == 1
+  expect s1.asks["c1"]["ask1"].state == "pending"
+  let e2: OsEntry = {n: 2, prev: "", at: 2000, device: "web1", ops: [{op: "ask.put", climbId: "c1", id: "ask1", question: "Approve 8xB200 burst?", options: ["Approve 2h", "Stay on 1x"], answer: "Approve 2h", state: "answered"}]}
+  let s2 = journalFold(s1, e2)
+  expect s2.asks["c1"]["ask1"].state == "answered"
+  expect s2.asks["c1"]["ask1"].answer == "Approve 2h"

@@ -35,9 +35,20 @@ state archCustomTools: json[] = []
 state archToolName = ""
 state archToolDesc = ""
 state archToolCmd = ""
+state archToolParams = ""
+state archToolImages = "*.png"
+state archToolTesting = false
+state archToolTestOut = ""
+state archToolTestImgs: string[] = []
+state archDocsPacks: json[] = []
+state archDocName = ""
+state archDocPath = ""
+state archDocMsg = ""
 state archMcpServers: json[] = []
 state archMcpName = ""
 state archMcpUrl = ""
+state archFlightChecks: json[] = []
+state archFlightErr = ""
 state archLlmDayCap = 50
 state archComputeDayCap = 150
 state archTotalCap = 1000
@@ -914,11 +925,72 @@ action toggleConnector(id: string)
 
 action addArchTool
   if archToolName.trim() == "" || archToolCmd.trim() == "" return
-  archCustomTools = [...archCustomTools, {name: archToolName.trim(), desc: archToolDesc.trim(), runner: "local", command: archToolCmd.trim(), returnsImages: "*.png"}]
+  let params: json[] = archToolParams.split(",").map(x => x.trim()).filter(x => x != "").map(nm => ({name: nm, type: "string", description: nm}))
+  archCustomTools = [...archCustomTools, {name: archToolName.trim(), desc: archToolDesc.trim(), runner: "local", command: archToolCmd.trim(), params, returnsImages: archToolImages.trim()}]
   archToolName = ""
   archToolDesc = ""
   archToolCmd = ""
+  archToolParams = ""
   saveArchDraft()
+
+action testArchTool(tool: json)
+  let d = activeClimbDaemon()
+  if d == none
+    archToolTestOut = "Link os-daemon first to live-test tools."
+    return
+  archToolTesting = true
+  archToolTestOut = "Running tool on os-daemon…"
+  archToolTestImgs = []
+  let res = climbDaemonRpc(d, "climb.test_tool", {tool, folders: archFolders, args: {}}, 45000)
+  archToolTesting = false
+  if res.ok != true
+    archToolTestOut = `${res.error ?? "Tool test failed."}\n${res.data?.text ?? ""}`
+    return
+  archToolTestOut = `${res.data?.text ?? "Succeeded (empty stdout)."}`
+  archToolTestImgs = (res.data?.images ?? []).map(x => `${x}`)
+
+action addArchDocsPack
+  let nm = archDocName.trim().toLowerCase().replaceAll(" ", "-")
+  let p = archDocPath.trim()
+  if nm == "" || p == "" return
+  let pages = 0
+  let d = activeClimbDaemon()
+  if d != none
+    archDocMsg = `Indexing ${nm}…`
+    let r = climbDaemonRpc(d, "climb.docs_index", {name: nm, path: p}, 30000)
+    if r.ok == true
+      pages = Number(r.data?.pages ?? 0)
+      archDocMsg = `Indexed ${pages} doc pages in "${nm}".`
+    else
+      archDocMsg = `${r.error ?? "Index failed."}`
+  archDocsPacks = [...archDocsPacks.filter(x => `${x.name}` != nm), {name: nm, path: p, pages}]
+  archDocName = ""
+  archDocPath = ""
+  saveArchDraft()
+
+action runArchFlightCheck
+  archFlightErr = ""
+  let d = activeClimbDaemon()
+  let prot = archProtected.split(",").map(s => s.trim()).filter(s => s != "")
+  let repos = archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`, baseBranch: "main", trunkBranch: "climb/trunk"}))
+  let spec: json = {
+    name: archName,
+    objective: {metricKey: archMetricKey, label: archMetricName, constraintText: archConstraint},
+    repos,
+    protectedPaths: prot,
+    rungs: [{id: "L0", role: "sanity", command: archL0Cmd}, {id: "L1", role: "directional", command: archL1Cmd}, {id: "L2", role: "authoritative", command: archL2Cmd}]
+  }
+  if d == none
+    archFlightDone = archFolders.length > 0 && archMetricKey.trim() != ""
+    archFlightErr = "No linked os-daemon — performed client-side checks only."
+    return
+  syncDaemonSecretsIfNeeded(d)
+  let r = climbDaemonRpc(d, "climb.flight_check", {spec}, 15000)
+  if r.ok != true
+    archFlightErr = `${r.error ?? "Flight check failed."}`
+    return
+  archFlightChecks = r.data?.checks ?? []
+  archFlightDone = r.data?.passed == true
 
 action addArchMcp
   if archMcpName.trim() == "" || archMcpUrl.trim() == "" return
@@ -946,10 +1018,33 @@ action launchClimbFromArchitect
   let lanes = archLanes.split(",").map(s => s.trim()).filter(s => s != "")
   let prot = archProtected.split(",").map(s => s.trim()).filter(s => s != "")
   let repos = archFolders.length > 0 ? archFolders.map(f => ({alias: `${f.alias}`, path: `${f.path}`, role: `${f.role ?? "primary"}`, baseBranch: "main", trunkBranch: "climb/trunk"})) : [{alias: "main", path: "/workspace/my-project", role: "primary", baseBranch: "main", trunkBranch: "climb/trunk"}]
+  let specObj: json = {
+    op: "climb.put",
+    id,
+    name,
+    state: "climbing",
+    objective: {metricKey: archMetricKey == "" ? "score" : archMetricKey, label: archMetricName == "" ? "North Star" : archMetricName, unit: archMetricUnit, direction: archDirection, noiseBandPct: archNoiseBand, constraintText: archConstraint},
+    lanes,
+    repos,
+    protectedPaths: prot,
+    rungs: [{id: "L0", name: "Static & Unit", role: "sanity", command: archL0Cmd}, {id: "L1", name: "Directional Bench", role: "directional", command: archL1Cmd}, {id: "L2", name: "Authoritative Gate", role: "authoritative", command: archL2Cmd}],
+    tools: archCustomTools,
+    mcp: archMcpServers,
+    docsPacks: archDocsPacks,
+    connectors: archConnectors,
+    budget: {llmDay: archLlmDayCap, computeDay: archComputeDayCap, total: archTotalCap, maxNodes: archMaxNodes, idleReapMin: archIdleReap},
+    optchat: archOptChat,
+    at: now()
+  }
+  let d = activeClimbDaemon()
+  let daemonNote = ""
+  if d != none
+    syncDaemonSecretsIfNeeded(d)
+    let stRes = climbDaemonRpc(d, "climb.start", {spec: specObj}, 30000)
+    daemonNote = stRes.ok == true ? ` · Autonomous engine active on ${d.name}` : ` · Daemon init note: ${stRes.error ?? "will sync on next tick"}`
   journalWrite([
-    {op: "climb.put", id, name, state: "climbing", objective: {metricKey: archMetricKey == "" ? "score" : archMetricKey, label: archMetricName == "" ? "North Star" : archMetricName, unit: archMetricUnit, direction: archDirection, noiseBandPct: archNoiseBand, constraintText: archConstraint}, lanes, repos, protectedPaths: prot, rungs: [{id: "L0", name: "Static & Unit", role: "sanity", command: archL0Cmd}, {id: "L1", name: "Directional Bench", role: "directional", command: archL1Cmd}, {id: "L2", name: "Authoritative Gate", role: "authoritative", command: archL2Cmd}], tools: archCustomTools, mcp: archMcpServers, connectors: archConnectors, budget: {llmDay: archLlmDayCap, computeDay: archComputeDayCap, total: archTotalCap, maxNodes: archMaxNodes, idleReapMin: archIdleReap}, optchat: archOptChat, at: now()},
-    {op: "point.add", climbId: id, id: "P0001", label: "Baseline", value: 100, rung: "L2", accepted: true, at: now()},
-    {op: "feed.add", climbId: id, id: b32(crypto.randomBytes(6)), kind: "sys", text: `Climb "${name}" initialized via Agentic Climb Architect (${repos.length} folder(s), ${archCustomTools.length} custom tool(s), ${archMcpServers.length} MCP server(s)).`, at: now()},
+    specObj,
+    {op: "feed.add", climbId: id, id: b32(crypto.randomBytes(6)), kind: "sys", text: `Climb "${name}" launched (${repos.length} repo(s), ${archCustomTools.length} tool(s), ${archDocsPacks.length} docs pack(s), ${archMcpServers.length} MCP)${daemonNote}.`, at: now()},
     {op: "draft.clear"}
   ])
   journalCacheSave(cachePath(), cacheKey()?, none) else false
@@ -1185,6 +1280,8 @@ component ArchitectPage
                         OsSelect value=archDirection size="lg" width="100%" items=[{value: "up", label: "Maximize (↑ higher is better)"}, {value: "down", label: "Minimize (↓ lower is better)"}] change={archDirection = it}
                       text `Noise ±${archNoiseBand}%` font-size=12 color=dim
                     OsField value=archConstraint placeholder="Hard constraints (e.g. exact == 1 && p90_ttft_ms <= 400)" code=true
+                    if archL2Cmd.trim() != "" && archConstraint.trim() == ""
+                      text "Heads up: add a hard correctness/exactness constraint (e.g. exact == 1) so agents cannot score higher on corrupted or empty outputs." font-size=11.5 color=warn line-height=1.4
                     OsField value=archProtected placeholder="Protected read-only paths (harness, tests/goldens)" code=true
                 Section title="Measurement Ladder (L0 → L2)" note="Cheap rungs iterate fast; L2 enters the authoritative chart."
                   column gap=8 padding="8px 0"
@@ -1195,24 +1292,55 @@ component ArchitectPage
                     text "L2 · Authoritative Gate (headline chart)" font-size=12 color=dim
                     OsField value=archL2Cmd placeholder="e.g. ./harness/l2_full.sh --json" code=true
               else if archRightTab == "Tools & Cloud"
-                Section title="Custom Worker CLI & Profiler Tools" note="PNG outputs auto-attach for vision-capable models."
+                Section title="Custom Worker CLI & Profiler Tools" note="Typed JSON params + PNG glob auto-attach for vision models and the Inspector gallery."
                   column gap=8 padding="8px 0"
                     if archCustomTools.length == 0
                       text "Ask the Architect to recommend profilers for your stack, or add one manually." font-size=12 color=dim
                     for t in archCustomTools key=t.name
                       row gap=8 align-items=center padding="8px 10px" background=card border-radius=7
                         column flex=1 min-width=0 gap=1
-                          text `${t.name}` font-family=mono() font-size=12.5 font-weight=600
+                          row gap=6 align-items=center flex-wrap=wrap
+                            text `${t.name}` font-family=mono() font-size=12.5 font-weight=600
+                            if `${t.returnsImages ?? ""}` != ""
+                              Badge `${t.returnsImages}` variant="outline"
                           if `${t.desc ?? ""}` != ""
                             text `${t.desc}` font-size=11.5 color=dim
                           text `${t.command}` font-family=mono() font-size=11 color=dim
+                        Button "Test" press={testArchTool(t)} variant="outline" size="xs" disabled=archToolTesting
                         Button "×" press={archCustomTools = archCustomTools.filter(x => `${x.name}` != `${t.name}`)} variant="ghost" size="xs"
+                    if archToolTestOut != ""
+                      column gap=6 padding=10 border="1px solid" border-color=line border-radius=8 background=bg
+                        text "Tool Test Output" font-size=11.5 font-weight=600 color=dim
+                        text archToolTestOut font-family=mono() font-size=11 white-space=pre-wrap max-height=140 overflow-y=auto
+                        if archToolTestImgs.length > 0
+                          row gap=8 flex-wrap=wrap
+                            for imgSrc in archToolTestImgs key=imgSrc
+                              img src=imgSrc alt="Captured artifact" width=180 border-radius=6 border="1px solid" border-color=line
                     OsField value=archToolName placeholder="tool_name (e.g. ncu_profile)" code=true
                     OsField value=archToolDesc placeholder="What it measures"
+                    row gap=6 flex-wrap=wrap
+                      view flex=1 min-width=140
+                        OsField value=archToolParams placeholder="Typed params (e.g. kernel, window)" code=true
+                      view width=110
+                        OsField value=archToolImages placeholder="*.png" code=true
                     row gap=6
                       view flex=1
-                        OsField value=archToolCmd placeholder="./scripts/profile.sh --out {{artifact_dir}}" code=true
+                        OsField value=archToolCmd placeholder="./scripts/profile.sh --kernel {{kernel}} --out {{artifact_dir}}" code=true
                       Button "+ Add" press=addArchTool variant="outline" size="sm"
+                Section title="Offline Technical Docs Packs" note="Index any local markdown/text docs folder (ISA specs, CUDA guides, RFCs) for fast worker search."
+                  column gap=8 padding="8px 0"
+                    for dp in archDocsPacks key=dp.name
+                      row gap=8 align-items=center padding="8px 10px" background=card border-radius=7
+                        Two title=`${dp.name} (${Number(dp.pages ?? 0)} pages)` sub=`${dp.path}`
+                        Button "×" press={archDocsPacks = archDocsPacks.filter(x => `${x.name}` != `${dp.name}`)} variant="ghost" size="xs"
+                    row gap=6 flex-wrap=wrap
+                      view width=110
+                        OsField value=archDocName placeholder="pack name" code=true
+                      view flex=1 min-width=150
+                        OsField value=archDocPath placeholder="/path/to/docs" code=true
+                      Button "+ Index" press=addArchDocsPack variant="outline" size="sm"
+                    if archDocMsg != ""
+                      text archDocMsg font-size=11.5 color=ok
                 Section title="MCP Servers" note="Routed through the fail-closed redactor."
                   column gap=8 padding="8px 0"
                     for s in archMcpServers key=s.url
@@ -1252,10 +1380,16 @@ component ArchitectPage
                     column gap=6 padding=12 background=card border-radius=8
                       row justify-content=space-between align-items=center
                         text "Pre-Launch Flight-Check" font-size=13 font-weight=600
-                        Button (archFlightDone ? "✓ Verified" : "Run Flight-Check") press={archFlightDone = true} variant="outline" size="xs"
-                      text `${archFolders.length > 0 ? "✓" : "○"} ${archFolders.length} folder(s) attached (${archTotalDiscoveredCmds()} commands discovered)` font-size=12 color=(archFolders.length > 0 ? "ok" : "dim")
-                      text `${archMetricKey != "" ? "✓" : "○"} North Star (${archMetricKey == "" ? "not set" : archMetricKey}) & deterministic gate armed` font-size=12 color=(archMetricKey != "" ? "ok" : "dim")
-                      text `${archFlightDone ? "✓" : "○"} Protected paths (${archProtected}) & 7-boundary secret redactor armed` font-size=12 color=(archFlightDone ? "ok" : "dim")
+                        Button (archFlightDone ? "✓ Verified" : "Run Flight-Check") press=runArchFlightCheck variant="outline" size="xs"
+                      if archFlightErr != ""
+                        text archFlightErr font-size=11.5 color=warn
+                      if archFlightChecks.length > 0
+                        for ck in archFlightChecks key=ck.name
+                          text `${ck.ok == true ? "✓" : "⚠"} ${ck.name}: ${ck.detail}` font-size=12 color=(ck.ok == true ? "ok" : "warn")
+                      else
+                        text `${archFolders.length > 0 ? "✓" : "○"} ${archFolders.length} folder(s) attached (${archTotalDiscoveredCmds()} commands discovered)` font-size=12 color=(archFolders.length > 0 ? "ok" : "dim")
+                        text `${archMetricKey != "" ? "✓" : "○"} North Star (${archMetricKey == "" ? "not set" : archMetricKey}) & deterministic gate armed` font-size=12 color=(archMetricKey != "" ? "ok" : "dim")
+                        text `${archFlightDone ? "✓" : "○"} Protected paths (${archProtected}) & 7-boundary secret redactor armed` font-size=12 color=(archFlightDone ? "ok" : "dim")
                     Button "Launch Climb" press=launchClimbFromArchitect width=100% size="lg"
     ClimbLinkDialog
     ScrubGuardModal
