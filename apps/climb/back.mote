@@ -118,6 +118,9 @@ server fn climbBlobGet(id: string): bytes? requires signedIn limit 300 per minut
   if row == none || row?.account != m.account return none
   return row?.ct
 
+server fn climbVapidPublicKey(): string requires signedIn
+  return env("VAPID_PUBLIC_KEY")
+
 server fn climbPushSubscribe(id: string, endpoint: string, body: string): bool requires signedIn limit 60 per hour
   let m = me()?
   if id.length < 8 || endpoint.trim() == "" || body.length > 4096 fail("Invalid push subscription.", {kind: "invalid"})?
@@ -273,5 +276,21 @@ server route POST "/v1/daemon/alert"(req) requires anyone limit 120 per minute b
   let d = verifyClimbDaemonReq(daemonId, `os/v1/daemon-alert|${daemonId}|${ts}|${climbId}|${kind}`, ts, sigB64u)
   if d == none return {status: 401, json: {error: "Unauthorized daemon signature."}}
   let aid = `al_${b32(crypto.randomBytes(8))}`
-  ClimbAlert.add({id: aid, account: d?.account ?? "", climbId, kind, at: now()}) else none
-  return {status: 200, json: {ok: true, id: aid}}
+  let acc = d?.account ?? ""
+  ClimbAlert.add({id: aid, account: acc, climbId, kind, at: now()}) else none
+  // Dispatch opaque zero-knowledge Web Push wakeups (no plaintext payload) if VAPID keys are configured.
+  let vapidPub = env("VAPID_PUBLIC_KEY")
+  let vapidSubj = env("VAPID_SUBJECT") != "" ? env("VAPID_SUBJECT") : "mailto:ops@os.software"
+  let pushed = 0
+  if vapidPub != ""
+    let subs = ClimbPushSub.find({account: acc}, {limit: 20}) else []
+    for sub in subs
+      let r = net.send("POST", sub.endpoint, {
+        headers: {"TTL": "300", "Urgency": "high", "Topic": `climb-${climbId.slice(0, 12)}`, "X-Climb-Subject": vapidSubj},
+        timeout: 5000
+      }) else err => none
+      if r != none && r.ok
+        pushed += 1
+      else if r != none && (r.status == 404 || r.status == 410)
+        ClimbPushSub.del(sub.id) else 0
+  return {status: 200, json: {ok: true, id: aid, pushed}}

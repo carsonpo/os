@@ -155,8 +155,11 @@ fn clBlobUpload(id: json, binding: json, climbId: string, mime: string, rawBytes
     mime
   }
 
-// Notify ClimbOS relay of a high-priority alert (opaque event tag only — zero plaintext).
+// Notify ClimbOS relay of a high-priority alert (opaque event tag only — zero plaintext)
+// AND deliver a local macOS Notification Center banner so you're alerted even with all tabs closed.
 fn clSendAlert(id: json, binding: json, climbId: string, kind: string): bool
+  let label = kind == "ask_user" ? "Master needs your decision" : (kind == "approval_needed" ? "Tool / spend approval required" : (kind == "budget_paused" ? "Climb auto-paused (budget cap)" : (kind == "node_preempted" ? "Cloud GPU node preempted" : (kind == "exp_accepted" ? "Experiment accepted to climb/trunk" : kind))))
+  proc.run(["osascript", "-e", `display notification "${label.replaceAll("\"", "'")}" with title "ClimbOS" subtitle "${climbId.slice(0, 12)}"`], {timeout: 3000}) else {code: 0, out: "", err: "", cut: false}
   let relay = `${binding.relayUrl ?? "https://climb.os.software"}`.trim()
   let clean = relay.endsWith("/") ? relay.slice(0, relay.length - 1) : relay
   let ts = now()

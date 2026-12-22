@@ -176,4 +176,106 @@ describe("Pure-Mote ClimbOS Engine (dist/lib.js)", () => {
       rmSync(work, { recursive: true, force: true });
     }
   });
+
+  test("OptChat v3 persistent thread compaction, cache_control breakpoints, and zoom/date", async () => {
+    const cfg = { ...dm.oc3DefaultConfig(), viewSoftBytes: 420, viewHardBytes: 700, nodeBytes: 200 };
+    const th = dm.clOcEmptyThread();
+    for (let i = 0; i < 8; i++) {
+      await dm.clOcAppend(th, i === 0 ? "user" : "talk", `Message ${i}: measuring kernel throughput tok_s=${100 + i} on B200 lane ${i} with full details`, null, null, cfg);
+    }
+    await dm.clOcCompact("", cfg, th, []);
+    // Tree merged pairs so fewer parts remain than raw 8 messages, while freezeIdx locked prefix
+    expect(th.parts.length).toBeLessThan(8);
+    const built = dm.clOcBuildMessages("You are Master.", "<notebook></notebook>", "", th, "Continue.");
+    expect(built[0].role).toBe("system");
+    expect(built[0].content[0].cache_control?.type).toBe("ephemeral");
+    // Verbatim zoom retrieves exact original message 0 even after compaction
+    const z0 = dm.clOcZoom(th, 0, 1);
+    expect(z0).toContain("tok_s=100");
+    const z2 = dm.clOcZoom(th, 0, 4);
+    expect(z2.length).toBeGreaterThan(10);
+    expect(dm.clOcDate(th, 0)).toContain("#0 (user)");
+  });
+
+  test("policy approval gating catches destructive bash and large GPU bursts", () => {
+    const spec = { budget: { autoApproveUsd: 25 } };
+    expect(dm.clPolicyCheck(spec, "worker", "bash", { cmd: "cargo test" }).needsApproval).toBe(false);
+    expect(dm.clPolicyCheck(spec, "worker", "bash", { cmd: "rm -rf /tmp/foo" }).needsApproval).toBe(true);
+    expect(dm.clPolicyCheck(spec, "worker", "bash", { cmd: "git push origin main" }).needsApproval).toBe(true);
+    expect(dm.clPolicyCheck(spec, "master", "fleet_create", { gpu: "h100", count: 1, hours: 2 }).needsApproval).toBe(false);
+    expect(dm.clPolicyCheck(spec, "master", "fleet_create", { gpu: "b200", count: 8, hours: 2 }).needsApproval).toBe(true);
+  });
+
+  test("SF Compute grid math and Nebius host-key pinning cloud-init", async () => {
+    const work = tmpDir("os-climb-fleet-");
+    try {
+      const grid = [3600, 7200, 10800, 14400];
+      expect(dm.clSfcGridUp(grid, 3601)).toBe(7200);
+      expect(dm.clSfcFirstEnd(grid, 3500, 14400)).toBe(7200);
+      const top = dm.clSfcNextTopUp(grid, 7200, 14400, 5000);
+      expect(top.buy).toBe(true);
+      expect(top.start).toBe(7200);
+      expect(top.end).toBe(10800);
+
+      const hk = await dm.clGenHostKeyPair(work, "climb-b200-1x-ab12");
+      expect(hk.pub.startsWith("ssh-ed25519 ")).toBe(true);
+      await dm.clPinKnownHost(work, "203.0.113.42", hk.pub);
+      const kh = await Bun.file(join(work, "known_hosts")).text();
+      expect(kh).toContain("203.0.113.42 ssh-ed25519 ");
+      const ci = dm.clCloudInitScript("climb-b200-1x-ab12", 90, "ssh-ed25519 AAAATEST user@mac", hk.priv, hk.pub);
+      expect(ci).toContain("shutdown -P +90");
+      expect(ci).toContain("ed25519_private:");
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test("MCP Streamable HTTP client discovers and invokes tools with fail-closed redaction", async () => {
+    let sawAuth = "";
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        sawAuth = req.headers.get("authorization") ?? "";
+        const body = await req.json();
+        if (body.method === "initialize") {
+          return Response.json({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2024-11-05" } });
+        }
+        if (body.method === "tools/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [{ name: "gpu_profile", description: "Profile GPU kernel", inputSchema: { type: "object", properties: { kernel: { type: "string" } } } }],
+            },
+          });
+        }
+        if (body.method === "tools/call") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: `Profiled ${body.params.arguments.kernel} with leak sk-or-v1-1234567890abcdef1234` }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: body.id, error: { message: "unknown method" } });
+      },
+    });
+    try {
+      const secrets = [{ name: "MCP_TOKEN", value: "tok_secret_value_99999", blacklisted: false }];
+      const spec = { mcp: [{ name: "profiler", url: `http://127.0.0.1:${server.port}/mcp`, tokenSecretName: "MCP_TOKEN", roles: ["worker"] }] };
+      const mem = {};
+      const defs = await dm.clMcpToolDefs(spec, "worker", mem, secrets);
+      expect(defs.length).toBe(1);
+      expect(defs[0].function.name).toBe("mcp_profiler__gpu_profile");
+      expect(sawAuth).toBe("Bearer tok_secret_value_99999");
+
+      const inv = await dm.clMcpInvoke(spec, "mcp_profiler__gpu_profile", { kernel: "gemm_fp4" }, secrets);
+      expect(inv.handled).toBe(true);
+      expect(inv.ok).toBe(true);
+      expect(inv.text).toContain("gemm_fp4");
+      expect(inv.text).toContain("«redacted:OPENROUTER_KEY»");
+      expect(inv.text).not.toContain("sk-or-v1-1234567890");
+    } finally {
+      server.stop(true);
+    }
+  });
 });

@@ -178,14 +178,27 @@ if (cmd === "status") {
     }
   };
 
+  const inFlightAgents = new Set();
+  const MAX_CONCURRENT_AGENTS = 6;
+
   const climbLoop = async () => {
     while (true) {
       try {
-        await dm.dmClimbTick(id, stateDir, homeDir, mem);
+        const plan = await dm.dmClimbSyncAndPlan(id, stateDir, homeDir, mem);
+        for (const item of plan?.ready ?? []) {
+          const key = `${item.climbId}:${item.slug}`;
+          if (inFlightAgents.has(key) || inFlightAgents.size >= MAX_CONCURRENT_AGENTS) continue;
+          inFlightAgents.add(key);
+          // Run each agent concurrently without blocking sync, measurements, fleet, or sibling workers!
+          Promise.resolve()
+            .then(() => dm.dmClimbRunOneAgent(id, stateDir, homeDir, mem, item.climbId, item.slug, item.account))
+            .catch((err) => console.error(`[climb-agent ${key}]`, err?.message ?? String(err)))
+            .finally(() => inFlightAgents.delete(key));
+        }
       } catch (err) {
-        console.error("[climb-tick]", err?.message ?? String(err));
+        console.error("[climb-sync]", err?.message ?? String(err));
       }
-      await Bun.sleep(3000);
+      await Bun.sleep(2000);
     }
   };
 

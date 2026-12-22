@@ -37,9 +37,9 @@ fn dmOpenRouterChat(apiKey: string, req: json, secrets: json[]): json
   }
   if Array.isArray(req.tools) && req.tools.length > 0
     body.tools = req.tools
-  if req.provider != none
+  if req.provider != none && Object.keys(req.provider).length > 0
     body.provider = req.provider
-  if req.reasoning != none
+  if req.reasoning != none && Object.keys(req.reasoning).length > 0
     body.reasoning = req.reasoning
   if req.temperature != none
     body.temperature = Number(req.temperature)

@@ -53,6 +53,7 @@ state mergeStatus = ""
 state mergeBusy = false
 state zoomImgUrl = ""
 state zoomImgTitle = ""
+state pushMsg = ""
 
 action linkClimbMachine
   let code = clPairCode.trim().toLowerCase().replaceAll("-", "")
@@ -139,6 +140,20 @@ action pickClimbModel(modelId: string)
   let cur: Oc3Config = c.optchat ?? oc3DefaultConfig()
   let next: Oc3Config = climbOrRole == "subagent" ? {...cur, subagentModel: modelId} : (climbOrRole == "compactor" ? {...cur, compactorModel: modelId} : {...cur, mainModel: modelId})
   updateClimbOptChat(next)
+
+action enableClimbAlerts
+  let perm = notify.ask() else "denied"
+  if perm != "granted"
+    pushMsg = "Notifications are off for this site in your browser."
+    return
+  let pub = climbVapidPublicKey() else ""
+  if pub != ""
+    let sub = push.subscribe(pub) else none
+    if sub != none
+      let ep = `${sub?.endpoint ?? ""}`
+      if ep != ""
+        climbPushSubscribe(b32(crypto.randomBytes(8)), ep, JSON.stringify(sub)) else false
+  pushMsg = "Climb alerts enabled."
 
 action decideClimbApproval(cid: string, id: string, state: string)
   let ap = approvalsOf(cid).find(a => a.id == id)
@@ -295,6 +310,8 @@ component ClimbHome
           Button (climb.state == "paused" ? "Resume" : "Pause") press={toggleClimbState(climb)} variant="outline" size="xs"
         ScrubGuardButton
         GrantsNodesButton
+        view class="os-web-only"
+          Button (pushMsg == "Climb alerts enabled." ? "Alerts On" : "Alerts") press=enableClimbAlerts variant="ghost" size="xs"
         Button (climbDaemons.length > 0 ? `Daemon (${climbDaemons.length})` : "Setup Daemon") press={clLinkOpen = true} variant="outline" size="xs"
           icon "link" size=12
         Button "+ New Climb" press={go("/architect")} size="xs"

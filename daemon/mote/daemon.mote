@@ -25,6 +25,9 @@ use "./climb/notebook.mote"
 use "./climb/measure.mote"
 use "./climb/fleet.mote"
 use "./climb/custom_tools.mote"
+use "./climb/optchat_store.mote"
+use "./climb/mcp.mote"
+use "./climb/policy.mote"
 use "./climb/engine.mote"
 
 fn dmDefaultRelays(): string[] = [
@@ -538,6 +541,12 @@ fn dmPollOneRelay(id: json, stateDir: string, homeDir: string, mem: json, relayU
       handled += 1
   return {status: 200, handled, error: ""}
 
-// Background autonomous Climb Engine tick (exposed to `bin/os-daemon.mjs` and `OS.app`).
+// Background autonomous Climb Engine sync/plan + concurrent per-agent runner (exposed to `bin/os-daemon.mjs`).
+fn dmClimbSyncAndPlan(id: json, stateDir: string, homeDir: string, mem: json): json
+  return clEngineSyncAndPlan(id, stateDir, homeDir, mem)
+
+fn dmClimbRunOneAgent(id: json, stateDir: string, homeDir: string, mem: json, climbId: string, slug: string, account: string): json
+  return clEngineRunOneAgent(id, stateDir, homeDir, mem, climbId, slug, account)
+
 fn dmClimbTick(id: json, stateDir: string, homeDir: string, mem: json): json
   return clEngineTick(id, stateDir, homeDir, mem)

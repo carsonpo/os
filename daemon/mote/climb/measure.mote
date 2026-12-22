@@ -136,7 +136,8 @@ fn clMeasureTick(stateDir: string, st: json, mem: json, secrets: json[]): {inbox
         dirty = true
 
     else if `${r.state}` == "running" && `${r.job ?? ""}` != ""
-      let lg = liJobLogs(`${r.node}`, `${r.job}`, 0, 65536, mem, secrets)
+      let pollNode = `${r.execNode ?? r.node}`
+      let lg = liJobLogs(pollNode, `${r.job}`, 0, 65536, mem, secrets)
       if lg.ok && lg.text.includes("CLIMB_CARD_FREE=1") && Number(r.cardFree ?? 0) == 0
         r.cardFree = now()
         dirty = true
@@ -210,11 +211,36 @@ fn clMeasureTick(stateDir: string, st: json, mem: json, secrets: json[]): {inbox
     let envMap: json = {CLIMB_TREE: `${r.tree}`, CLIMB_RUNG: `${r.rung}`, CLIMB_LANE: `${lane}`}
     if Number(r.lanesPerNode ?? 1) == 2
       envMap.CUDA_VISIBLE_DEVICES = lane == 0 ? "0,1,2,3" : "4,5,6,7"
+
+    // Resolve target SSH host for cloud fleet nodes & auto-rsync worktree when running remotely!
+    let execNode = `${r.node}`
+    let execCwd = cwd
+    if execNode != "local" && execNode != "hub"
+      let fleetNode = (st.nodes ?? []).find(n => `${n.id}` == execNode)
+      if fleetNode != none
+        if `${fleetNode.state}` != "ready"
+          continue
+        if `${fleetNode.host ?? ""}` != ""
+          execNode = `dev@${fleetNode.host}`
+      if rung.sharedFs != true
+        let remoteBase = `/tmp/climb-trees/${st.id}/${r.tree}`
+        let rs = dmRsync(execNode, root, remoteBase, "push", secrets) else err => {ok: false, stderr: err.words}
+        if rs.ok != true
+          r.state = "failed"
+          r.ended = now()
+          r.summary = `Remote tree rsync to ${execNode} failed: ${rs.stderr ?? "rsync error"}`
+          inboxMsgs.push({to: `${r.by}`, text: `[measure ${r.id}] ${r.summary}`})
+          journalOps.push({op: "run.put", climbId: st.id, id: r.id, expId: r.tree, rung: r.rung, node: r.node, lane: -1, state: "failed", pointSeq: -1, summary: r.summary, at: now()})
+          dirty = true
+          continue
+        execCwd = primaryAlias != "" ? `${remoteBase}/${primaryAlias}` : remoteBase
+
     let extraArgs = (r.args ?? []).map(a => dmShellQuote(`${a}`)).join(" ")
     let fullCmd = `${rung.command}${extraArgs != "" ? ` ${extraArgs}` : ""}`
-    let started = liJobStart(`${r.node}`, `${r.rung} ${r.tree}`, fullCmd, cwd, envMap, mem, secrets)
+    let started = liJobStart(execNode, `${r.rung} ${r.tree}`, fullCmd, execCwd, envMap, mem, secrets)
     if started.ok
       r.state = "running"
+      r.execNode = execNode
       r.lane = lane
       r.job = started.jobId
       r.began = now()

@@ -1,0 +1,206 @@
+// Pure-Mote OptChat v3 Persistent Thread Store, Epoch-Frozen Prefix Compaction,
+// KV-Cached Compactor, and `optchat_zoom` / `optchat_date` Tools for ClimbOS Agents.
+
+fn clOcThreadDir(stateDir: string, climbId: string): string = `${clClimbDir(stateDir, climbId)}/threads`
+
+fn clOcEmptyThread(): json = {
+  msgs: [],
+  nodes: {},
+  parts: [],
+  freezeIdx: 0,
+  rebalances: 0,
+  lastPromptTokens: 0
+}
+
+fn clOcLoadThread(stateDir: string, climbId: string, slug: string): json
+  let f = fs.folder(clOcThreadDir(stateDir, climbId)) else none
+  if f == none return clOcEmptyThread()
+  let raw = f.text(`${slug}.json`) else ""
+  if raw == "" return clOcEmptyThread()
+  let j: json = JSON.parse(raw) else none
+  return j == none ? clOcEmptyThread() : j
+
+fn clOcSaveThread(stateDir: string, climbId: string, slug: string, th: json): bool
+  let dir = clOcThreadDir(stateDir, climbId)
+  clEnsureDir(dir)
+  let f = fs.folder(dir) else none
+  if f == none return false
+  f.write(`${slug}.json`, JSON.stringify(th)) else false
+  return true
+
+// Deterministic fallback summary when an LLM compactor call is unavailable or skipped.
+fn clOcFallbackSummary(text: string, limit: number): string
+  let clean = oc3Flat(text).trim()
+  return oc3ClauseCut(clean, limit > 0 ? limit : 280)
+
+// Append one message to an agent's OptChat v3 thread and update leaf node + parts.
+fn clOcAppend(th: json, kind: string, text: string, line: string?, sig: string?, cfg: json): number
+  let msgs: json[] = th.msgs ?? []
+  let idx = msgs.length
+  let at = now()
+  let msg: json = {i: idx, kind, text, at}
+  if line != none && `${line}` != "" msg.line = `${line}`
+  if sig != none && `${sig}` != "" msg.sig = `${sig}`
+  msgs.push(msg)
+  th.msgs = msgs
+
+  let nodeBytes = Number(cfg?.nodeBytes ?? 1024)
+  let ocMsg: Oc3Msg = {i: idx, kind, text, at, line: line, sig: sig}
+  let free = oc3Free0(ocMsg, nodeBytes)
+  if th.nodes == none th.nodes = {}
+  if free != none
+    th.nodes[oc3Key(0, idx)] = free
+  if th.parts == none th.parts = []
+  th.parts.push({l: 0, i: idx})
+  return idx
+
+// Compact missing level-0 oversized leaves and adjacent sibling pairs needed to fit viewSoft/viewHard.
+fn clOcCompact(apiKey: string, cfg: json, th: json, secrets: json[]): number
+  let nodeBytes = Number(cfg?.nodeBytes ?? 1024)
+  let viewSoft = Number(cfg?.viewSoftBytes ?? 98304)
+  let viewHard = Number(cfg?.viewHardBytes ?? 131072)
+  let compModel = `${cfg?.compactorModel ?? "deepseek/deepseek-v4.1-flash-1017"}`
+  let msgs: json[] = th.msgs ?? []
+  let nodes: json = th.nodes ?? {}
+  let parts: Oc3Part[] = (th.parts ?? []).map(p => ({l: Number(p.l), i: Number(p.i)}))
+  let compacted = 0
+
+  // 1. Build missing leaf nodes for oversized messages
+  for m in msgs
+    let key = oc3Key(0, Number(m.i))
+    if nodes[key] != none continue
+    let kind = `${m.kind ?? "talk"}`
+    let rawText = `${m.text ?? ""}`
+    let summary = clOcFallbackSummary(`${kind}: ${rawText}`, Math.min(nodeBytes, 380))
+    if apiKey != "" && compacted < 3 && rawText.length > nodeBytes
+      let ocMsgs: Oc3Msg[] = msgs.map(x => ({i: Number(x.i), kind: `${x.kind}`, text: `${x.text}`, at: Number(x.at), line: x.line, sig: x.sig}))
+      let notesBlock = oc3DedupeNotes(ocMsgs, 4096)
+      let digest = oc3CompactorDigest({parts, freezeIdx: Number(th.freezeIdx ?? 0), rebalances: Number(th.rebalances ?? 0)}, nodes, notesBlock)
+      let res = dmOpenRouterChat(apiKey, {
+        model: compModel,
+        maxTokens: 220,
+        messages: [
+          {role: "system", content: [{type: "text", text: `Summarize one agent message into <=300 chars preserving file paths, kernel/metric names, numbers, errors, and decisions.\n${digest}`, cache_control: {type: "ephemeral"}}]},
+          {role: "user", content: `${kind}: ${rawText.slice(0, 8000)}`}
+        ]
+      }, secrets)
+      if res.ok && res.content.trim() != ""
+        summary = oc3ClauseCut(oc3Flat(res.content.trim()), nodeBytes)
+      compacted += 1
+    let userLine = kind == "user" ? oc3UserLine({i: Number(m.i), kind, text: rawText, at: Number(m.at), line: none, sig: none}, summary) : ""
+    nodes[key] = {text: kind == "user" ? "" : summary, user: userLine, at: Number(m.at), sig: `${m.sig ?? ""}`, kind}
+
+  // 2. Build parent nodes for eligible pairs if view exceeds viewSoft
+  let st: Oc3ViewState = {parts, freezeIdx: Number(th.freezeIdx ?? 0), rebalances: Number(th.rebalances ?? 0)}
+  let safety = 0
+  while oc3ViewSize(nodes, st.parts) > viewSoft && safety < 24
+    safety += 1
+    // Find an adjacent sibling pair whose parent is not yet built (prefer tail >= freezeIdx)
+    let builtAny = false
+    let startIdx = oc3ViewSize(nodes, st.parts) > viewHard ? 0 : Math.min(st.freezeIdx, st.parts.length)
+    let k = startIdx
+    while k + 1 < st.parts.length
+      let a = st.parts[k]
+      let b = st.parts[k + 1]
+      if a.l == b.l && a.i % 2 == 0 && b.i == a.i + 1
+        let pk = oc3Key(a.l + 1, a.i / 2)
+        if nodes[pk] == none
+          let na = oc3NodeOf(nodes, a)
+          let nb = oc3NodeOf(nodes, b)
+          let combinedText = `${na?.text ?? ""} | ${nb?.text ?? ""}`.trim()
+          let combinedUser = `${na?.user ?? ""}${na?.user != "" && nb?.user != "" ? "\n" : ""}${nb?.user ?? ""}`.trim()
+          let merged = clOcFallbackSummary(combinedText, Math.min(nodeBytes, 420))
+          if apiKey != "" && compacted < 4 && combinedText.length > 360
+            let res = dmOpenRouterChat(apiKey, {
+              model: compModel,
+              maxTokens: 260,
+              messages: [
+                {role: "system", content: "Merge these two consecutive climb log summaries into one crisp factual line (<=360 chars) keeping all metrics, file paths, card IDs, and causal findings."},
+                {role: "user", content: `A: ${na?.text ?? ""}\nB: ${nb?.text ?? ""}`}
+              ]
+            }, secrets)
+            if res.ok && res.content.trim() != ""
+              merged = oc3ClauseCut(oc3Flat(res.content.trim()), nodeBytes)
+            compacted += 1
+          // Preserve pinned USER lines up to span 64 (l <= 6)
+          let keptUser = (a.l + 1) <= 6 ? combinedUser : ""
+          nodes[pk] = {text: merged, user: keptUser, at: Math.max(na?.at ?? 0, nb?.at ?? 0), sig: "", kind: "sum"}
+          builtAny = true
+          break
+      k += 1
+    let next = oc3FitFrozen(st, msgs.length, nodes, viewSoft, viewHard)
+    if next.parts.length == st.parts.length && !builtAny break
+    st = next
+
+  st = oc3FitFrozen(st, msgs.length, nodes, viewSoft, viewHard)
+  th.nodes = nodes
+  th.parts = st.parts
+  th.freezeIdx = st.freezeIdx
+  th.rebalances = st.rebalances
+  return compacted
+
+// Build cache-optimal OpenRouter messages:
+//   - System prompt + Notebook with `cache_control: ephemeral`
+//   - Frozen <chat> prefix with `cache_control: ephemeral` (byte-identical across rollovers!)
+//   - Mutable <chat> tail + <notes> + <recent-orders> (AFTER <chat> so user turns never bust cache!)
+//   - Fresh inbox input
+fn clOcBuildMessages(systemPrompt: string, notebookBlock: string, ordersBlock: string, th: json, freshText: string): json[]
+  let msgs: Oc3Msg[] = (th.msgs ?? []).map(x => ({i: Number(x.i), kind: `${x.kind}`, text: `${x.text}`, at: Number(x.at), line: x.line, sig: x.sig}))
+  let parts: Oc3Part[] = (th.parts ?? []).map(p => ({l: Number(p.l), i: Number(p.i)}))
+  let st: Oc3ViewState = {parts, freezeIdx: Number(th.freezeIdx ?? 0), rebalances: Number(th.rebalances ?? 0)}
+  let split = oc3RenderSplit(st, th.nodes ?? {})
+  let notesBlock = oc3DedupeNotes(msgs, 4096)
+  let recentOrders = oc3RecentOrders(msgs, 6000)
+  let tailExtras: string[] = [split.tail]
+  if notesBlock != "" tailExtras.push(notesBlock)
+  if recentOrders != "" tailExtras.push(recentOrders)
+  else if ordersBlock != "" tailExtras.push(ordersBlock)
+  tailExtras.push(`[new]\n${freshText}`)
+
+  let userParts: json[] = []
+  if split.frozen.trim() != "<chat>"
+    userParts.push({type: "text", text: split.frozen, cache_control: {type: "ephemeral"}})
+    userParts.push({type: "text", text: tailExtras.join("\n\n")})
+  else
+    userParts.push({type: "text", text: `${split.frozen}${tailExtras.join("\n\n")}`})
+
+  return [
+    {role: "system", content: [{type: "text", text: `${systemPrompt}\n\n${notebookBlock}`, cache_control: {type: "ephemeral"}}]},
+    {role: "user", content: userParts}
+  ]
+
+// Open a tree span `id+n`: `n <= 1` returns exact verbatim message `msgs[id]`; `n > 1` opens its two `n/2` children.
+fn clOcZoom(th: json, id: number, n: number): string
+  let msgs: json[] = th.msgs ?? []
+  let nodes: json = th.nodes ?? {}
+  if id < 0 || id >= msgs.length
+    return `No message #${id} (thread has ${msgs.length} messages, 0..${Math.max(0, msgs.length - 1)}).`
+  if n <= 1
+    let m = msgs[id]
+    return `[${oc3Stamp(Number(m.at ?? 0))}] #${id} (${m.kind}):\n${m.text}`
+  let half = Math.max(1, Math.floor(n / 2))
+  let l = 0
+  let s = 1
+  while s < half && l < 12
+    s = s * 2
+    l += 1
+  let leftIdx = Math.floor(id / s)
+  let rightIdx = leftIdx + 1
+  let leftN = nodes[oc3Key(l, leftIdx)]
+  let rightN = nodes[oc3Key(l, rightIdx)]
+  let out: string[] = []
+  if leftN != none
+    out.push(`${leftIdx * s}+${s}|${leftN.user != "" ? `${leftN.user} ` : ""}${leftN.text}`)
+  else if msgs[id] != none
+    out.push(`${id}+1|(${msgs[id].kind}) ${oc3ClauseCut(`${msgs[id].text}`, 500)}`)
+  if rightN != none
+    out.push(`${rightIdx * s}+${s}|${rightN.user != "" ? `${rightN.user} ` : ""}${rightN.text}`)
+  else if id + half < msgs.length
+    let m2 = msgs[id + half]
+    out.push(`${id + half}+1|(${m2.kind}) ${oc3ClauseCut(`${m2.text}`, 500)}`)
+  return out.length > 0 ? out.join("\n") : `Nothing inside span ${id}+${n}.`
+
+fn clOcDate(th: json, id: number): string
+  let msgs: json[] = th.msgs ?? []
+  if id < 0 || id >= msgs.length return `No message #${id}.`
+  return `#${id} (${msgs[id].kind}) at ${oc3Stamp(Number(msgs[id].at ?? 0))} (${msgs[id].at})`

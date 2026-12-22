@@ -1,0 +1,41 @@
+// Pure-Mote Policy-Gated Tool Approval Engine for ClimbOS.
+// Pauses high-risk shell commands or large GPU spend bursts until the climb owner taps
+// Approve / Deny in ClimbOS (desktop, web, or mobile).
+
+fn clPolicyCheck(spec: json, role: string, toolName: string, args: json): {needsApproval: bool, title: string, detail: string, costUsd: number}
+  if toolName == "bash"
+    let cmd = `${args.cmd ?? ""}`.trim()
+    let low = cmd.toLowerCase()
+    let risky: json[] = [
+      {pat: r"\brm\s+-[a-z]*r[a-z]*f\b|\brm\s+-[a-z]*f[a-z]*r\b", label: "Recursive force delete (rm -rf)"},
+      {pat: r"\bgit\s+push\b", label: "Git push to remote"},
+      {pat: r"\bsudo\b", label: "Elevated sudo execution"},
+      {pat: r"curl\s+[^|\n]*\|\s*(sh|bash)\b|wget\s+[^|\n]*\|\s*(sh|bash)\b", label: "Pipe remote script into shell"},
+      {pat: r"\b(mkfs|dd\s+if=|shutdown|reboot|halt)\b", label: "Destructive system/disk command"},
+      {pat: r"\bpkill\s+-9\b|\bkillall\s+-9\b", label: "Force-kill processes"}
+    ]
+    for rk in risky
+      if re.test(low, `${rk.pat}`)
+        return {
+          needsApproval: true,
+          title: `Approve risky command: ${rk.label}`,
+          detail: cmd.slice(0, 220),
+          costUsd: 0
+        }
+
+  if toolName == "fleet_create"
+    let gpu = `${args.gpu ?? "h100"}`.toLowerCase()
+    let count = Math.max(1, Number(args.count ?? 1))
+    let hours = Math.min(24, Math.max(0.5, Number(args.hours ?? 2)))
+    let rate = gpu == "b200" ? 3.45 * count : 1.95 * count
+    let est = rate * hours
+    let threshold = Number(spec?.budget?.autoApproveUsd ?? 25)
+    if count >= 8 || est > threshold
+      return {
+        needsApproval: true,
+        title: `Approve ${count}x ${gpu.toUpperCase()} cloud node (${hours}h)`,
+        detail: `Connector: ${args.connector ?? "nebius"} · est. $${est.toFixed(2)} ($${rate.toFixed(2)}/hr) for ${args.exp ?? "climb"}`,
+        costUsd: est
+      }
+
+  return {needsApproval: false, title: "", detail: "", costUsd: 0}

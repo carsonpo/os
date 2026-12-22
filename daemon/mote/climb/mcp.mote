@@ -1,0 +1,109 @@
+// Pure-Mote MCP Client (Streamable HTTP / JSON-RPC 2.0) for ClimbOS Agents.
+// Discovers and calls tools on attached MCP servers with Secret Grants Bearer auth
+// and fail-closed `dmScrubText()` redaction on every outbound argument and inbound response.
+
+fn clMcpSlug(name: string): string = re.replace(name.toLowerCase().trim(), r"[^a-z0-9]+", "_").slice(0, 24)
+
+fn clMcpAuthHeader(serverSpec: json, secrets: json[]): string
+  let tokName = `${serverSpec?.tokenSecretName ?? ""}`.trim()
+  if tokName == "" return ""
+  let hit = secrets.find(s => `${s.name}` == tokName && s.blacklisted != true)
+  if hit == none return ""
+  return `Bearer ${hit.value}`
+
+fn clMcpRpc(serverSpec: json, method: string, params: json, secrets: json[]): json
+  let url = `${serverSpec?.url ?? ""}`.trim()
+  if !url.startsWith("http://") && !url.startsWith("https://")
+    return {ok: false, error: `Invalid MCP server URL: ${url}`, result: none}
+  let headers: json = {
+    "Content-Type": "application/json",
+    "Accept": "application/json, text/event-stream"
+  }
+  let auth = clMcpAuthHeader(serverSpec, secrets)
+  if auth != "" headers["Authorization"] = auth
+
+  let cleanParams: json = JSON.parse(dmScrubText(JSON.stringify(params ?? {}), secrets).text) else {}
+  let body: json = {jsonrpc: "2.0", id: b32(crypto.randomBytes(4)), method, params: cleanParams}
+  let r = net.send("POST", url, {headers, body, timeout: 25000}) else err => none
+  if r == none return {ok: false, error: `MCP server ${url} unreachable.`, result: none}
+  if !r.ok return {ok: false, error: `MCP HTTP ${r.status}: ${dmScrubText(`${r.text ?? ""}`.slice(0, 240), secrets).text}`, result: none}
+
+  // Handle both plain JSON and SSE (`data: {...}`) Streamable HTTP replies
+  let j: json = r.json
+  if j == none
+    for raw in `${r.text ?? ""}`.split("\n")
+      let ln = raw.trim()
+      if ln.startsWith("data:")
+        let cand: json = JSON.parse(ln.slice(5).trim()) else none
+        if cand != none && (cand.result != none || cand.error != none)
+          j = cand
+  if j == none return {ok: false, error: "MCP server returned non-JSON payload.", result: none}
+  if j.error != none
+    return {ok: false, error: dmScrubText(`${j.error.message ?? JSON.stringify(j.error)}`, secrets).text, result: none}
+  return {ok: true, error: "", result: j.result}
+
+// Discover tools on an MCP server (cached for 5 minutes in `mem.mcpCache`).
+fn clMcpDiscover(serverSpec: json, mem: json, secrets: json[]): json[]
+  let url = `${serverSpec?.url ?? ""}`.trim()
+  if url == "" return []
+  if mem.mcpCache == none mem.mcpCache = {}
+  let cached = mem.mcpCache[url]
+  if cached != none && (now() - Number(cached.at ?? 0)) < 300000
+    return cached.tools ?? []
+
+  // Initialize session (ignore error if stateless server skips initialize)
+  clMcpRpc(serverSpec, "initialize", {protocolVersion: "2024-11-05", capabilities: {}, clientInfo: {name: "climbos-daemon", version: "1.0"}}, secrets)
+  let res = clMcpRpc(serverSpec, "tools/list", {}, secrets)
+  let list: json[] = res.ok ? (res.result?.tools ?? []) : []
+  mem.mcpCache[url] = {at: now(), tools: list}
+  return list
+
+// Build namespaced OpenRouter function tool definitions for all attached MCP servers allowed for `role`.
+fn clMcpToolDefs(spec: json, role: string, mem: json, secrets: json[]): json[]
+  let out: json[] = []
+  for srv in (spec?.mcp ?? spec?.mcpServers ?? [])
+    let roles: string[] = Array.isArray(srv.roles) && srv.roles.length > 0 ? srv.roles.map(x => `${x}`) : ["master", "worker", "researcher"]
+    if !roles.includes(role) continue
+    let srvSlug = clMcpSlug(`${srv.name ?? "mcp"}`)
+    let tools = clMcpDiscover(srv, mem, secrets)
+    for t in tools.slice(0, 24)
+      let tName = `${t.name ?? ""}`.trim()
+      if tName == "" continue
+      let fullName = `mcp_${srvSlug}__${re.replace(tName, r"[^a-zA-Z0-9_-]+", "_")}`
+      out.push({
+        type: "function",
+        function: {
+          name: fullName,
+          description: `[MCP ${srv.name}] ${`${t.description ?? tName}`.slice(0, 300)}`,
+          parameters: t.inputSchema ?? {type: "object", properties: {}}
+        }
+      })
+  return out
+
+// Invoke an MCP tool by its namespaced name `mcp_<server>__<tool>`.
+fn clMcpInvoke(spec: json, fullName: string, args: json, secrets: json[]): {handled: bool, ok: bool, text: string, images: string[]}
+  if !fullName.startsWith("mcp_") || !fullName.includes("__")
+    return {handled: false, ok: false, text: "", images: []}
+  let sep = fullName.indexOf("__")
+  let srvSlug = fullName.slice(4, sep)
+  let toolName = fullName.slice(sep + 2)
+  let srv = (spec?.mcp ?? spec?.mcpServers ?? []).find(s => clMcpSlug(`${s.name ?? "mcp"}`) == srvSlug)
+  if srv == none
+    return {handled: true, ok: false, text: `Unknown MCP server "${srvSlug}".`, images: []}
+  let res = clMcpRpc(srv, "tools/call", {name: toolName, arguments: args ?? {}}, secrets)
+  if !res.ok
+    return {handled: true, ok: false, text: `MCP ${srv.name}/${toolName} error: ${res.error}`, images: []}
+
+  let parts: json[] = res.result?.content ?? []
+  let texts: string[] = []
+  let images: string[] = []
+  for pt in parts
+    let k = `${pt?.type ?? ""}`
+    if k == "text"
+      texts.push(dmScrubText(`${pt.text ?? ""}`, secrets).text)
+    else if k == "image" && `${pt.data ?? ""}` != ""
+      images.push(`data:${pt.mimeType ?? "image/png"};base64,${pt.data}`)
+  let joined = texts.join("\n").trim()
+  if joined == "" && res.result != none
+    joined = dmScrubText(JSON.stringify(res.result).slice(0, 12000), secrets).text
+  return {handled: true, ok: res.result?.isError != true, text: joined.slice(0, 14000), images}
